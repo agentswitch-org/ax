@@ -2,6 +2,7 @@ package session
 
 import (
 	"cmp"
+	"database/sql"
 	"encoding/json"
 	"net/url"
 	"os"
@@ -70,24 +71,10 @@ func (r antigravityRecord) turn() NormTurn {
 		Tokens: NormTokens{In: r.Input, Out: r.Output, CacheRead: r.CacheRead}}
 }
 
-func parseAntigravity(path string) *Session {
-	return parseAntigravityWithState(path, nil).sess
-}
+func parseAntigravity(path string) *Session { return parseAntigravityWithState(path, nil).sess }
 
 func parseAntigravityWithState(path string, prev *cacheEntry) parseResult {
-	var offset int64
-	var expectedHead uint64
-	if prev != nil && prev.ByteOffset > 0 && prev.HeadHash != 0 {
-		offset, expectedHead = prev.ByteOffset, prev.HeadHash
-	}
-	s, endOffset, headHash := parseRecordsWithState(path, offset, expectedHead, func(resumed bool) *Session {
-		if resumed && prev != nil {
-			base := prev.Sess
-			base.File = path
-			return &base
-		}
-		return &Session{File: path}
-	}, func(s *Session, r *antigravityRecord) {
+	s, endOffset, headHash := parseRecordsWithState(path, prev, true, nil, func(s *Session, r *antigravityRecord) {
 		s.UsageIncomplete = s.UsageIncomplete || r.Imported.UsageUnknown
 		at := s.recordTime(r.CreatedAt)
 		if r.failed() {
@@ -104,9 +91,7 @@ func parseAntigravityWithState(path string, prev *cacheEntry) parseResult {
 			if r.Model != "" {
 				s.Effort = antigravityModelEffort(r.Model)
 			}
-			s.InTok += r.Input
-			s.OutTok += r.Output
-			s.CacheReadT += r.CacheRead
+			s.addTokens(NormTokens{In: r.Input, Out: r.Output, CacheRead: r.CacheRead})
 			if r.Input+r.CacheRead > 0 {
 				s.CtxTok = r.Input + r.CacheRead
 			}
@@ -128,9 +113,8 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 	var rawRows []agySummaryRow
 	var subagents map[string]bool
 	updated := false
-	if cached.DBMTime == dbMTime && cached.DBSize == dbSize && cached.WALMTime == walMTime && cached.WALSize == walSize && (len(cached.AgyRows) > 0 || cached.AgySubagents != nil) {
-		rawRows = cached.AgyRows
-		subagents = cached.AgySubagents
+	if cached.matches(dbMTime, dbSize, walMTime, walSize) && (len(cached.AgyRows) > 0 || cached.AgySubagents != nil) {
+		rawRows, subagents = cached.AgyRows, cached.AgySubagents
 	} else {
 		db, err := openDatabase(path)
 		if err != nil {
@@ -154,33 +138,24 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 				axlog.Printf("antigravity summary: %v", err)
 				continue
 			}
-			if axdir.ValidateSessionID(r.ID) != nil {
-				continue
+			if axdir.ValidateSessionID(r.ID) == nil {
+				r.Title, r.Preview = clipIndexedTitle(r.Title), clipIndexedTitle(r.Preview)
+				rawRows = append(rawRows, r)
 			}
-			r.Title = clipIndexedTitle(r.Title)
-			r.Preview = clipIndexedTitle(r.Preview)
-			rawRows = append(rawRows, r)
 		}
 		if err := rows.Err(); err != nil {
 			axlog.Printf("antigravity summaries: %v", err)
 		}
 		_ = rows.Close()
-
 		subagents = map[string]bool{}
-		if subRows, err := db.Query(`SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0`); err == nil {
-			for subRows.Next() {
-				var id string
-				if err := subRows.Scan(&id); err != nil {
-					axlog.Printf("antigravity subagent: %v", err)
-				} else {
-					subagents[id] = true
-				}
+		if err := querySQLRows(db, `SELECT conversation_id FROM conversation_summaries WHERE nesting_depth > 0`, "antigravity subagent", func(rows *sql.Rows) error {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
 			}
-			if err := subRows.Err(); err != nil {
-				axlog.Printf("antigravity subagents: %v", err)
-			}
-			_ = subRows.Close()
-		} else {
+			subagents[id] = true
+			return nil
+		}); err != nil {
 			axlog.Printf("antigravity subagent metadata unavailable: %v", err)
 		}
 		// Release the SQLite handle before walking transcript files on disk.
@@ -190,10 +165,9 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 
 	out := make([]Session, 0, len(rawRows))
 	for _, r := range rawRows {
-		s := Session{}
+		var s Session
 		for _, name := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
-			file := filepath.Join(filepath.Dir(path), "brain", r.ID, ".system_generated", "logs", name)
-			if parsed := transcript(file); parsed != nil {
+			if parsed := transcript(filepath.Join(filepath.Dir(path), "brain", r.ID, ".system_generated", "logs", name)); parsed != nil {
 				s = *parsed
 				break
 			}
@@ -203,11 +177,7 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 		if s.Effort == "" && s.Model != "" {
 			s.Effort = antigravityModelEffort(s.Model)
 		}
-		if r.Title != "" {
-			s.Title = r.Title
-		} else if s.Title == "" {
-			s.Title = r.Preview
-		}
+		s.Title = cmp.Or(r.Title, s.Title, r.Preview)
 		stamp := parseTime(r.Modified)
 		if stamp.IsZero() {
 			stamp, _ = time.Parse("2006-01-02 15:04:05.999999999-07:00", r.Modified)
@@ -259,10 +229,7 @@ func indexAntigravityCached(path string, cached dbCacheEntry, transcript func(st
 			}
 		}
 	}
-	entry := dbCacheEntry{
-		DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize,
-		AgyRows: rawRows, AgySubagents: subagents,
-	}
+	entry := dbCacheEntry{DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize, AgyRows: rawRows, AgySubagents: subagents}
 	return out, entry, updated
 }
 

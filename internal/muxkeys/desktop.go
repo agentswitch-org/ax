@@ -25,7 +25,7 @@ func desktopPath() (string, error) {
 }
 
 func desktopChord(k string) string {
-	c, ok := ParseTmuxChord(k)
+	c, ok := parseBindingChord(k)
 	if !ok {
 		return ""
 	}
@@ -100,22 +100,8 @@ func desktopAXVerb(val any) string {
 	if !ok {
 		return ""
 	}
-	var argv []string
-	switch list := rawArgv.(type) {
-	case []string:
-		argv = list
-	case []any:
-		for _, item := range list {
-			s, ok := item.(string)
-			if !ok {
-				return ""
-			}
-			argv = append(argv, s)
-		}
-	default:
-		return ""
-	}
-	if len(argv) < 2 || !isAXBinary(argv[0]) {
+	argv, err := shortcuts(rawArgv)
+	if err != nil || len(argv) < 2 || !isAXBinary(argv[0]) {
 		return ""
 	}
 	if len(argv) == 2 && (argv[1] == "pick" || argv[1] == "new") {
@@ -292,21 +278,7 @@ func parseDesktopConfig(raw []byte) (History, error) {
 		}
 	}
 
-	var bindings []Binding
-	seen := map[[2]string]bool{}
-	add := func(table, key, action string) {
-		k := [2]string{table, key}
-		if seen[k] || action == "" {
-			return
-		}
-		seen[k] = true
-		bindings = append(bindings, Binding{
-			Table:     table,
-			Key:       key,
-			Action:    action,
-			Signature: digest("herdr-app:" + table + ":" + key + ":" + action),
-		})
-	}
+	col := bindingCollector{source: "herdr-app"}
 	for _, rawKey := range slices.Sorted(maps.Keys(combined)) {
 		val := combined[rawKey]
 		steps, ok := ParseDesktopChord(rawKey)
@@ -328,22 +300,19 @@ func parseDesktopConfig(raw []byte) (History, error) {
 		}
 		if len(steps) == 2 {
 			p, okP := FormatTmuxChord(steps[0])
-			k, okK := FormatTmuxChord(steps[1])
+			k, okK := bindingChord(steps[1])
 			if okP && okK && p == prefix {
-				add("prefix", k, action)
+				col.add("prefix", k, action, false)
 			}
-		} else {
-			if k, okK := FormatTmuxChord(steps[0]); okK {
-				add("root", k, action)
-			}
+		} else if k, okK := bindingChord(steps[0]); okK {
+			col.add("root", k, action, false)
 		}
 	}
-	h := History{
-		ID:                 digest("herdr-app:" + prefix + ":" + strconv.Itoa(len(bindings))),
+	return History{
+		ID:                 digest("herdr-app:" + prefix + ":" + strconv.Itoa(len(col.bindings))),
 		Source:             "herdr-app",
 		Prefix:             prefix,
-		Configured:         len(bindings),
-		ConfiguredBindings: bindings,
-	}
-	return h, nil
+		Configured:         len(col.bindings),
+		ConfiguredBindings: col.bindings,
+	}, nil
 }

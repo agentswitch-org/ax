@@ -14,13 +14,16 @@ func TestCapabilityRoundTrips(t *testing.T) {
 		SchemaVersion: SchemaVersion,
 		Hostname:      "box",
 		Capability: &Capability{
-			AxVersion:   "1.2.0+abc1234",
-			WireVersion: SchemaVersion,
-			Harnesses:   []string{"claude", "pi"},
-			OS:          "linux",
-			Shell:       "zsh -lic",
-			Mux:         "tmux",
-			Headless:    true,
+			AxVersion:    "1.2.0+abc1234",
+			WireVersion:  SchemaVersion,
+			Harnesses:    []string{"claude", "pi"},
+			OS:           "linux",
+			Shell:        "zsh -lic",
+			Mux:          "tmux",
+			Headless:     true,
+			AgentFeed:    true,
+			StageDraft:   true,
+			RexLocations: true,
 		},
 	}
 	data, err := json.Marshal(in)
@@ -37,7 +40,7 @@ func TestCapabilityRoundTrips(t *testing.T) {
 	got := *out.Capability
 	if got.AxVersion != "1.2.0+abc1234" || got.WireVersion != SchemaVersion ||
 		got.OS != "linux" || got.Shell != "zsh -lic" || got.Mux != "tmux" ||
-		!got.Headless ||
+		!got.Headless || !got.RexLocations || !got.AgentFeed || !got.StageDraft ||
 		strings.Join(got.Harnesses, ",") != "claude,pi" {
 		t.Fatalf("capability field mismatch after round-trip: %+v", got)
 	}
@@ -85,6 +88,9 @@ func TestNewerReportTolerated(t *testing.T) {
 	}
 	if rep.Capability == nil || rep.Capability.AxVersion != "9.9" || rep.Capability.OS != "plan9" {
 		t.Fatalf("known capability fields should still decode from a newer report: %+v", rep.Capability)
+	}
+	if rep.Capability.AgentFeed || rep.Capability.StageDraft {
+		t.Fatal("missing capabilities must not enable optional peer methods")
 	}
 }
 

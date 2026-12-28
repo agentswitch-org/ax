@@ -4,11 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/finder"
@@ -32,17 +32,23 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		}
 	}
 	if slices.Contains(hosts, srcHost) {
-		hosts = slices.DeleteFunc(hosts, func(n string) bool { return n == srcHost })
-		hosts = append([]string{srcHost}, hosts...)
+		hosts = moveToFront(hosts, srcHost)
+	}
+	chooseRequired := func(prompt, header string, items []string) (string, error) {
+		chosen, _, err := a.find.Choose(prompt, header, items, nil)
+		if err != nil {
+			return "", err
+		}
+		if chosen == "" {
+			return "", context.Canceled
+		}
+		return chosen, nil
 	}
 	destHost := srcHost
 	if len(hosts) > 1 {
-		chosen, _, err := a.find.Choose("Fork host ❯ ", "enter: destination machine   esc: cancel", hosts, nil)
+		chosen, err := chooseRequired("Fork host ❯ ", "enter: destination machine   esc: cancel", hosts)
 		if err != nil {
 			return err
-		}
-		if chosen == "" {
-			return context.Canceled
 		}
 		destHost = chosen
 	}
@@ -52,10 +58,9 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		resolvedMux = mux.EnsureForLaunch(a.mux, cfg)
 	}
 	svc := service.New(service.Options{
-		Mux: resolvedMux,
-		SetPermissions: func(_ context.Context, c config.Config, mx mux.Multiplexer, s session.Session, mode string) error {
-			return SetSessionPermissions(c, mx, s, mode)
-		},
+		AllowHeadless:  true,
+		Mux:            resolvedMux,
+		SetPermissions: SetSessionPermissions,
 	})
 
 	var (
@@ -94,23 +99,18 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		return fmt.Errorf("no writable harnesses configured for fork")
 	}
 	if slices.Contains(harnesses, src.Harness) {
-		harnesses = slices.DeleteFunc(harnesses, func(n string) bool { return n == src.Harness })
-		harnesses = append([]string{src.Harness}, harnesses...)
+		harnesses = moveToFront(harnesses, src.Harness)
 	}
-	dstHarness, _, err := a.find.Choose("Fork harness ❯ ", "enter: destination harness   esc: cancel", harnesses, nil)
+	dstHarness, err := chooseRequired("Fork harness ❯ ", "enter: destination harness   esc: cancel", harnesses)
 	if err != nil {
 		return err
-	}
-	if dstHarness == "" {
-		return context.Canceled
 	}
 
 	var dstDir string
 	if destHost == "local" {
 		cands := a.candidateDirs(cfg, dstHarness)
 		if srcHost == "local" && src.Dir != "" && config.DirExists(src.Dir) {
-			cands = slices.DeleteFunc(cands, func(d string) bool { return d == src.Dir })
-			cands = append([]string{src.Dir}, cands...)
+			cands = moveToFront(cands, src.Dir)
 		}
 		sel, _, err := a.find.ChooseDir("Fork dir ❯ ", "enter: use directory   type / or ~ to browse", func(q string) []string { return browseDirs(q, cands) }, nil)
 		if err != nil {
@@ -124,11 +124,7 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		remoteBase := remoteForkDirCandidates(destHost, srcHost, src.Dir, dstHarness, hostCheck, choice.Sessions)
 		remoteCache := map[string][]string{}
 		if homeRes, hErr := browseRemoteHostDirsTimeout(svc, destHost, "~"); hErr == nil && homeRes.Online {
-			var homeEntries []string
-			if homeRes.Exists && homeRes.Prefix != "" {
-				homeEntries = append(homeEntries, homeRes.Prefix)
-			}
-			homeEntries = append(homeEntries, homeRes.Dirs...)
+			homeEntries := hostDirEntries(homeRes)
 			remoteCache["~/"] = homeEntries
 			if homeRes.Home != "" {
 				remoteCache[strings.TrimRight(homeRes.Home, "/")+"/"] = homeEntries
@@ -144,16 +140,10 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 			"enter: use directory   type / or ~ to browse",
 			func(q string) []string {
 				return browseRemoteForkDirs(q, remoteBase, remoteCache, func(prefix string) []string {
-					res, bErr := browseRemoteHostDirsTimeout(svc, destHost, prefix)
-					if bErr != nil || !res.Online {
-						return nil
+					if res, bErr := browseRemoteHostDirsTimeout(svc, destHost, prefix); bErr == nil && res.Online {
+						return hostDirEntries(res)
 					}
-					var items []string
-					if res.Exists && res.Prefix != "" {
-						items = append(items, res.Prefix)
-					}
-					items = append(items, res.Dirs...)
-					return items
+					return nil
 				})
 			},
 			nil,
@@ -177,12 +167,9 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 	modelItems = append(modelItems, defaultModelChoice)
 	modelItems = append(modelItems, seenModels...)
 	modelItems = append(modelItems, customModelChoice)
-	pickedModel, _, err := a.find.Choose("Fork model ❯ ", "enter: choose model   esc: cancel", modelItems, nil)
+	pickedModel, err := chooseRequired("Fork model ❯ ", "enter: choose model   esc: cancel", modelItems)
 	if err != nil {
 		return err
-	}
-	if pickedModel == "" {
-		return context.Canceled
 	}
 	dstModel := ""
 	if pickedModel == customModelChoice {
@@ -203,7 +190,7 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 	if defaultName != "" && !strings.HasSuffix(defaultName, "(fork)") {
 		defaultName += " (fork)"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(caller.CLI(context.Background()), 60*time.Second)
 	defer cancel()
 	launch := true
 	res, err := svc.Fork(ctx, service.ForkOptions{
@@ -225,18 +212,12 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 	if destHost != "local" {
 		if h, ok := hostsByName(cfg.Hosts)[destHost]; ok {
 			if muxHasWindows(a.mux) {
-				cmd, cErr := remoteInteractiveCommandResolved(h, "attach", res.ID)
-				if cErr == nil {
-					dir := ""
-					if mux.HostTransportUsesRelativePaths(h) {
-						wd, wdErr := os.Getwd()
-						if wdErr != nil || wd == "" {
-							return fmt.Errorf("resolve working directory for remote host %q: %w", destHost, wdErr)
-						}
-						dir = wd
+				if cmd, cErr := remoteInteractiveCommandResolved(h, "attach", res.ID); cErr == nil {
+					dir, wdErr := hostTransportDir(h, destHost)
+					if wdErr != nil {
+						return wdErr
 					}
-					title := destHost + "-" + dstHarness
-					return a.mux.Open(dir, title, holdRemoteLaunchFailure(cmd), "", "", true)
+					return a.mux.Open(dir, destHost+"-"+dstHarness, holdRemoteLaunchFailure(cmd), "", "", true)
 				}
 			} else if cmd, cErr := remoteInteractiveCommand(h, "attach", res.ID); cErr == nil {
 				execRemoteAttachFn(cmd)
@@ -244,6 +225,14 @@ func (a App) forkSession(cfg config.Config, choice finder.Choice) error {
 		}
 	}
 	return nil
+}
+
+func hostDirEntries(res service.HostDirsResult) []string {
+	var items []string
+	if res.Exists && res.Prefix != "" {
+		items = append(items, res.Prefix)
+	}
+	return append(items, res.Dirs...)
 }
 
 func isRealForkModel(model string) bool {

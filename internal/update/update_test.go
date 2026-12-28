@@ -554,3 +554,143 @@ func TestRunRepeatedHostFlags(t *testing.T) {
 		t.Fatalf("unexpected batch results: %+v", batch.Results)
 	}
 }
+
+func TestReplacePreSwapIdentityAndCancellation(t *testing.T) {
+	newFixture := func(t *testing.T) (string, Info, transfer, []byte) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "ax")
+		if err := os.WriteFile(path, []byte("old"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		payload := archive(t, "ax")
+		i := installed()
+		req := transfer{From: i, To: "v1.1.0", Size: len(payload), Digest: hash(payload)}
+		return path, i, req, payload
+	}
+
+	t.Run("rejects executable replaced before swap", func(t *testing.T) {
+		path, i, req, payload := newFixture(t)
+		swapped := false
+		opts := replacePlatformOptions{
+			stagePattern: ".ax-stage-*.exe",
+			swap: func(stageName, dst string) error {
+				swapped = true
+				return swapExecutableRenameAside(stageName, dst)
+			},
+		}
+		verify := func(_ context.Context, file, tag string) error {
+			if file == path && tag == "v1.0.0" {
+				// Simulate concurrent binary replacement right before backup/swap.
+				alt := path + ".concurrent"
+				if err := os.WriteFile(alt, []byte("other"), 0o755); err != nil {
+					return err
+				}
+				return os.Rename(alt, path)
+			}
+			return nil
+		}
+		_, err := replaceWith(t.Context(), path, func() Info { return i }, verify, req, payload, opts)
+		if err == nil || !strings.Contains(err.Error(), "executable changed during update") {
+			t.Fatalf("expected executable changed error, got %v", err)
+		}
+		if swapped {
+			t.Fatal("swap was invoked despite pre-swap executable change")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "other" {
+			t.Fatalf("unexpected binary after aborted swap: %q (%v)", got, err)
+		}
+	})
+
+	t.Run("aborts on context cancellation before swap", func(t *testing.T) {
+		path, i, req, payload := newFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		swapped := false
+		opts := replacePlatformOptions{
+			stagePattern: ".ax-stage-*.exe",
+			swap: func(stageName, dst string) error {
+				swapped = true
+				return swapExecutableRenameAside(stageName, dst)
+			},
+		}
+		verify := func(_ context.Context, file, tag string) error {
+			if file == path && tag == "v1.0.0" {
+				cancel()
+			}
+			return nil
+		}
+		_, err := replaceWith(ctx, path, func() Info { return i }, verify, req, payload, opts)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if swapped {
+			t.Fatal("swap ran after cancellation")
+		}
+	})
+}
+
+func TestReplaceRenameAsideSwapAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ax.exe")
+	if err := os.WriteFile(path, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate an unrelated user file at path+".old"; rename-aside swap
+	// must never delete or overwrite it.
+	unrelatedOld := path + ".old"
+	if err := os.WriteFile(unrelatedOld, []byte("user-backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	i := Info{Protocol: 1, OS: "windows", Arch: "amd64", Distribution: "release", Version: "v1.0.0"}
+	payload := zipArchive(t, struct {
+		name string
+		mode os.FileMode
+		body string
+	}{name: "ax.exe", body: "new"})
+	cur := func() Info { return i }
+	verify := func(_ context.Context, file, tag string) error {
+		data, err := os.ReadFile(file)
+		if err != nil || string(data) != map[string]string{"v1.0.0": "old", "v1.1.0": "new"}[tag] {
+			return errors.New("wrong executable")
+		}
+		return nil
+	}
+	opts := replacePlatformOptions{
+		stagePattern: ".ax-stage-*.exe",
+		chmodStage:   false,
+		swap:         swapExecutableRenameAside,
+	}
+	req := transfer{From: i, To: "v1.1.0", Size: len(payload), Digest: hash(payload)}
+	if got, err := replaceWith(t.Context(), path, cur, verify, req, payload, opts); err != nil || got != "v1.1.0" {
+		t.Fatalf("rename-aside upgrade failed: got=%q err=%v", got, err)
+	}
+	if verify(t.Context(), path, "v1.1.0") != nil || verify(t.Context(), path+".previous", "v1.0.0") != nil {
+		t.Fatal("unexpected contents after rename-aside upgrade")
+	}
+	if got, err := os.ReadFile(unrelatedOld); err != nil || string(got) != "user-backup" {
+		t.Fatalf("unrelated %s modified or removed: %q (%v)", unrelatedOld, got, err)
+	}
+
+	// Failed stage rename must restore the displaced executable back into place.
+	if err := swapExecutableRenameAside(filepath.Join(dir, "missing-stage.exe"), path); err == nil {
+		t.Fatal("expected error when stage file is missing")
+	}
+	if verify(t.Context(), path, "v1.1.0") != nil {
+		t.Fatal("displaced executable was not restored after failed stage rename")
+	}
+
+	// Rollback through the same rename-aside path restores v1.0.0 and writes hold file.
+	i.Version = "v1.1.0"
+	back := transfer{From: i, Rollback: true}
+	if got, err := replaceWith(t.Context(), path, cur, verify, back, nil, opts); err != nil || got != "v1.0.0" {
+		t.Fatalf("rename-aside rollback failed: got=%q err=%v", got, err)
+	}
+	var held string
+	if verify(t.Context(), path, "v1.0.0") != nil || axdir.ReadJSON(holdPathFor(path), &held) != nil || held != "v1.1.0" {
+		t.Fatalf("rollback did not restore binary and hold v1.1.0: held=%q", held)
+	}
+	if got, err := os.ReadFile(unrelatedOld); err != nil || string(got) != "user-backup" {
+		t.Fatalf("unrelated %s modified or removed after rollback: %q (%v)", unrelatedOld, got, err)
+	}
+}

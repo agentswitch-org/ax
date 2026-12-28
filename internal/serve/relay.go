@@ -5,12 +5,11 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
-	"math"
+	"maps"
 	"net/http"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/build"
@@ -40,11 +39,7 @@ func NewPeerAuthenticator(shared string, named map[string]string, reservedSecret
 	}
 
 	seenDigests := map[[32]byte]string{}
-	keys := make([]string, 0, len(named))
-	for k := range named {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(named))
 
 	creds := make([]namedPeerCred, 0, len(keys))
 	seenNames := map[string]bool{}
@@ -264,184 +259,87 @@ func (s *Server) handlePeerConnect(w http.ResponseWriter, r *http.Request) {
 	_ = peerConn.Run(r.Context())
 }
 
-type relayFrameWriter struct {
-	mu   sync.Mutex
-	conn *websocket.Conn
-}
-
-func (w *relayFrameWriter) write(kind int, data []byte) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
-	}
-	return w.conn.WriteMessage(kind, data)
-}
-
-func (w *relayFrameWriter) text(v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return w.write(websocket.TextMessage, data)
-}
-
 func (s *Server) serveRelayPTYWebSocket(w http.ResponseWriter, r *http.Request, plan service.TerminalPlan) {
 	cols := parseRelayUint16Param(r, "cols", 120, 20, 400)
 	rows := parseRelayUint16Param(r, "rows", 36, 5, 200)
 
-	upgrader := websocket.Upgrader{
-		ReadBufferSize:  8192,
-		WriteBufferSize: 16384,
-		CheckOrigin:     s.sameOrigin,
-	}
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
+	ws := s.openPlannedTerminal(w, r, &plan)
+	if ws == nil {
 		return
 	}
-	s.telemetry.streamOpen("terminal")
-	s.logger.Debug("stream_open", "kind", "terminal")
-	defer func() {
-		s.telemetry.streamClose("terminal")
-		s.logger.Debug("stream_close", "kind", "terminal")
-	}()
-
-	ctx := r.Context()
-	writer := &relayFrameWriter{conn: conn}
-	id, _ := IdentityFromContext(ctx)
-	doneCh := make(chan struct{})
-	var closeOnce sync.Once
-	stop := func() {
-		closeOnce.Do(func() {
-			close(doneCh)
-			_ = conn.Close()
-		})
-	}
-	unregister := s.cookies.RegisterStream(id.SessionNonce, stop)
-	defer func() {
-		stop()
-		unregister()
-	}()
-
-	go func() {
-		ticker := time.NewTicker(s.pingEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				stop()
-				return
-			case <-doneCh:
-				return
-			case <-ticker.C:
-				if _, ok := s.authenticate(r); !ok || writer.write(websocket.PingMessage, nil) != nil {
-					stop()
-					return
-				}
-			}
-		}
-	}()
-
+	defer ws.close()
+	ctx, conn, writer := ws.ctx, ws.conn, ws.writer
 	stream, err := s.svc.OpenRelayPTY(ctx, plan, cols, rows)
 	if err != nil {
-		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
+		_ = writer.errMsg(err.Error())
 		return
 	}
 	defer stream.Close()
 
-	_ = writer.text(map[string]any{
-		"type":    "meta",
-		"label":   plan.Label,
-		"harness": plan.Harness,
-		"target":  plan.Target,
-		"mode":    plan.Mode,
-		"cols":    cols,
-		"rows":    rows,
-	})
+	// Managed connectors acknowledge only after the generation-pinned
+	// broker connection succeeds. Legacy connectors send no ready frame.
+	var ready atomic.Bool
+	ready.Store(plan.RunID == "")
+	if ready.Load() && writer.text(terminalMeta(plan, cols, rows)) != nil {
+		return
+	}
 
+	// Never forward even an eager client's input to a legacy connector
+	// which has not acknowledged the pinned run.
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
+		defer stream.Close()
 		conn.SetReadLimit(1 << 20)
 		for {
-			mt, payload, rErr := conn.ReadMessage()
-			if rErr != nil {
-				stream.Close()
+			ev, rErr := readTerminalInput(conn)
+			if rErr != nil || !ready.Load() {
 				return
 			}
-			switch mt {
-			case websocket.BinaryMessage:
-				if len(payload) > 0 {
-					if err := stream.Write(payload); err != nil {
-						return
-					}
+			if ev.Cols != 0 {
+				if err := stream.Resize(ev.Cols, ev.Rows); err != nil {
+					return
 				}
-			case websocket.TextMessage:
-				var msg struct {
-					Type string `json:"type"`
-					Cols int    `json:"cols"`
-					Rows int    `json:"rows"`
-				}
-				if json.Unmarshal(payload, &msg) == nil && msg.Type == "resize" {
-					c := clampRelayUint16(msg.Cols, 20, 400)
-					rw := clampRelayUint16(msg.Rows, 5, 200)
-					_ = stream.Resize(c, rw)
-				}
+			} else if err := stream.Write(ev.Data); err != nil {
+				return
 			}
 		}
 	}()
 
 	for ev := range stream.Events() {
+		if ev.Ready {
+			if plan.RunID == "" {
+				_ = writer.errMsg("select the current managed Session and run")
+				break
+			}
+			if !ready.Load() {
+				ready.Store(true)
+				if writer.text(terminalMeta(plan, cols, rows)) != nil {
+					break
+				}
+			}
+		}
 		if len(ev.Data) > 0 {
+			if !ready.Load() {
+				_ = writer.errMsg("peer did not confirm managed terminal")
+				break
+			}
 			stream.ConsumeBytes(len(ev.Data))
 			if err := writer.write(websocket.BinaryMessage, ev.Data); err != nil {
-				stop()
+				ws.stop()
 				<-readDone
 				return
 			}
 		}
 		if ev.Closed {
 			if ev.Error != "" {
-				_ = writer.text(map[string]any{"type": "error", "message": ev.Error})
+				_ = writer.errMsg(ev.Error)
 			} else {
-				_ = writer.text(map[string]any{"type": "exit", "code": ev.ExitCode})
+				_ = writer.exit(ev.ExitCode)
 			}
-			stop()
-			<-readDone
-			return
+			break
 		}
 	}
-	stop()
+	ws.stop()
 	<-readDone
-}
-
-func parseRelayUint16Param(r *http.Request, key string, def, lo, hi uint16) uint16 {
-	raw := strings.TrimSpace(r.URL.Query().Get(key))
-	if raw == "" {
-		return def
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil {
-		return def
-	}
-	return clampRelayUint16(v, lo, hi)
-}
-
-func clampRelayUint16(v int, lo, hi uint16) uint16 {
-	if lo > hi {
-		lo, hi = hi, lo
-	}
-	if v <= int(lo) {
-		return lo
-	}
-	if v >= int(hi) {
-		return hi
-	}
-	if v < 0 {
-		return 0
-	}
-	if v > math.MaxUint16 {
-		return math.MaxUint16
-	}
-	return uint16(v)
 }

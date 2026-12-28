@@ -54,17 +54,21 @@ func processStartToken(pid int) string {
 	return "pslstart:" + start
 }
 
-func procStatStartToken(pid int) string {
+func procStatFields(pid int) []string {
 	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return ""
+		return nil
 	}
 	stat := string(data)
 	end := strings.LastIndex(stat, ") ")
 	if end < 0 {
-		return ""
+		return nil
 	}
-	fields := strings.Fields(stat[end+2:])
+	return strings.Fields(stat[end+2:])
+}
+
+func procStatStartToken(pid int) string {
+	fields := procStatFields(pid)
 	if len(fields) <= 19 || fields[0] == "Z" || fields[0] == "X" {
 		return ""
 	}
@@ -91,30 +95,12 @@ func IsAncestorPID(ancestor, pid int) bool {
 	return false
 }
 
-func parentPID(pid int) int {
-	if runtime.GOOS == "linux" {
-		if data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat")); err == nil {
-			stat := string(data)
-			if end := strings.LastIndex(stat, ") "); end >= 0 {
-				fields := strings.Fields(stat[end+2:])
-				if len(fields) > 1 {
-					if ppid, err := strconv.Atoi(fields[1]); err == nil {
-						return ppid
-					}
-				}
-			}
-		}
-		return 0
+// CallerAncestors walks once for all candidate owners. Tool shells and
+// wrappers may drop AX_SESSION_ID or inherit it from an earlier conversation.
+func CallerAncestors() []int {
+	chain := make([]int, 0, 16)
+	for pid := os.Getppid(); pid > 1 && len(chain) < cap(chain); pid = parentPID(pid) {
+		chain = append(chain, pid)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-o", "ppid=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return 0
-	}
-	ppid, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
-		return 0
-	}
-	return ppid
+	return chain
 }

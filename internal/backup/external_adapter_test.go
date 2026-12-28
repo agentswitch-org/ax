@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/adapter"
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/backup"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/harness"
@@ -97,5 +98,18 @@ func TestExternalAdapterBackupAndRestoreEndToEnd(t *testing.T) {
 	}
 	if restored.Forked != 1 || restored.Errors != 0 {
 		t.Fatalf("unexpected external adapter restore result: %+v", restored)
+	}
+
+	// AX metadata is separate from the adapter's already committed import.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := os.WriteFile(filepath.Join(axdir.State(), "meta"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := backup.Restore(ctx, cfg, backup.RestoreOptions{
+		From: "lab", ArchiveRef: created.Filename, All: true,
+		DirOverride: dstDir, Conflict: backup.ConflictFork,
+	})
+	if err != nil || partial.Errors != 1 || !partial.Written {
+		t.Fatalf("adapter publication lost on metadata error: %+v, %v", partial, err)
 	}
 }

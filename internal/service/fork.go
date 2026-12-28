@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -24,19 +26,33 @@ const (
 	maxForkIRBytes      = 64 << 20
 )
 
+// Fork reads a saved transcript into a new identity. A journal observation
+// doesn't preclude that read, but a raw terminal is never a transcript.
+func checkForkSource(id string, row session.Session) error {
+	if row.LivePane != "" || row.NonAgent || adopt.IsNativeID(id) || adopt.IsNonAgentID(id) {
+		return fmt.Errorf("%w: fork requires a saved Session", ErrInvalidInput)
+	}
+	return nil
+}
+
 type ForkOptions struct {
-	ID       string          `json:"id"`
-	DestHost string          `json:"dest_host,omitempty"`
-	Harness  string          `json:"harness,omitempty"`
-	Dir      string          `json:"dir,omitempty"`
-	Model    string          `json:"model,omitempty"`
-	Name     string          `json:"name,omitempty"`
-	Yolo     bool            `json:"yolo,omitempty"`
-	Args     string          `json:"args,omitempty"`
-	Target   string          `json:"target,omitempty"`
-	Location *TargetLocation `json:"location,omitempty"`
-	Launch   *bool           `json:"launch,omitempty"`
-	Focus    bool            `json:"focus,omitempty"`
+	ID        string          `json:"id"`
+	DestHost  string          `json:"dest_host,omitempty"`
+	Harness   string          `json:"harness,omitempty"`
+	Dir       string          `json:"dir,omitempty"`
+	Model     string          `json:"model,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Yolo      bool            `json:"yolo,omitempty"`
+	Args      string          `json:"args,omitempty"`
+	Target    string          `json:"target,omitempty"`
+	Location  *TargetLocation `json:"location,omitempty"`
+	Launch    *bool           `json:"launch,omitempty"`
+	Focus     bool            `json:"focus,omitempty"`
+	AllowLoss *bool           `json:"allow_loss,omitempty"`
+}
+
+func forkAllowsLoss(opt *bool) bool {
+	return opt != nil && *opt
 }
 
 type ForkResult struct {
@@ -75,37 +91,35 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		srcSess      session.Session
 		conv         convert.Conversation
 	)
-	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, opts.ID); isPeer {
+	if r, isPeer, pErr := s.resolvePeerRouteInfo(cfg, opts.ID, nil); isPeer {
 		if pErr != nil {
 			return ForkResult{}, pErr
 		}
-		srcHost = host
-		wantOwner := "ssh"
-		if useRelay {
-			wantOwner = "relay"
-		}
-		srcOwnerKind = wantOwner
-		if resolved, _, rErr := s.resolveSessionForOwner(cfg, host+"/"+remoteID, wantOwner, relayConn); rErr == nil {
+		srcHost, srcOwnerKind = r.host, r.ownerKind()
+		if resolved, _, rErr := s.resolveSessionForOwner(cfg, r.host+"/"+r.id, srcOwnerKind, r.conn); rErr == nil {
 			srcSess = resolved
 		}
-		if useRelay {
+		if err := checkForkSource(r.id, srcSess); err != nil {
+			return ForkResult{}, err
+		}
+		if r.relay {
 			// With an explicit destination directory and harness we don't need
 			// transcript metadata to fill defaults. Keep same-owner forks on
 			// that connection. Never replay a write if its reply is lost.
-			rp, pErr := s.requireExpectedRelayConn(host, relayConn)
+			rp, pErr := s.requireExpectedRelayConn(r.host, r.conn)
 			if pErr != nil {
 				return ForkResult{}, pErr
 			}
-			if rp.cap.LocalFork && (rawDestHost == host || rawDestHost == "") && strings.TrimSpace(opts.Dir) != "" && strings.TrimSpace(opts.Harness) != "" {
-				localForkID, srcRelayConn = remoteID, relayConn
+			if rp.cap.LocalFork && (rawDestHost == r.host || rawDestHost == "") && strings.TrimSpace(opts.Dir) != "" && strings.TrimSpace(opts.Harness) != "" {
+				localForkID, srcRelayConn = r.id, r.conn
 			} else {
-				conv, srcRelayConn, err = s.relayExportIR(ctx, host, remoteID, relayConn)
+				conv, srcRelayConn, err = s.relayExportIR(ctx, r.host, r.id, r.conn)
 			}
 		} else {
-			if h, ok := findConfiguredHost(cfg, host); ok {
+			if h, ok := findConfiguredHost(cfg, r.host); ok {
 				srcSSHTarget = sshTargetKey(h)
 			}
-			conv, err = peerExportIR(ctx, cfg, host, remoteID)
+			conv, err = peerExportIR(ctx, cfg, r.host, r.id)
 		}
 		if err != nil {
 			return ForkResult{}, err
@@ -115,13 +129,16 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		if err != nil {
 			return ForkResult{}, err
 		}
+		if err := checkForkSource(srcSess.ID, srcSess); err != nil {
+			return ForkResult{}, err
+		}
 		srcH, _ := lookupHarness(cfg.Harnesses, srcSess.Harness)
 		var destination string
 		if rawDestHost == "" || strings.EqualFold(rawDestHost, "local") {
 			dstH, _ := lookupHarness(cfg.Harnesses, cmp.Or(strings.TrimSpace(opts.Harness), srcSess.Harness))
 			destination = dstH.Format
 		}
-		conv, err = convert.LoadForForkTo(cmp.Or(srcH.Format, srcSess.Format, srcSess.Harness), srcSess, destination)
+		conv, err = convert.LoadForForkTo(cfg, cmp.Or(srcH.Format, srcSess.Format, srcSess.Harness), srcSess, destination)
 		if err != nil {
 			return ForkResult{}, err
 		}
@@ -166,6 +183,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 	}
 
 	shouldLaunch := opts.Launch == nil || *opts.Launch
+	allowLoss := forkAllowsLoss(opts.AllowLoss)
 
 	if destHost == "" {
 		dstH, ok := lookupHarness(cfg.Harnesses, dstHarnessName)
@@ -186,7 +204,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		if dstName != "" {
 			conv.Source.Name = dstName
 		}
-		writeRes, wErr := convert.Write(conv, dstH, true)
+		writeRes, wErr := convert.Write(conv, dstH, allowLoss)
 		if wErr != nil {
 			return ForkResult{}, wErr
 		}
@@ -207,7 +225,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			Notes:    writeRes.Notes,
 		}
 		if shouldLaunch {
-			if m == nil || !m.Active() || !m.HasWindows() {
+			if !hasLaunchMux(m) && (!s.canStartDetached(cfg) || opts.Location != nil || opts.Target != "") {
 				res.LaunchError = ErrNoMux.Error()
 			} else {
 				newSess := session.Session{
@@ -219,29 +237,67 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 						Name:    dstName,
 						Title:   cmp.Or(dstName, conv.Source.Title, filepath.Base(absDir)),
 					},
-					Format:   dstH.Format,
-					File:     writeRes.Path,
-					Database: antigravitySummaryDB(dstH),
+					Format: dstH.Format,
 				}
-				cmd, placeDir, bErr := buildResumeCommandWithModel(cfg, dstH, newSess, dstModel, opts.Yolo, dstArgs)
+				if dstH.Format == "opencode" {
+					// The writer inserts session_v2. Its path is the selected
+					// database, not the preview file generated on indexing.
+					newSess.Database = writeRes.Path
+					newSess.Isolated = true
+				} else {
+					newSess.File = writeRes.Path
+					newSess.Database = antigravitySummaryDB(dstH)
+				}
+				if !hasLaunchMux(m) {
+					if _, err := s.resumeDetached(ctx, cfg, dstH, newSess, dstModel, opts.Yolo, dstArgs); err != nil {
+						res.LaunchError = err.Error()
+					} else {
+						res.Launched = true
+					}
+					s.NotifyRefresh()
+					return res, nil
+				}
+				resume, bErr := planResumeCommand(ctx, cfg, dstH, newSess, dstModel, opts.Yolo, dstArgs, false)
 				if bErr != nil {
 					res.LaunchError = bErr.Error()
 				} else {
 					var (
-						placedLoc mux.Location
-						paneID    string
-						openErr   error
+						placedLoc   mux.Location
+						paneID      string
+						openErr     error
+						destination string
 					)
-					destination := cmp.Or(strings.TrimSpace(opts.Target), cfg.MuxGroup)
 					if opts.Location != nil {
 						destination = opts.Location.Instance
-						placedLoc, paneID, openErr = s.placeAgentInLocation(cfg, m, opts.Location, placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), newSess.ID, cmd)
 					} else {
-						openErr = m.Open(placeDir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), cmd, newSess.ID, destination, opts.Focus)
+						// Use local labels for placement only, not as metadata on the copy.
+						var labels []string
+						if srcHost == "" {
+							labels = srcSess.Labels
+						}
+						destination, openErr = launchTarget(m, cfg, strings.TrimSpace(opts.Target), labels, absDir, opts.Focus)
+					}
+					confirmRoute := openErr == nil && resume.trackRoute && routedMuxBackend(m, cfg, destination)
+					var cancelLaunch func()
+					if confirmRoute && resume.key != "" {
+						cancelLaunch, openErr = broker.ExpectLaunch(newSess.ID, resume.key)
+					}
+					if cancelLaunch != nil {
+						defer cancelLaunch()
 					}
 					if openErr == nil {
+						if opts.Location != nil {
+							placedLoc, paneID, openErr = s.placeAgentInLocation(cfg, m, opts.Location, resume.dir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), newSess.ID, resume.command)
+							if openErr == nil {
+								openErr = focusPlacedRex(m, placedLoc, paneID, opts.Focus)
+							}
+						} else {
+							openErr = m.Open(resume.dir, view.WindowTitle(newSess, mux.BackendName(m, cfg)), resume.command, newSess.ID, destination, opts.Focus)
+						}
+					}
+					if openErr == nil && confirmRoute {
 						var confirmed mux.Pane
-						confirmed, openErr = confirmOMPResume(ctx, m, cfg, dstH, destination, dstArgs, newSess.ID, paneID)
+						confirmed, _, openErr = waitForRoutedLaunchOwner(ctx, m, newSess.ID, paneID, resume.key, resume.key != "")
 						if confirmed.ID != "" {
 							placedLoc, paneID = confirmed.Location, confirmed.ID
 						}
@@ -282,6 +338,9 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 		}
 	}
 	if useDestRelay {
+		if err := validateRelayDestination(destHost, opts.Location); err != nil {
+			return ForkResult{}, err
+		}
 		conv.Source.Dir = dstDir
 		if dstName != "" && conv.Source.Title == "" {
 			conv.Source.Title = dstName
@@ -298,6 +357,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 			Location:     toPeerLinkLocation(opts.Location, destHost),
 			Launch:       shouldLaunch,
 			Focus:        opts.Focus,
+			AllowLoss:    &allowLoss,
 		}
 		var res ForkResult
 		rConn := expectedRelayConn
@@ -330,6 +390,9 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 	if samePeerHost && srcOwnerKind == "ssh" && srcSSHTarget != "" && sshTargetKey(dstHostCfg) != srcSSHTarget {
 		return ForkResult{}, fmt.Errorf("%w: peer endpoint changed during fork on %s", ErrNotFound, destHost)
 	}
+	if err := s.checkSSHPeerScope(ctx, dstHostCfg, ScopeSessionLifecycle); err != nil {
+		return ForkResult{}, err
+	}
 	resolvedDir, dirErr := verifyRemoteDir(ctx, dstHostCfg, dstDir)
 	if dirErr != nil {
 		return ForkResult{}, dirErr
@@ -339,7 +402,7 @@ func (s *Service) Fork(ctx context.Context, opts ForkOptions) (ForkResult, error
 	if dstName != "" && conv.Source.Title == "" {
 		conv.Source.Title = dstName
 	}
-	writeRes, err := peerImportIR(ctx, cfg, destHost, conv, dstHarnessName, dstDir, dstName)
+	writeRes, err := peerImportIR(ctx, cfg, destHost, conv, dstHarnessName, dstDir, dstName, allowLoss)
 	if err != nil {
 		return ForkResult{}, err
 	}
@@ -425,7 +488,7 @@ func peerExportIR(ctx context.Context, cfg config.Config, host, id string) (conv
 	return conv, nil
 }
 
-func peerImportIR(ctx context.Context, cfg config.Config, host string, conv convert.Conversation, harnessName, dir, name string) (convert.Result, error) {
+func peerImportIR(ctx context.Context, cfg config.Config, host string, conv convert.Conversation, harnessName, dir, name string, allowLoss bool) (convert.Result, error) {
 	h, ok := findConfiguredHost(cfg, host)
 	if !ok {
 		return convert.Result{}, fmt.Errorf("%w: unknown host %q", ErrInvalidInput, host)
@@ -437,19 +500,20 @@ func peerImportIR(ctx context.Context, cfg config.Config, host string, conv conv
 	if len(payload) > maxForkIRBytes {
 		return convert.Result{}, fmt.Errorf("%w: session transcript exceeds 64 MiB transfer limit", ErrInvalidInput)
 	}
-	args := []string{"convert", "--import-ir", "--to=" + harnessName, "--dir=" + dir, "--allow-loss", "--json"}
+	args := []string{"convert", "--import-ir", "--to=" + harnessName, "--dir=" + dir, "--json"}
+	if allowLoss {
+		args = append(args, "--allow-loss")
+	}
 	if name != "" {
 		args = append(args, "--name="+name)
 	}
-	cmd, err := remoteAXCommand(h, false, args...)
+	cmd, err := remoteAXAction(ctx, h, false, args...)
 	if err != nil {
 		return convert.Result{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	pctx, cancel := context.WithTimeout(ctx, forkTransferTimeout)
-	defer cancel()
-	out, err := execRemoteHostWithStdinLimited(pctx, cmd, payload, 1<<20)
+	out, err := execSSHCommandStdin(ctx, h, cmd, forkTransferTimeout, "import forked Session", payload, 1<<20)
 	if err != nil {
-		return convert.Result{}, peerExecErr("import forked Session", host, err)
+		return convert.Result{}, err
 	}
 	var report struct {
 		convert.Result

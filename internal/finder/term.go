@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -20,6 +23,7 @@ type evType int
 const (
 	evRune evType = iota
 	evEnter
+	evShiftEnter
 	evEsc
 	evTab
 	evBack
@@ -34,6 +38,13 @@ const (
 	evCycle // popup binding, not a terminal escape sequence
 	evAction
 	evHold
+	evDelete
+	evHome
+	evEnd
+	evPgUp
+	evPgDn
+	evPasteStart
+	evPasteEnd
 	evEOF
 )
 
@@ -51,6 +62,7 @@ var (
 	sharedOld    *termState
 	sharedStop   chan struct{}
 	sharedCancel func()
+	sharedDone   <-chan struct{}
 )
 
 var (
@@ -77,6 +89,9 @@ func sharedInput() (*os.File, *termState, chan ev, error) {
 	if sharedTTY != nil {
 		return sharedTTY, sharedOld, sharedEvents, nil
 	}
+	if !inputReaderExited() {
+		return nil, nil, nil, errInputReaderBusy
+	}
 	tty, err := openTTY()
 	if err != nil {
 		return nil, nil, nil, err
@@ -93,6 +108,7 @@ func sharedInput() (*os.File, *termState, chan ev, error) {
 		return nil, nil, nil, err
 	}
 	sharedTTY, sharedOld, sharedEvents, sharedStop, sharedCancel = tty, old, events, stop, cancel
+	sharedDone = done
 	return tty, old, events, nil
 }
 
@@ -112,16 +128,33 @@ func waitReaderExit(done <-chan struct{}) bool {
 	}
 }
 
-func shutdownInput() {
+var errInputReaderBusy = errors.New("terminal input reader has not stopped")
+
+// Called with inputMu held. A Windows console read can outlive cancellation
+// and its closed handle. Only the reader's exit releases the input stream.
+func inputReaderExited() bool {
+	if sharedDone == nil {
+		return true
+	}
+	select {
+	case <-sharedDone:
+		sharedDone = nil
+		return true
+	default:
+		return false
+	}
+}
+
+func shutdownInput() bool {
 	inputMu.Lock()
 	defer inputMu.Unlock()
-	if sharedTTY == nil {
-		return
+	if sharedTTY != nil {
+		restoreInput(sharedTTY, sharedOld)
+		close(sharedStop)
+		sharedCancel()
+		sharedTTY, sharedOld, sharedEvents, sharedStop, sharedCancel = nil, nil, nil, nil, nil
 	}
-	restoreInput(sharedTTY, sharedOld)
-	close(sharedStop)
-	sharedCancel()
-	sharedTTY, sharedOld, sharedEvents, sharedStop, sharedCancel = nil, nil, nil, nil, nil
+	return inputReaderExited()
 }
 
 type screen struct {
@@ -135,7 +168,71 @@ type screen struct {
 	stopTerm   func()
 	lastFrame  []string
 	mouse      bool
+	paste      bool
+	editorKeys bool
 	tsp        bool
+}
+
+var bracketedPasteMode atomic.Bool
+
+const (
+	bracketedPasteOn   = "\x1b[?2004h"
+	bracketedPasteOff  = "\x1b[?2004l"
+	modifyOtherKeysOn  = "\x1b[>4;2m"
+	modifyOtherKeysOff = "\x1b[>4;0m"
+	kittyKeyboardPush  = "\x1b[>1u"
+	kittyKeyboardPop   = "\x1b[<u"
+)
+
+func (s *screen) setBracketedPaste(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.paste = enabled
+	bracketedPasteMode.Store(enabled)
+	if s.out == nil {
+		return
+	}
+	if enabled {
+		s.out.WriteString(bracketedPasteOn)
+	} else {
+		s.out.WriteString(bracketedPasteOff)
+	}
+}
+
+// setAXQLEditorModes negotiates bracketed paste plus modified-Enter reporting
+// (xterm modifyOtherKeys level 2 and Kitty keyboard protocol flag 1 push/pop)
+// strictly for the lifetime of the AXQL query form, restoring terminal state
+// in balanced reverse order on close or teardown.
+func (s *screen) setAXQLEditorModes(enabled bool) {
+	if s == nil {
+		return
+	}
+	if enabled {
+		already := s.editorKeys
+		s.paste = true
+		s.editorKeys = true
+		bracketedPasteMode.Store(true)
+		if s.out != nil {
+			if !already {
+				s.out.WriteString(bracketedPasteOn + modifyOtherKeysOn + kittyKeyboardPush)
+			} else {
+				s.out.WriteString(bracketedPasteOn)
+			}
+		}
+		return
+	}
+	wasEditor := s.editorKeys
+	s.editorKeys = false
+	s.paste = false
+	bracketedPasteMode.Store(false)
+	if s.out != nil {
+		if wasEditor {
+			s.out.WriteString(kittyKeyboardPop + modifyOtherKeysOff + bracketedPasteOff)
+		} else {
+			s.out.WriteString(bracketedPasteOff)
+		}
+	}
 }
 
 const reportingModeResets = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?9001l"
@@ -244,10 +341,11 @@ func openScreenWithTSP(tsp bool) (*screen, error) {
 	return s, nil
 }
 
-func (s *screen) close() {
-	if s.stopResize == nil && s.stopTerm == nil {
-		return
-	}
+func (s *screen) teardownDisplay() {
+	wasEditor := s.editorKeys
+	s.editorKeys = false
+	s.paste = false
+	bracketedPasteMode.Store(false)
 	if s.stopTerm != nil {
 		s.stopTerm()
 		s.stopTerm = nil
@@ -257,29 +355,30 @@ func (s *screen) close() {
 		s.stopResize = nil
 	}
 	if s.out != nil {
+		if wasEditor {
+			s.out.WriteString(kittyKeyboardPop + modifyOtherKeysOff)
+		}
 		s.out.WriteString(s.teardownSequence())
 	}
+}
+
+func (s *screen) close() {
+	if s.stopResize == nil && s.stopTerm == nil {
+		return
+	}
+	s.teardownDisplay()
 	if s.tty != nil {
 		restoreInput(s.tty, s.old)
 	}
 	restoreSharedOutputMode()
 }
 
-func (s *screen) suspend() {
-	if s.stopTerm != nil {
-		s.stopTerm()
-		s.stopTerm = nil
-	}
-	if s.stopResize != nil {
-		s.stopResize()
-		s.stopResize = nil
-	}
-	if s.out != nil {
-		s.out.WriteString(s.teardownSequence())
-	}
+func (s *screen) suspend() bool {
+	s.teardownDisplay()
 	restoreSharedOutputMode()
-	shutdownInput()
+	stopped := shutdownInput()
 	s.tty, s.old = nil, nil
+	return stopped
 }
 
 func (s *screen) resume() error {
@@ -298,7 +397,7 @@ func (s *screen) resume() error {
 	}
 	s.tty, s.old, s.events, s.out = tty, old, events, out
 	s.stopResize = s.watchResize()
-	s.stopTerm = s.watchTerm()
+	s.stopTerm = s.watchTermSignals(terminalExitSignals...)
 	s.measure()
 	s.out.WriteString(s.enterSequence())
 	s.lastFrame = nil
@@ -402,7 +501,12 @@ func closeOutputForExec() {
 }
 
 func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-chan struct{}) {
+	decodeInputWithPaste(read, out, stop, nil)
+}
+
+func decodeInputWithPaste(read func(time.Duration) (byte, error), out chan<- ev, stop <-chan struct{}, pasteOn *atomic.Bool) {
 	mode := ""
+	pasting := false
 	pending := make([]byte, 0, 65)
 	stringEscape := false
 	isAPC := false
@@ -440,7 +544,15 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 			case ']', 'P', 'X', '^', '_':
 				mode, stringEscape, isAPC, apcOverflow = "string", false, b == '_', false
 			default:
-				if !sendEv(out, stop, ev{t: evEsc}) || !emitKey(out, stop, b) {
+				if !sendEv(out, stop, ev{t: evEsc}) {
+					return
+				}
+				if b >= 0x80 {
+					pending = append(pending[:0], b)
+					if !utf8.FullRune(pending) {
+						mode = "utf8"
+					}
+				} else if !emitKeyWithMode(out, stop, b, pasteOn) {
 					return
 				}
 			}
@@ -486,7 +598,19 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 			mode = ""
 			if b == 'M' && len(pending) == 0 {
 				mode = "x10"
-			} else if b >= 0x40 && b <= 0x7e && !emitCSI(out, stop, b, pending) {
+			} else if b == '~' && string(pending) == "200" && pasteOn != nil {
+				// Reporting can turn off while the terminal's opener is still
+				// in transit. The bracket itself identifies pasted input.
+				pasting = true
+				if !sendEv(out, stop, ev{t: evPasteStart}) {
+					return
+				}
+			} else if b == '~' && string(pending) == "201" && pasting {
+				pasting = false
+				if !sendEv(out, stop, ev{t: evPasteEnd}) {
+					return
+				}
+			} else if b >= 0x40 && b <= 0x7e && !emitCSI(out, stop, b, pending, pasteOn) {
 				return
 			}
 		case "x10":
@@ -498,10 +622,33 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 				}
 			}
 		case "utf8":
-			pending = append(pending, b)
-			if utf8.FullRune(pending) {
-				mode = ""
-				if r, _ := utf8.DecodeRune(pending); r != utf8.RuneError && !sendEv(out, stop, ev{t: evRune, r: r}) {
+			if b >= 0x80 && b < 0xc0 {
+				pending = append(pending, b)
+				if utf8.FullRune(pending) {
+					mode = ""
+					if r, _ := utf8.DecodeRune(pending); r != utf8.RuneError && !sendEv(out, stop, ev{t: evRune, r: r}) {
+						return
+					}
+					pending = pending[:0]
+				}
+				continue
+			}
+			// Truncated/invalid UTF-8 sequence interrupted by ASCII, ESC, or a
+			// new lead byte: drop the incomplete prefix and re-process b so
+			// escape sequences such as bracketed paste end (\x1b[201~) are never
+			// swallowed.
+			mode = ""
+			pending = pending[:0]
+			switch {
+			case b == 0x1b:
+				mode = "escape"
+			case b >= 0x80:
+				pending = append(pending[:0], b)
+				if !utf8.FullRune(pending) {
+					mode = "utf8"
+				}
+			default:
+				if !emitKeyWithMode(out, stop, b, pasteOn) {
 					return
 				}
 			}
@@ -515,7 +662,7 @@ func decodeInput(read func(time.Duration) (byte, error), out chan<- ev, stop <-c
 					mode = "utf8"
 				}
 			default:
-				if !emitKey(out, stop, b) {
+				if !emitKeyWithMode(out, stop, b, pasteOn) {
 					return
 				}
 			}
@@ -562,17 +709,216 @@ func emitAPC(out chan<- ev, stop <-chan struct{}, raw []byte) bool {
 	return sendEv(out, stop, ev{t: evHold, r: key, holdOn: on})
 }
 
-func emitCSI(out chan<- ev, stop <-chan struct{}, final byte, params []byte) bool {
+func isPrintableKittyCodepoint(r int) bool {
+	return r >= 0x20 && r != 0x7f &&
+		!(r >= 0x80 && r <= 0x9f) &&
+		!(r >= 0xE000 && r <= 0xF8FF) &&
+		r <= utf8.MaxRune && utf8.ValidRune(rune(r))
+}
+
+// parseCSIMods decodes xterm/Kitty CSI modifier parameters of the form
+// "<mod>[:<event_type>]" where mod = 1 + bitmask (Shift=1, Alt=2, Ctrl=4,
+// CapsLock=64, NumLock=128) and event_type is 1=press, 2=repeat, 3=release.
+func parseCSIMods(mods string) (activeMods, eventType int, ok bool) {
+	if mods == "" {
+		return 0, 1, true
+	}
+	modStr, evStr, hasEv := strings.Cut(mods, ":")
+	eventType = 1
+	if hasEv {
+		switch evStr {
+		case "", "1":
+			eventType = 1
+		case "2":
+			eventType = 2
+		case "3":
+			eventType = 3
+		default:
+			return 0, 0, false
+		}
+	}
+	modNum := 1
+	if modStr != "" {
+		n, err := strconv.Atoi(modStr)
+		if err != nil || n < 1 {
+			return 0, 0, false
+		}
+		modNum = n
+	}
+	// Mask out CapsLock (64) and NumLock (128) lock bits.
+	activeMods = (modNum - 1) &^ (64 | 128)
+	return activeMods, eventType, true
+}
+
+func emitEditorModifiedKey(out chan<- ev, stop <-chan struct{}, code, shiftedCode, activeMods, eventType int) bool {
+	// Never act on key release (:3).
+	if eventType == 3 {
+		return true
+	}
+	switch code {
+	case 13, 57414: // Enter / Kitty KP_ENTER
+		switch activeMods {
+		case 0:
+			return sendEv(out, stop, ev{t: evEnter})
+		case 1: // Shift+Enter: press only, never repeat (:2) or release (:3)
+			if eventType == 1 {
+				return sendEv(out, stop, ev{t: evShiftEnter})
+			}
+		case 4: // Ctrl+Enter fallback: press only, never repeat (:2) or release (:3)
+			if eventType == 1 {
+				return sendEv(out, stop, ev{t: evCtrl, r: 'r'})
+			}
+		}
+		return true
+	case 27: // Esc (Kitty flag 1)
+		if activeMods == 0 && eventType == 1 {
+			return sendEv(out, stop, ev{t: evEsc})
+		}
+		return true
+	case 9: // Tab
+		if activeMods == 0 {
+			return sendEv(out, stop, ev{t: evTab})
+		}
+		return true
+	case 127, 8: // Backspace
+		if activeMods == 0 {
+			return sendEv(out, stop, ev{t: evBack})
+		}
+		return true
+	}
+	// Kitty may report Ctrl-^ as Ctrl+Shift+6, with or without
+	// the shifted codepoint. Prefer the terminal's keyboard layout.
+	if activeMods == 4 || activeMods == 5 {
+		key := code
+		if activeMods == 5 {
+			switch {
+			case shiftedCode != 0:
+				key = shiftedCode
+			case code == '2':
+				key = '@'
+			case code == '6':
+				key = '^'
+			case code == '-':
+				key = '_'
+			}
+		}
+		switch key {
+		case ' ': // Ctrl-Space and Ctrl-@ both encode NUL.
+			return sendEv(out, stop, ev{t: evCtrl, r: '@'})
+		case '@', '[', '\\', ']', '^', '_':
+			return sendEv(out, stop, ev{t: evCtrl, r: rune(key)})
+		}
+	}
+	// Ctrl+<letter> in Kitty flag 1 / modifyOtherKeys.
+	if activeMods == 4 && ((code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z')) {
+		r := rune(code | 0x20)
+		switch r {
+		case 'c':
+			if eventType == 1 {
+				return sendEv(out, stop, ev{t: evCtrlC})
+			}
+			return true
+		case 'r', 'x':
+			// Never repeat execution or an external editor launch.
+			if eventType == 1 {
+				return sendEv(out, stop, ev{t: evCtrl, r: r})
+			}
+			return true
+		default:
+			return sendEv(out, stop, ev{t: evCtrl, r: r})
+		}
+	}
+	// Plain or shifted printable Unicode codepoint (including 4-byte runes above
+	// U+FFFF, while excluding Kitty BMP PUA functional keys 0xE000..0xF8FF).
+	if activeMods == 0 && isPrintableKittyCodepoint(code) {
+		return sendEv(out, stop, ev{t: evRune, r: rune(code)})
+	}
+	if activeMods == 1 {
+		r := shiftedCode
+		if r <= 0 {
+			if code >= 'a' && code <= 'z' {
+				r = code - 'a' + 'A'
+			} else {
+				r = code
+			}
+		}
+		if isPrintableKittyCodepoint(r) {
+			return sendEv(out, stop, ev{t: evRune, r: rune(r)})
+		}
+	}
+	return true
+}
+
+func emitCSI(out chan<- ev, stop <-chan struct{}, final byte, params []byte, pasteOn *atomic.Bool) bool {
 	if final == 'O' && len(params) == 0 {
 		return sendEv(out, stop, ev{t: evHold, holdOn: false})
+	}
+	editorKeys := pasteOn != nil && pasteOn.Load()
+	if editorKeys {
+		switch final {
+		case '~':
+			pstr := string(params)
+			switch pstr {
+			case "3":
+				return sendEv(out, stop, ev{t: evDelete})
+			case "1", "7":
+				return sendEv(out, stop, ev{t: evHome})
+			case "4", "8":
+				return sendEv(out, stop, ev{t: evEnd})
+			case "5":
+				return sendEv(out, stop, ev{t: evPgUp})
+			case "6":
+				return sendEv(out, stop, ev{t: evPgDn})
+			default:
+				// xterm modifyOtherKeys format: CSI 27 ; <mods> ; <keycode> ~
+				if rest, ok := strings.CutPrefix(pstr, "27;"); ok {
+					modPart, keyPart, hasKey := strings.Cut(rest, ";")
+					if hasKey && !strings.ContainsRune(keyPart, ';') {
+						if activeMods, eventType, ok := parseCSIMods(modPart); ok {
+							if code, err := strconv.Atoi(keyPart); err == nil && code >= 0 && code <= utf8.MaxRune {
+								return emitEditorModifiedKey(out, stop, code, 0, activeMods, eventType)
+							}
+						}
+					}
+				}
+			}
+		case 'H':
+			if len(params) == 0 {
+				return sendEv(out, stop, ev{t: evHome})
+			}
+		case 'F':
+			if len(params) == 0 {
+				return sendEv(out, stop, ev{t: evEnd})
+			}
+		}
 	}
 	// Kitty reports a held key as CSI code;modifiers:2u. A release
 	// (:3) is not another movement. Legacy PTYs simply repeat the rune.
 	if final == 'u' {
-		key, mods, _ := strings.Cut(string(params), ";")
-		key, _, _ = strings.Cut(key, ":") // optional shifted and base key codes
-		code, err := strconv.Atoi(key)
-		if err != nil || len(key) > 3 {
+		keyPart, mods, _ := strings.Cut(string(params), ";")
+		baseKey, extraKey, _ := strings.Cut(keyPart, ":") // optional shifted and base key codes
+		shiftedKey, _, _ := strings.Cut(extraKey, ":")
+		if len(baseKey) == 0 || len(baseKey) > 7 {
+			return true
+		}
+		code, err := strconv.Atoi(baseKey)
+		if err != nil || code < 0 || code > utf8.MaxRune {
+			return true
+		}
+		if editorKeys {
+			activeMods, eventType, ok := parseCSIMods(mods)
+			if !ok {
+				return true
+			}
+			shifted := 0
+			if shiftedKey != "" && len(shiftedKey) <= 7 {
+				if sc, err := strconv.Atoi(shiftedKey); err == nil && sc >= 0 && sc <= utf8.MaxRune {
+					shifted = sc
+				}
+			}
+			return emitEditorModifiedKey(out, stop, code, shifted, activeMods, eventType)
+		}
+		if len(baseKey) > 3 {
 			return true
 		}
 		switch mods {
@@ -614,7 +960,7 @@ func emitCSI(out chan<- ev, stop <-chan struct{}, final byte, params []byte) boo
 }
 
 var eventKeys = map[evType]string{
-	evTab: "tab", evEnter: "enter", evEsc: "esc", evBack: "backspace",
+	evTab: "tab", evEnter: "enter", evShiftEnter: "shift-enter", evEsc: "esc", evBack: "backspace",
 	evUp: "up", evDown: "down", evLeft: "left", evRight: "right", evCtrlC: "ctrl-c",
 }
 
@@ -626,6 +972,17 @@ func evToKey(e ev) string {
 		return "ctrl-" + string(e.r)
 	}
 	return eventKeys[e.t]
+}
+
+func emitEOF(out chan<- ev, stop <-chan struct{}) {
+	select {
+	case <-stop:
+	default:
+		select {
+		case out <- ev{t: evEOF}:
+		default:
+		}
+	}
 }
 
 func sendEv(out chan<- ev, stop <-chan struct{}, e ev) bool {
@@ -645,6 +1002,10 @@ func emitArrow(out chan<- ev, stop <-chan struct{}, b byte) bool {
 }
 
 func emitKey(out chan<- ev, stop <-chan struct{}, b byte) bool {
+	return emitKeyWithMode(out, stop, b, &bracketedPasteMode)
+}
+
+func emitKeyWithMode(out chan<- ev, stop <-chan struct{}, b byte, editorOn *atomic.Bool) bool {
 	switch {
 	case b == '\r':
 		return sendEv(out, stop, ev{t: evEnter})
@@ -655,12 +1016,37 @@ func emitKey(out chan<- ev, stop <-chan struct{}, b byte) bool {
 	case b == 3:
 		return sendEv(out, stop, ev{t: evCtrlC})
 	case b >= 1 && b <= 26:
-
 		return sendEv(out, stop, ev{t: evCtrl, r: rune('a' + b - 1)})
+	case b == 0 || b >= 0x1c && b <= 0x1f:
+		// Leave 0x1b (Ctrl-[) to the escape sequence decoder.
+		if editorOn != nil && editorOn.Load() {
+			return sendEv(out, stop, ev{t: evCtrl, r: rune(b | 0x40)})
+		}
 	case b >= 0x20 && b < 0x7f:
 		return sendEv(out, stop, ev{t: evRune, r: rune(b)})
 	}
 	return true
+}
+
+func (s *screen) watchTermSignals(sigs ...os.Signal) func() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, sigs...)
+	events := s.events
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ch:
+			select {
+			case events <- ev{t: evEOF}:
+			default:
+			}
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(done)
+	}
 }
 
 func forwardResize[T any](input <-chan T, events chan ev, unregister func()) func() {

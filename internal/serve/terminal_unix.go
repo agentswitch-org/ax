@@ -4,47 +4,33 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/service"
+	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
 )
 
 func terminalSupported() bool { return true }
 
-type termControlMsg struct {
-	Type string `json:"type"`
-	Cols int    `json:"cols,omitempty"`
-	Rows int    `json:"rows,omitempty"`
-}
-
 func (s *Server) handleSessionTerminal(w http.ResponseWriter, r *http.Request) {
-	id, _ := IdentityFromContext(r.Context())
-	if s.readOnly || id.ReadOnly || s.noTerminal {
-		writeError(w, http.StatusForbidden, "interactive terminal is disabled on this server")
+	if !s.allowTerminalWebSocket(w, r) {
 		return
 	}
-	if !s.sameOrigin(r) {
-		writeError(w, http.StatusForbidden, "cross-origin terminal request rejected")
-		return
-	}
+	r = r.WithContext(caller.HTTP(r.Context(), r.URL.Query().Get("ax_client")))
 	sessID := requestSessionKey(r)
-	opts := service.TerminalOptions{
-		Yolo:       r.URL.Query().Get("yolo") == "1" || r.URL.Query().Get("yolo") == "true",
-		Args:       r.URL.Query().Get("args"),
-		HideStatus: r.URL.Query().Get("status") == "off" || r.URL.Query().Get("hide_status") == "1",
-		AttachOnly: r.URL.Query().Get("attach_only") == "1" || r.URL.Query().Get("attach_only") == "true",
+	opts := sessionTerminalOptions(r)
+	if opts.Resume && !s.requireCallerScope(w, r, service.ScopeSessionLifecycle) {
+		return
 	}
 	var (
 		plan service.TerminalPlan
@@ -56,29 +42,38 @@ func (s *Server) handleSessionTerminal(w http.ResponseWriter, r *http.Request) {
 		plan, err = s.svc.PlanSessionTerminal(r.Context(), sessID, opts)
 	}
 	if err != nil {
+		if errors.Is(err, service.ErrForbidden) {
+			s.telemetry.recordAuthFailure("forbidden")
+		}
 		writeServiceErr(w, err)
+		return
+	}
+	if terminalRequiresLifecycle(opts, plan) &&
+		!s.requireCallerScope(w, r, service.ScopeSessionLifecycle) {
+		return
+	}
+	// Don't turn a stale native link or an unpinned request into an
+	// attachment to whatever managed run happens to exist now.
+	if plan.RunID != "" && (plan.SessionID != sessID || plan.RunID != opts.RunID || len(r.URL.Query()["managed_run_id"]) != 1) {
+		writeError(w, http.StatusBadRequest, "select the current managed Session and run")
 		return
 	}
 	s.servePTYWebSocket(w, r, plan)
 }
 
 func (s *Server) handleLocationTerminal(w http.ResponseWriter, r *http.Request) {
-	id, _ := IdentityFromContext(r.Context())
-	if s.readOnly || id.ReadOnly || s.noTerminal {
-		writeError(w, http.StatusForbidden, "interactive terminal is disabled on this server")
-		return
-	}
-	if !s.sameOrigin(r) {
-		writeError(w, http.StatusForbidden, "cross-origin terminal request rejected")
+	if !s.allowTerminalWebSocket(w, r) {
 		return
 	}
 	q := r.URL.Query()
-	loc := mux.Location{
-		Instance:  q.Get("instance"),
-		SessionID: q.Get("session_id"),
-		Session:   q.Get("session"),
-		WindowID:  q.Get("window_id"),
-		Window:    q.Get("window"),
+	r = r.WithContext(caller.HTTP(r.Context(), q.Get("ax_client")))
+	if q.Has("managed") || q.Has("managed_run_id") {
+		writeError(w, http.StatusBadRequest, "managed terminals require a Session ID")
+		return
+	}
+	loc := locationFromQuery(q)
+	if s.locationIsRemote(r.Context(), loc) && !s.requireRemoteWrite(w, r) {
+		return
 	}
 	termOpts := service.TerminalOptions{
 		HideStatus: q.Get("status") == "off" || q.Get("hide_status") == "1",
@@ -93,59 +88,17 @@ func (s *Server) handleLocationTerminal(w http.ResponseWriter, r *http.Request) 
 		plan, err = s.svc.PlanLocationTerminalWithOptions(r.Context(), loc, q.Get("pane_id"), termOpts)
 	}
 	if err != nil {
+		if errors.Is(err, service.ErrForbidden) {
+			s.telemetry.recordAuthFailure("forbidden")
+		}
 		writeServiceErr(w, err)
 		return
 	}
+	if terminalRequiresLifecycle(termOpts, plan) &&
+		!s.requireCallerScope(w, r, service.ScopeSessionLifecycle) {
+		return
+	}
 	s.servePTYWebSocket(w, r, plan)
-}
-
-type frameWriter struct {
-	mu   sync.Mutex
-	conn *websocket.Conn
-}
-
-func (w *frameWriter) write(kind int, data []byte) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if err := w.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
-	}
-	return w.conn.WriteMessage(kind, data)
-}
-
-func (w *frameWriter) text(v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return w.write(websocket.TextMessage, data)
-}
-
-func (s *Server) webSocketStream(r *http.Request, conn *websocket.Conn) (context.Context, context.CancelFunc, *frameWriter) {
-	ctx, cancel := context.WithCancel(r.Context())
-	writer := &frameWriter{conn: conn}
-	id, _ := IdentityFromContext(ctx)
-	unregister := s.cookies.RegisterStream(id.SessionNonce, cancel)
-	context.AfterFunc(ctx, func() { _ = conn.Close() })
-	go func() {
-		ticker := time.NewTicker(s.pingEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, ok := s.authenticate(r); !ok || writer.write(websocket.PingMessage, nil) != nil {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	return ctx, func() {
-		cancel()
-		unregister()
-	}, writer
 }
 
 func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan service.TerminalPlan) {
@@ -153,43 +106,48 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		s.serveRelayPTYWebSocket(w, r, plan)
 		return
 	}
-	if !plan.NeedsTmuxResume && strings.TrimSpace(plan.Bin) == "" {
+	if plan.Mode != service.RexTerminalMode && plan.Mode != service.ManagedTerminalMode && !plan.NeedsTmuxResume && strings.TrimSpace(plan.Bin) == "" {
 		writeError(w, http.StatusInternalServerError, "empty terminal command")
 		return
 	}
 	cols := parseUint16Param(r, "cols", 120, 20, 400)
 	rows := parseUint16Param(r, "rows", 36, 5, 200)
 
-	upgrader := websocket.Upgrader{
-		ReadBufferSize:  8192,
-		WriteBufferSize: 16384,
-		CheckOrigin:     s.sameOrigin,
-	}
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
+	ws := s.openPlannedTerminal(w, r, &plan)
+	if ws == nil {
 		return
 	}
-	s.telemetry.streamOpen("terminal")
-	s.logger.Debug("stream_open", "kind", "terminal")
-	defer func() {
-		s.telemetry.streamClose("terminal")
-		s.logger.Debug("stream_close", "kind", "terminal")
-	}()
-	ctx, cancel, writer := s.webSocketStream(r, conn)
-	defer cancel()
-	if ctx.Err() != nil {
+	defer ws.close()
+	ctx, conn, writer := ws.ctx, ws.conn, ws.writer
+	if plan.Mode == service.ManagedTerminalMode || plan.RunID != "" {
+		input := terminalInputStream(ctx, ws.stop, conn)
+		err := plan.RunManagedTerminal(ctx, cols, rows, input, nil, func() error {
+			return writer.text(terminalMeta(plan, cols, rows))
+		}, func(data []byte) error {
+			return writer.write(websocket.BinaryMessage, data)
+		})
+		if ctx.Err() == nil {
+			if err != nil {
+				_ = writer.errMsg(err.Error())
+			} else {
+				_ = writer.text(map[string]any{"type": "exit"})
+			}
+		}
 		return
 	}
-	plan, err = s.svc.FinalizeSessionTerminal(ctx, plan)
-	if err != nil {
-		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
+	if plan.Mode == service.RexTerminalMode {
+		s.serveRexTerminal(ctx, conn, writer, plan, cols, rows)
 		return
 	}
 	if strings.TrimSpace(plan.Bin) == "" || strings.ContainsAny(plan.Bin, "\x00\r\n") {
-		_ = writer.text(map[string]any{"type": "error", "message": "empty terminal command"})
+		_ = writer.errMsg("empty terminal command")
 		return
 	}
 
+	if err := s.svc.CheckViewer(ctx, &plan); err != nil {
+		_ = writer.errMsg(err.Error())
+		return
+	}
 	cmd := exec.CommandContext(ctx, plan.Bin, plan.Args...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGHUP) }
 	cmd.WaitDelay = 800 * time.Millisecond
@@ -205,24 +163,17 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		Cols: cols,
 	})
 	if err != nil {
-		_ = writer.text(map[string]any{"type": "error", "message": "start pty: " + err.Error()})
+		_ = writer.errMsg("start pty: " + err.Error())
 		return
 	}
 
-	_ = writer.text(map[string]any{
-		"type":    "meta",
-		"mode":    plan.Mode,
-		"label":   plan.Label,
-		"harness": plan.Harness,
-		"target":  plan.Target,
-	})
+	_ = writer.text(terminalMeta(plan, cols, rows))
 
 	// Reap child process exactly once.
 	waitDone := make(chan struct{})
 	var code int
 	go func() {
-		waitErr := cmd.Wait()
-		if waitErr != nil {
+		if waitErr := cmd.Wait(); waitErr != nil {
 			var ee *exec.ExitError
 			if errors.As(waitErr, &ee) {
 				code = ee.ExitCode()
@@ -235,7 +186,7 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 
 	ptyDone := make(chan struct{})
 	defer func() {
-		cancel()
+		ws.stop()
 		_ = ptmx.Close()
 		<-waitDone
 		<-ptyDone
@@ -249,8 +200,8 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		for {
 			n, readErr := ptmx.Read(buf)
 			if n > 0 {
-				if err := writer.write(websocket.BinaryMessage, buf[:n]); err != nil {
-					cancel()
+				if s.svc.CheckViewer(ctx, &plan) != nil || writer.write(websocket.BinaryMessage, buf[:n]) != nil {
+					ws.stop()
 					return
 				}
 			}
@@ -260,89 +211,70 @@ func (s *Server) servePTYWebSocket(w http.ResponseWriter, r *http.Request, plan 
 		}
 		select {
 		case <-waitDone:
-			_ = writer.text(map[string]any{"type": "exit", "code": code})
+			_ = writer.exit(code)
 			_ = writer.write(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "process exited"))
 		case <-ctx.Done():
 		}
-		cancel()
+		ws.stop()
 	}()
 
 	// WebSocket -> PTY stdin / resize.
 	conn.SetReadLimit(1 << 20)
 	for {
-		msgType, data, err := conn.ReadMessage()
-		if err != nil {
-			break
+		ev, err := readTerminalInput(conn)
+		if err != nil || s.svc.CheckViewer(ctx, &plan) != nil {
+			return
 		}
-		switch msgType {
-		case websocket.BinaryMessage:
-			if len(data) > 0 {
-				if _, err := ptmx.Write(data); err != nil {
-					return
-				}
-			}
-		case websocket.TextMessage:
-			var ctrl termControlMsg
-			if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "resize" {
-				c := clampUint16(ctrl.Cols, 20, 400)
-				rr := clampUint16(ctrl.Rows, 5, 200)
-				_ = pty.Setsize(ptmx, &pty.Winsize{
-					Rows: rr,
-					Cols: c,
-				})
-			}
+		if ev.Cols != 0 {
+			_ = pty.Setsize(ptmx, &pty.Winsize{Rows: ev.Rows, Cols: ev.Cols})
+		} else if _, err := ptmx.Write(ev.Data); err != nil {
+			return
 		}
 	}
+}
+
+const (
+	terminalInputQueueFrames = 128
+	terminalInputQueueBytes  = 256 << 10
+)
+
+func terminalInputStream(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn) *service.TerminalInputQueue {
+	input := service.NewTerminalInputQueue(terminalInputQueueFrames, terminalInputQueueBytes)
+	go func() {
+		defer func() {
+			input.Close()
+			cancel()
+		}()
+		conn.SetReadLimit(1 << 20)
+		for {
+			event, err := readTerminalInput(conn)
+			if err != nil {
+				return
+			}
+			if event.Cols != 0 {
+				input.PushResize(event.Cols, event.Rows)
+				continue
+			}
+			if !input.PushData(ctx, event.Data) {
+				return
+			}
+		}
+	}()
+	return input
 }
 
 func buildChildEnv(set map[string]string, unset []string) []string {
-	drop := make(map[string]bool, len(unset)+len(set))
-	for _, k := range unset {
-		drop[k] = true
-	}
-	for k := range set {
-		drop[k] = true
-	}
-	base := os.Environ()
-	out := make([]string, 0, len(base)+len(set))
-	for _, kv := range base {
-		k, _, _ := strings.Cut(kv, "=")
-		if drop[k] {
-			continue
-		}
-		out = append(out, kv)
-	}
+	extra := make([]string, 0, len(set))
 	for k, v := range set {
-		out = append(out, k+"="+v)
+		extra = append(extra, k+"="+v)
 	}
-	return out
+	return shell.MergeEnv(os.Environ(), extra, unset...)
 }
 
 func parseUint16Param(r *http.Request, key string, def, lo, hi uint16) uint16 {
-	raw := strings.TrimSpace(r.URL.Query().Get(key))
-	if raw == "" {
-		return def
-	}
-	n, err := strconv.ParseUint(raw, 10, 16)
+	n, err := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get(key)), 10, 16)
 	if err != nil || n == 0 {
 		return def
 	}
-	v := uint16(n)
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-func clampUint16(v int, lo, hi uint16) uint16 {
-	if v < int(lo) {
-		return lo
-	}
-	if v > int(hi) {
-		return hi
-	}
-	return uint16(v)
+	return clampUint16(int(n), lo, hi)
 }

@@ -10,6 +10,25 @@ import (
 	"github.com/agentswitch-org/ax/internal/serve"
 )
 
+func TestRunControlRequiresDedicatedSSHReceiver(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfg, []byte("auto_stores=false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfg)
+	t.Setenv("XDG_STATE_HOME", dir)
+	// Older versions reach the ordinary serve parser, which must reject
+	// this flag rather than launch a harness or execute a Session operation.
+	var out, stderr bytes.Buffer
+	if code := runServeCommand([]string{"--run-control"}, &out, &stderr); code != 2 || !strings.Contains(stderr.String(), "unknown argument") {
+		t.Fatalf("legacy receiver: %d %s", code, stderr.String())
+	}
+	if handled, err := managedCommand([]string{"serve", "--run-control", "extra"}); !handled || err == nil {
+		t.Fatalf("unexpected trailing argument: handled=%v err=%v", handled, err)
+	}
+}
+
 func TestRunServeHashPasswordPiped(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := runServeHashPassword(nil, strings.NewReader("homelab-secret-42\n"), &stdout, &stderr)
@@ -65,5 +84,31 @@ func TestRunServeRejectsTokenAuthFalseWithoutOtherProviders(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "token_auth = false") {
 		t.Fatalf("expected clear error message, got %q", stderr.String())
+	}
+}
+
+func TestRunServeRejectsInvalidScopes(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("auto_stores=false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", cfgPath)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	for _, args := range [][]string{
+		{"--scopes", "bogus"},
+		{"--scopes", "read,unknown:scope"},
+		{"--scopes", "read", "--scopes", ""},
+		{"--read-only", "--scopes", "bogus"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runServeCommand(args, &stdout, &stderr); code != 2 {
+			t.Errorf("args=%v exit=%d want 2; stderr=%s", args, code, stderr.String())
+		}
+	}
+
+	var helpOut, helpErr bytes.Buffer
+	if code := runServeCommand([]string{"--help"}, &helpOut, &helpErr); code != 0 || !strings.Contains(helpOut.String(), "--scopes") {
+		t.Fatalf("serve --help code=%d missing --scopes", code)
 	}
 }

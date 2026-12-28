@@ -2,6 +2,7 @@ package app
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -13,15 +14,16 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/state"
-	"github.com/agentswitch-org/ax/internal/view"
 )
 
 type permissionPreStopError struct{ err error }
@@ -65,6 +67,10 @@ func permissionPlanWithExtra(h config.Harness, s session.Session, mode string, e
 	} else if mode != "off" {
 		return nativeCommand{}, "", errors.New("expected YOLO on or off")
 	}
+	if h.Format == "omp" {
+		plan, err := ompPermissionPlan(h, s, mode, extra)
+		return plan, flags, err
+	}
 	var words []string
 	if strings.TrimSpace(flags) != "" {
 		var err error
@@ -79,7 +85,11 @@ func permissionPlanWithExtra(h config.Harness, s session.Session, mode string, e
 	plan, err := resumePlan(h, s, &empty)
 	if err == nil {
 		prepareOpenCode(h, &plan)
-		prepareCodexIdentity(h, &plan)
+		if s.Managed {
+			prepareManagedCodexIdentity(h, &plan)
+		} else {
+			prepareCodexIdentity(h, &plan)
+		}
 		plan.Argv = append(plan.Argv, extra...)
 		plan.Argv = append(plan.Argv, words...)
 	}
@@ -151,11 +161,15 @@ func preservedPermissionArgs(h config.Harness, s session.Session, e live.Entry) 
 	}
 	bases := [][]string{resume, launch.Argv}
 	if h.Format == "codex" {
+		prepare := prepareCodexIdentity
+		if s.Managed {
+			prepare = prepareManagedCodexIdentity
+		}
 		if p, err := resumePlan(h, s, &empty); err == nil {
-			prepareCodexIdentity(h, &p)
+			prepare(h, &p)
 			bases = append(bases, p.Argv)
 		}
-		prepareCodexIdentity(h, &launch)
+		prepare(h, &launch)
 		bases = append(bases, launch.Argv)
 	}
 	if len(resume) > 0 && (h.Format == "grok" || h.Format == "antigravity" || h.Format == "claude" || h.Format == "opencode") {
@@ -189,89 +203,42 @@ func filterPermissionLaunchArgs(format string, args, skipWords, guardedWords []s
 // SetSessionPermissions applies a YOLO permission mode change ("on" or "off")
 // for a single local Session, trying native harness controls (external adapter
 // RPC or Codex control socket) before staging a safe multiplexer relaunch.
-func SetSessionPermissions(cfg config.Config, m mux.Multiplexer, s session.Session, mode string) error {
-	h := harnessByName(cfg.Harnesses)[s.Harness]
-	if h.Format == "codex" {
-		if applied, err := codexPermissions(h, s, mode); err != nil {
-			return err
-		} else if applied {
-			live.ClearPermissionError(s.ID)
-			return nil
-		}
-	}
-	sessions := session.Index(cfg)
-	_, _, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
-	if err != nil {
-		return err
-	}
-	choice := finder.Choice{
-		Config:          cfg,
-		Sessions:        sessions,
-		Picked:          []session.Session{s},
-		Permissions:     mode,
-		ResumeLocations: map[string]mux.Location{},
-	}
-	if inv != nil {
-		if p, ok := inv.LiveSessions[s.ID]; ok {
-			e := live.PermissionOwner(h, s.ID, p.PID)
-			if live.Running(e) && e.PID > 0 {
-				choice.OwnerPID = e.PID
-				choice.OwnerStart = e.StartToken
-				if p.Location.IsTarget() {
-					choice.ResumeLocations[s.ID] = p.Location
-				}
-			}
-		}
-	}
-	return (App{mux: m}).changePermissions(choice, false)
+func SetSessionPermissions(ctx context.Context, cfg config.Config, m mux.Multiplexer, s session.Session, mode string) error {
+	return (App{mux: m}).applyPermissions(ctx, cfg, nil, s, mode, nil)
 }
 
-func (a App) changePermissions(c finder.Choice, allowExec ...bool) error {
-	canExec := true
-	if len(allowExec) > 0 {
-		canExec = allowExec[0]
-	}
+func (a App) changePermissions(c finder.Choice) error {
 	if len(c.Picked) != 1 {
 		return errors.New("select exactly one Session")
 	}
 	s := c.Picked[0]
-	cfg := c.Config
-	h := harnessByName(cfg.Harnesses)[s.Harness]
-	if strings.HasPrefix(h.Format, "adapter:") {
-		applied, err := harness.SetExternalPermissionMode(cfg, h, s, c.Permissions)
-		if err != nil {
+	expected := service.PermissionTarget{PID: c.OwnerPID, Start: c.OwnerStart, Location: c.ResumeLocations[session.Key(s)]}
+	return a.applyPermissions(caller.CLI(context.Background()), c.Config, c.Sessions, s, c.Permissions, &expected)
+}
+
+func (a App) applyPermissions(ctx context.Context, cfg config.Config, rows []session.Session, s session.Session, mode string, expected *service.PermissionTarget) error {
+	change, err := service.ChangePermissions(cfg, a.mux, rows, s, mode, expected, codexPermissions)
+	if err != nil || change.Applied {
+		return err
+	}
+	h := change.Harness
+	if change.Managed != nil {
+		return restartManagedPermissions(ctx, cfg, h, s, *change.Managed, mode)
+	}
+	plan, flags, err := permissionPlan(h, s, mode)
+	if err != nil {
+		return err
+	}
+	if h.Format == "omp" {
+		if err := service.CheckResume(h, s); err != nil {
 			return err
 		}
-		if applied {
-			live.ClearPermissionError(s.ID)
-			return nil
-		}
 	}
-	plan, flags, err := permissionPlan(h, s, c.Permissions)
-	if err != nil {
-		return err
-	}
-	if cfg.Shell != "" {
-		return errors.New("permission relaunch with a custom shell is unsupported")
-	}
-	_, loc, inv, err := adopt.Discover(a.mux, c.Sessions, cfg.HarnessNames())
-	if err != nil {
-		return err
-	}
-	dst := c.ResumeLocations[s.ID]
-	args := []string{s.ID, h.Name, c.Permissions, flags, strconv.Itoa(c.OwnerPID), c.OwnerStart}
-	var livePane mux.Pane
-	if c.OwnerPID != 0 {
-		e := live.PermissionOwner(h, s.ID, c.OwnerPID)
-		if !live.Running(e) || e.PID != c.OwnerPID || e.StartToken != c.OwnerStart || inv == nil {
-			return errors.New("Session owner changed; nothing stopped")
-		}
-		livePane = inv.LiveSessions[s.ID]
-		if !dst.IsTarget() || livePane.PID != e.PID || livePane.Location.Key() != dst.Key() || livePane.Location.Instance != dst.Instance {
-			return errors.New("Session Target changed; nothing stopped")
-		}
-		args = append(args, livePane.ID, dst.Instance, dst.SessionID, dst.WindowID)
-		if !ordinaryModeLaunch(h, s, e) {
+	args := []string{s.ID, h.Name, mode, flags, strconv.Itoa(change.PID), change.Start}
+	if change.PID != 0 {
+		dst := change.Location
+		args = append(args, change.Pane.ID, dst.Instance, dst.SessionID, dst.WindowID)
+		if !ordinaryModeLaunch(h, s, change.Owner) {
 			return errors.New("cannot preserve this process's launch options; use the harness's native permissions control")
 		}
 		if !config.DirExists(s.Dir) {
@@ -280,51 +247,25 @@ func (a App) changePermissions(c finder.Choice, allowExec ...bool) error {
 		if _, err := exec.LookPath(plan.Argv[0]); err != nil {
 			return err
 		}
-	} else if loc[s.ID] != "" || live.LaunchPendingOrRunning(s.ID) {
-		return errors.New("Session is already live; reopen the permissions menu")
 	}
 	live.ClearPermissionError(s.ID)
 	if !muxHasWindows(a.mux) {
-		if c.OwnerPID != 0 {
-			return errors.New("no live Target; nothing stopped")
+		if change.PID != 0 {
+			return errors.New("no live Location; nothing stopped")
 		}
-		if !canExec {
-			return errors.New("permission relaunch without an active window-capable multiplexer is unsupported in server mode")
+		if expected == nil {
+			return errors.New("permission relaunch without an active window-capable Client is unsupported in server mode")
 		}
 		return a.ResumePermissions(cfg, args)
 	}
-	if c.OwnerPID != 0 {
-		if _, ok := inv.TmuxSocket(livePane.Location); ok && mux.IsTmuxPaneID(livePane.ID) {
-			return startDetachedPermissionHelper(append([]string{"__ax_permissions", "--inplace"}, args...))
-		}
+	if change.InPlace {
+		return startDetachedPermissionHelper(append([]string{"__ax_permissions", "--inplace"}, args...))
 	}
 	cmd, err := nativeWindowCommand(append([]string{self(), "__ax_permissions"}, args...), "")
 	if err != nil {
 		return err
 	}
-	// Exec the helper in-place. A shell waiting around the harness would
-	// become the mux's apparent owner and break the next Y toggle.
-	if c.OwnerPID != 0 {
-		detached := shell.InheritEnv([]shell.Op{shell.SetLiteral("AX_PERMISSIONS_DETACHED", "1")}, cmd)
-		if w, ok := a.mux.(interface {
-			StagePane(mux.Location, string) error
-		}); ok {
-			return w.StagePane(dst, detached)
-		}
-		w, ok := a.mux.(mux.WindowActions)
-		if !ok {
-			return errors.New("this mux cannot stage a relaunch at the existing Target")
-		}
-		return w.NewPane(dst, detached)
-	}
-	if dst.IsTarget() {
-		r, ok := a.mux.(mux.WindowRestorer)
-		if !ok {
-			return errors.New("cannot restore the selected Target")
-		}
-		return r.RestoreWindow(dst, mux.AgentPlacement{Dir: s.Dir, Title: dst.Window, Agent: s.ID, Command: cmd, Harness: s.Harness}, true)
-	}
-	return a.mux.Open(s.Dir, view.WindowTitle(s, mux.EffectiveMuxName(cfg)), cmd, s.ID, muxTargetFor(s.Labels, cfg.MuxGroup), true)
+	return change.Stage(cfg, a.mux, s, cmd)
 }
 
 // Do not interrupt a turn that the harness still reports as running or
@@ -349,7 +290,7 @@ func startDetachedPermissionHelper(args []string) error {
 		overrides = append(overrides, "AX_CONFIG="+path)
 	}
 	if pathVal, ok := os.LookupEnv("PATH"); ok {
-		overrides = append(overrides, "PATH="+muxLaunchPath(pathVal))
+		overrides = append(overrides, "PATH="+harness.MuxLaunchPath(pathVal))
 	}
 	cmd.Env = shell.MergeEnv(env, overrides)
 	cmd.Stdin = nil
@@ -361,6 +302,46 @@ func startDetachedPermissionHelper(args []string) error {
 	}
 	go func() { _ = cmd.Wait() }()
 	return nil
+}
+
+func lookupUniqueLocalSession(cfg config.Config, id string) (session.Session, error) {
+	var s session.Session
+	for _, row := range session.Index(cfg) {
+		if row.ID == id && row.Host == "" {
+			if s.ID != "" {
+				return session.Session{}, errors.New("ambiguous local Session")
+			}
+			s = row
+		}
+	}
+	return s, nil
+}
+
+func preparePermissionExecPlan(h config.Harness, s session.Session, mode, expectedFlags string, extra []string) (nativeCommand, string, error) {
+	plan, flags, err := permissionPlanWithExtra(h, s, mode, extra)
+	if err != nil {
+		return nativeCommand{}, "", err
+	}
+	if flags != expectedFlags {
+		return nativeCommand{}, "", errors.New("permission configuration changed; select the mode again")
+	}
+	if !config.DirExists(s.Dir) {
+		return nativeCommand{}, "", errors.New("Session directory unavailable")
+	}
+	if _, err := exec.LookPath(plan.Argv[0]); err != nil {
+		return nativeCommand{}, "", err
+	}
+	return plan, flags, nil
+}
+
+func checkPermissionPreLaunch(h config.Harness, s session.Session, plan nativeCommand) error {
+	if live.LaunchPendingOrRunning(s.ID) {
+		return errors.New("previous launch is still running or in onboarding; no replacement launched")
+	}
+	if live.CodexWriterBusy(h, s.File, s.ID) {
+		return errors.New("Codex still has this thread open; no duplicate launched")
+	}
+	return localAttachPreflight(h, s, strings.Join(plan.Argv, " "))
 }
 
 // The replacement terminal exists before anything is stopped. Recheck the
@@ -389,21 +370,21 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 	if err != nil || pid < 0 || (pid == 0) != (args[5] == "") || (pid != 0) != (len(args) == 10) || (inplace && pid == 0) {
 		return errors.New("invalid expected owner")
 	}
-	var s session.Session
-	for _, row := range session.Index(cfg) {
-		if row.ID == id && row.Host == "" {
-			if s.ID != "" {
-				return errors.New("ambiguous local Session")
-			}
-			s = row
-		}
-	}
-	h := harnessByName(cfg.Harnesses)[name]
-	plan, flags, err := permissionPlan(h, s, mode)
+	s, err := lookupUniqueLocalSession(cfg, id)
 	if err != nil {
 		return err
 	}
+	if s.Managed {
+		return errManagedChanged
+	}
+	h := harnessByName(cfg.Harnesses)[name]
+	if h.Format == "omp" && pid != 0 {
+		return errors.New("cannot safely restart unmanaged OMP; nothing stopped")
+	}
 	if h.Format == "codex" {
+		if _, _, err := permissionPlan(h, s, mode); err != nil {
+			return err
+		}
 		loaded, err := codexPermissions(h, s, "")
 		if err != nil {
 			return err
@@ -412,13 +393,8 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 			return errors.New("Codex already has this thread loaded; reopen Y to change its native settings without restarting")
 		}
 	}
-	if flags != args[3] {
-		return errors.New("permission configuration changed; select the mode again")
-	}
-	if !config.DirExists(s.Dir) {
-		return errors.New("Session directory unavailable")
-	}
-	if _, err := exec.LookPath(plan.Argv[0]); err != nil {
+	plan, flags, err := preparePermissionExecPlan(h, s, mode, args[3], nil)
+	if err != nil {
 		return err
 	}
 	release, err := live.ClaimPermissionRestartMode(id, mode)
@@ -465,11 +441,11 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 			return err
 		}
 		if inv == nil {
-			return errors.New("cannot recheck the original Target; nothing stopped")
+			return errors.New("cannot recheck the original Location; nothing stopped")
 		}
 		p := inv.LiveSessions[id]
 		if p.ID != args[6] || p.PID != pid || p.Location.Instance != args[7] || p.Location.SessionID != args[8] || p.Location.WindowID != args[9] {
-			return errors.New("original pane or Target changed; nothing stopped")
+			return errors.New("original pane or Location changed; nothing stopped")
 		}
 		e := live.PermissionOwner(h, id, pid)
 		var ok bool
@@ -482,6 +458,13 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 			if err != nil {
 				return err
 			}
+		}
+		s, err = permissionRestartRow(cfg, h, s, "")
+		if err != nil {
+			return err
+		}
+		if _, err := exec.LookPath(plan.Argv[0]); err != nil {
+			return err
 		}
 		var restoreOldPane func()
 		if inplace {
@@ -508,24 +491,23 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 			return err
 		}
 		stoppedOld = true
-		grace := time.Now().Add(2500 * time.Millisecond)
-		for live.Running(e) && time.Now().Before(grace) {
-			time.Sleep(50 * time.Millisecond)
+		waitExit := func(d time.Duration) bool {
+			deadline := time.Now().Add(d)
+			for live.Running(e) && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			return !live.Running(e)
 		}
 		// Some interactive TUIs (e.g. Claude Code, OpenCode) trap or ignore
 		// SIGTERM while idle at the prompt. Re-verify exact PID + birth token
 		// before escalating to SIGKILL so the replacement can proceed cleanly.
-		if live.Running(e) {
+		if !waitExit(2500 * time.Millisecond) {
 			_ = live.ForceStopPermissionOwner(h, id, e)
-			deadline := time.Now().Add(2500 * time.Millisecond)
-			for live.Running(e) {
-				if time.Now().After(deadline) {
-					if inplace && inplaceRestore != nil {
-						inplaceRestore()
-					}
-					return errors.New("previous process did not exit; no replacement launched")
+			if !waitExit(2500 * time.Millisecond) {
+				if inplace && inplaceRestore != nil {
+					inplaceRestore()
 				}
-				time.Sleep(50 * time.Millisecond)
+				return errors.New("previous process did not exit; no replacement launched")
 			}
 		}
 	}
@@ -537,15 +519,15 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 			inplaceRestore()
 		}
 	}
-	if live.LaunchPendingOrRunning(id) {
-		recoverInplace()
-		return errors.New("previous launch is still running or in onboarding; no replacement launched")
+	if stoppedOld {
+		current, err := permissionRestartRow(cfg, h, s, "")
+		if err != nil {
+			recoverInplace()
+			return err
+		}
+		s = current
 	}
-	if live.CodexWriterBusy(h, s.File, s.ID) {
-		recoverInplace()
-		return errors.New("Codex still has this thread open; no duplicate launched")
-	}
-	if err := localAttachPreflight(h, s, strings.Join(plan.Argv, " ")); err != nil {
+	if err := checkPermissionPreLaunch(h, s, plan); err != nil {
 		recoverInplace()
 		return err
 	}
@@ -590,15 +572,14 @@ func (a App) ResumePermissions(cfg config.Config, args []string) (retErr error) 
 	release()
 	release = nil
 	live.ClearPermissionError(id)
-	return execNativeFn(id, plan)
+	return execInteractive(h, id, plan)
 }
 
 func (a App) ExecPermissions(cfg config.Config, args []string) (retErr error) {
 	if len(args) < 4 || cfg.Shell != "" {
 		return errors.New("invalid permission relaunch")
 	}
-	id, name, mode, expectedFlags := args[0], args[1], args[2], args[3]
-	extra := args[4:]
+	id, name, mode, expectedFlags, extra := args[0], args[1], args[2], args[3], args[4:]
 	defer func() {
 		if retErr != nil {
 			live.WritePermissionError(id, retErr)
@@ -607,41 +588,21 @@ func (a App) ExecPermissions(cfg config.Config, args []string) (retErr error) {
 			}
 		}
 	}()
-	var s session.Session
-	for _, row := range session.Index(cfg) {
-		if row.ID == id && row.Host == "" {
-			if s.ID != "" {
-				return errors.New("ambiguous local Session")
-			}
-			s = row
-		}
-	}
-	h := harnessByName(cfg.Harnesses)[name]
-	plan, flags, err := permissionPlanWithExtra(h, s, mode, extra)
+	s, err := lookupUniqueLocalSession(cfg, id)
 	if err != nil {
 		return err
 	}
-	if flags != expectedFlags {
-		return errors.New("permission configuration changed; select the mode again")
-	}
-	if !config.DirExists(s.Dir) {
-		return errors.New("Session directory unavailable")
-	}
-	if _, err := exec.LookPath(plan.Argv[0]); err != nil {
+	h := harnessByName(cfg.Harnesses)[name]
+	plan, _, err := preparePermissionExecPlan(h, s, mode, expectedFlags, extra)
+	if err != nil {
 		return err
 	}
-	if live.LaunchPendingOrRunning(id) {
-		return errors.New("previous launch is still running or in onboarding; no replacement launched")
-	}
-	if live.CodexWriterBusy(h, s.File, s.ID) {
-		return errors.New("Codex still has this thread open; no duplicate launched")
-	}
-	if err := localAttachPreflight(h, s, strings.Join(plan.Argv, " ")); err != nil {
+	if err := checkPermissionPreLaunch(h, s, plan); err != nil {
 		return err
 	}
 	if pane := os.Getenv("TMUX_PANE"); pane != "" {
 		mux.ArmTmuxPaneExit(pane, id, cfg)
 	}
 	live.ClearPermissionError(id)
-	return execNativeFn(id, plan)
+	return execInteractive(h, id, plan)
 }

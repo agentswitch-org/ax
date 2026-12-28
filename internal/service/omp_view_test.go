@@ -64,24 +64,43 @@ func TestOMPSavedViewTracksCurrentWriter(t *testing.T) {
 			t.Fatalf("duplicate or displaced Session: %+v, %v", snap.Sessions, err)
 		}
 		v := snap.Sessions[0]
-		if v.ID != id || v.Key != id || v.Name != rows[0].Name || v.Title != rows[0].Title || v.Model != rows[0].Model || v.LocationKey != loc.Key() || v.PaneID != m.inv.Panes[0].ID || v.Locator != m.inv.Panes[0].Locator || v.LivePane != "" || v.DisplayPhase != state.DisplayLiveWorking {
+		if v.ID != id || v.Key != id || !v.ObservedOnly || v.Name != rows[0].Name || v.Title != rows[0].Title || v.Model != rows[0].Model || v.LocationKey != loc.Key() || v.PaneID != m.inv.Panes[0].ID || v.Locator != m.inv.Panes[0].Locator || v.LivePane != "" || v.DisplayPhase != state.DisplayLiveWorking {
 			t.Fatalf("incorrect projected Session: %+v", v)
 		}
+		result, err := svc.AXQL(ctx, AXQLRequest{Query: "SELECT observed_only, location_id, display_phase FROM sessions WHERE live"}, false)
+		if err != nil || !slices.Equal(result.Keys, []string{id}) || result.Rows[0][0] != true ||
+			result.Rows[0][1] != AXQLLocationKey("", v.LocationKey) || result.Rows[0][2] != v.DisplayPhase {
+			t.Fatalf("query lost display-only alias: %+v %v", result, err)
+		}
 		rep, err := svc.BuildLocalReport(ctx)
-		if err != nil || len(rep.Sessions) != 2 || rep.Sessions[0].ViewPaneID != native || rep.Sessions[0].ID != id || rep.Sessions[0].Activity != state.Working || len(rep.Locations) != 1 || rep.Locations[0].Instance != loc.Instance || !slices.Equal(rep.Locations[0].Agents, []string{id}) {
+		if err != nil || len(rep.Sessions) != 2 || rep.Sessions[0].ViewPaneID != native || !rep.Sessions[0].ObservedOnly || len(rep.Sessions[0].LocationKeys) != 0 || rep.Sessions[0].ID != id || rep.Sessions[0].Activity != state.Working || len(rep.Locations) != 1 || rep.Locations[0].Instance != loc.Instance || !slices.Equal(rep.Locations[0].Agents, []string{id}) {
 			t.Fatalf("report: %+v, %v", rep, err)
+		}
+		got, err := svc.Inspect(ctx, id, InspectOptions{Terminal: true, Stage: true})
+		if err != nil || !got.ObservedOnly || !slices.Equal(got.LocationKeys, []string{loc.Key()}) || got.Capabilities != (SessionCapabilities{Turns: true}) {
+			t.Fatalf("journal-backed Location must be visible without input: %+v, %v", got, err)
 		}
 		for _, key := range []string{id, native} {
 			layout, err := svc.SessionTargetLayout(ctx, key)
 			if err != nil || !layout.Live || layout.Controllable || layout.Location.Instance != loc.Instance || len(layout.Panes) != 1 || layout.Panes[0].SessionID != id || layout.Panes[0].Title != rows[0].Name {
-				t.Fatalf("Target for %s: %+v, %v", key, layout, err)
+				t.Fatalf("Location for %s: %+v, %v", key, layout, err)
 			}
 		}
 		if svc.CanonicalSessionKey(native) != native {
 			t.Fatal("read-only pane projection became an action alias")
 		}
 	}
+	rows[0].Managed = true
+	if views := ompViews(ctx, m, &mux.Inventory{Windows: m.inv.Windows, LiveSessions: map[string]mux.Pane{old: m.inv.Panes[0]}}, rows, "", svc.ompViewFn); len(views) != 0 {
+		t.Fatal("journal displaced a managed owner")
+	}
+	rows[0].Managed = false
 	check(loc, old)
+	for _, yolo := range []bool{false, true} {
+		if err := svc.Resume(ctx, ResumeOptions{ID: id, Yolo: yolo}); !errors.Is(err, ErrObservedOnly) || len(m.opened)+len(m.sent) != 0 {
+			t.Fatalf("Tern journal allowed a resume or input: %v", err)
+		}
+	}
 	if _, status, err := svc.TurnsWithStatus(ctx, id, 5, false); err != nil || status.Phase != state.Working {
 		t.Fatalf("missing canonical working status: %+v, %v", status, err)
 	}
@@ -112,7 +131,7 @@ func TestOMPSavedViewTracksCurrentWriter(t *testing.T) {
 		t.Fatalf("UUID redirected after switch: %+v, %v", layout, err)
 	}
 	proof, writer, working = false, 0, true
-	if v := live(); v.Key != old {
+	if v := live(); v.Key != old || v.ObservedOnly {
 		t.Fatalf("binding survived loss of evidence: %+v", v)
 	}
 	loc = place("tern:restored", "tern:restored-9", 300002)
@@ -132,6 +151,6 @@ func TestOMPSavedViewTracksCurrentWriter(t *testing.T) {
 	m.inv.Panes = append(m.inv.Panes, p)
 	snap, err := svc.Snapshot(ctx, ListOptions{State: "live"})
 	if err != nil || len(snap.Sessions) != 2 || !adopt.IsNativeID(snap.Sessions[0].Key) || !adopt.IsNativeID(snap.Sessions[1].Key) {
-		t.Fatalf("ambiguous writers chose a Target: %+v, %v", snap.Sessions, err)
+		t.Fatalf("ambiguous writers chose a Location: %+v, %v", snap.Sessions, err)
 	}
 }

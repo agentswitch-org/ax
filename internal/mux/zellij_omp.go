@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -134,18 +133,26 @@ func (b zellijBirth) current(ctx context.Context, p Pane, pane string) bool {
 	if err != nil || b.SessionID == "" || b.ServerStarted.IsZero() || !b.ServerStarted.Equal(live.ProcessStartedAt(b.Server)) {
 		return false
 	}
-	cli, err := os.Stat(bin)
-	server, statErr := os.Stat(live.ProcessExePath(b.Server))
-	argv := live.ProcessArgv(b.Server)
-	if err != nil || statErr != nil || !os.SameFile(cli, server) || len(argv) < 3 || argv[1] != "--server" || filepath.Base(argv[2]) != b.SessionID {
+	if !zellijServer(live.ProcessExePath(b.Server), b.Server, b.SessionID) || !zellijTerminalCurrent(ctx, bin, b.SessionID, p, pane) {
 		return false
 	}
+	// The stock wrapper execs in place. An orphan, background job or a
+	// different foreground group cannot claim the old terminal.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	pid := strconv.Itoa(b.PID)
+	data, err := exec.CommandContext(ctx, "/bin/ps", "-p", pid, "-o", "ppid=,pgid=,tpgid=").Output()
+	f := strings.Fields(string(data))
+	return err == nil && len(f) == 3 && f[0] == strconv.Itoa(b.Server) && f[1] == pid && f[2] == pid && b.ServerStarted.Equal(live.ProcessStartedAt(b.Server))
+}
+
+func zellijTerminalCurrent(ctx context.Context, bin, sessionID string, p Pane, pane string) bool {
 	// 0.46.1 resolves events without --session by the stable session ID,
 	// refusing a recycled display name. Read just the native initial state.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "events")
-	cmd.Env = shell.MergeEnv(os.Environ(), []string{"ZELLIJ_SESSION_ID=" + b.SessionID}, "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID")
+	cmd.Env = shell.MergeEnv(os.Environ(), []string{"ZELLIJ_SESSION_ID=" + sessionID}, "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID")
 	out, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
 		return false
@@ -154,15 +161,7 @@ func (b zellijBirth) current(ctx context.Context, p Pane, pane string) bool {
 	out.Close()
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
-	if !ok || ctx.Err() != nil {
-		return false
-	}
-	// The stock wrapper execs in place. An orphan, background job or a
-	// different foreground group cannot claim the old terminal.
-	pid := strconv.Itoa(b.PID)
-	data, err := exec.CommandContext(ctx, "/bin/ps", "-p", pid, "-o", "ppid=,pgid=,tpgid=").Output()
-	f := strings.Fields(string(data))
-	return err == nil && len(f) == 3 && f[0] == strconv.Itoa(b.Server) && f[1] == pid && f[2] == pid && b.ServerStarted.Equal(live.ProcessStartedAt(b.Server))
+	return ok && ctx.Err() == nil
 }
 
 func sameZellijTerminal(r io.Reader, p Pane, pane string) bool {
@@ -184,10 +183,10 @@ func sameZellijTerminal(r io.Reader, p Pane, pane string) bool {
 	found := false
 	nonce := zellijNonce(p.Start)
 	for _, row := range initial.Panes {
-		if row.ID != pane && zellijNonce(row.Start) != nonce {
+		if row.ID != pane && (nonce == "" || zellijNonce(row.Start) != nonce) {
 			continue
 		}
-		if found || row.ID != pane || row.Start != p.Start || row.Tab == nil || strconv.Itoa(*row.Tab) != p.Location.WindowID ||
+		if found || row.ID != pane || (nonce != "" && row.Start != p.Start) || row.Tab == nil || strconv.Itoa(*row.Tab) != p.Location.WindowID ||
 			row.Plugin == nil || *row.Plugin || row.Suppressed == nil || *row.Suppressed || row.Exited == nil || *row.Exited {
 			return false
 		}

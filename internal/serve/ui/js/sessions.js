@@ -1,10 +1,13 @@
-import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, api, applyHighlight, axVersion, applyResolvedTheme, canInteractSession, canMutateLocalSession, canMutateSession, canonicalGroupBy, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, groupLabel, harnessClass, humanTok, isMobile, isNonAgentPane, isTransientFetchErr, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveNonAgentPref, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, serializeLocation, sessionArchived, sessionEventTime, sessionHost, sessionKey, sessionModelLabel, sessionPath, setMobileDrawer, settingsIconSVG, statusHTML, statusRank, stripCompositeJS, tildeTail, turnsSignature, yoloIconSVG, yoloPendingMode } from "./state.js";
+import { $, COL_BY_KEY, GROUP_CYCLE, S, SPINNER, STATE_CYCLE, TABULAR_COLS, activeThemeProfile, ageOf, allows, applyHighlight, applyResolvedTheme, ax, axVersion, canInteractSession, canMutateLocalSession, canMutateSession, canonicalGroupBy, cellHTML, cellPlainText, cellTooltip, colLabel, colWidth, colWidthPx, costShort, costStr, displayName, esc, flash, formatTurnStamp, groupLabel, harnessClass, hasSessionCtx, humanTok, initialStateFilter, isMobile, isNonAgentPane, keyFor, patchKeyedList, pickRandomBuiltInTheme, reconcileYoloPending, renderMarkdown, requireWritable, rexLabel, saveColumnsPrefs, saveGroupPrefs, saveLayoutPref, saveLocCollapsed, saveLocGroupBy, saveNonAgentPref, saveSidebarPrefs, saveSortPref, saveSplits, saveWebThemePref, scrollItemIntoView, sessionArchived, sessionEventTime, sessionModelLabel, setMobileDrawer, settingsIconSVG, stateLabel, statusHTML, statusRank, tildeTail, turnsSignature, yoloIconSVG, yoloPendingLabel, yoloPendingMode } from "./state.js";
+import { preferredTarget, sessionHost, sessionKey } from "./client-api.js";
+import { canFocusHost, managedSession, stripCompositeJS } from "./client-session.js";
+import { isTransientFetchErr } from "./client.js";
 import { acceptSnapshot, boot, connectSSE, scheduleLiveRecompute } from "./events.js";
 import { reconcileOutgoing, renderOutgoing } from "./outbox.js";
-import { availableLocGroups, buildLocationRows, canActOnLocation, cycleLocGroup, fitSidebarWidth, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, renderLocations, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
-import { applyTermTheme, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
+import { availableLocGroups, buildLocationRows, canActOnLocation, canMoveLocation, cycleLocGroup, fitSidebarWidth, globalLocationState, localHistory, locGroupKey, locGroupLabel, locIndex, locSelection, locationControls, locationMuxName, locationOwner, matchesMux, mobileLocationKey, muxLabel, renderLocations, rexHistory, selectLocByIndex, selectedLocRow, setAllLocParentsCollapsed, startLocationFilter, toggleClosedHistory, toggleLocGroupFold, toggleLocParentFold, toggleLocations, unusedClosedLocations } from "./locations.js";
+import { applyTermTheme, closeWorkspace, openLocationTerminal, openSessionWorkspace, renderMobilePaneStrip, renderTargetBar, renderTargetCanvas, renderTraceClusterHTML, syncTargetArchive } from "./target.js";
 import { applyMermaidTheme, hydrateMermaid } from "./diagrams.js";
-import { closeModal, confirmKillSelected, confirmLocationCloseOrForget, openBackupModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
+import { canSetProject, clientSummary, closeModal, confirmKillSelected, confirmLocationCloseOrForget, openBackupModal, openClientsModal, openColumnsModal, openCreateLocationModal, openForkSessionModal, openHelpModal, openMoveOrSwapLocationModal, openMoveSessionModal, openNewSessionModal, openProjectModal, openRenameLocationModal, openRenameSessionModal, openRestoreModal, openResumeArgsModal, openSettingsModal, openTagSessionModal, showModal } from "./modals.js";
 
 const LIFECYCLE_LABELS = {
   "live-working": "working-live",
@@ -16,10 +19,114 @@ const LIFECYCLE_LABELS = {
   dormant: "dormant",
 };
 
+const GROUP_BUCKETS = {
+  host: (s) => {
+    const h = sessionHost(s);
+    return [h || "\x00local", h || "local"];
+  },
+  harness: (s, na) => na ? ["\xffnonagent", "Non-agent panes"] : [s.harness || "\x00unknown", s.harness || "(unknown)"],
+  dir: (s) => [s.dir || "\x00nodir", tildeTail(s.dir, 0) || "(no dir)"],
+  location: (s, _na, membership) => {
+    const place = membership.get(sessionKey(s))?.[0];
+    if (s.location_key || place) {
+      const k = s.location_key || place.key;
+      return [k, rexLabel(s.location_path || place?.display_path || s.locator || k)];
+    }
+    const loc = s.location_path || s.locator || "";
+    return [loc || "\x00noloc", loc || "(no location)"];
+  },
+  mux: (s, _na, membership) => {
+    const places = membership.get(sessionKey(s)) || [];
+    const mx = s.mux || (places[0] ? locationMuxName(places[0]) : "");
+    return [mx || "\x00nomux", mx ? muxLabel(mx) : "(no Client)"];
+  },
+  model: (s, na) => na ? ["\xffnonagent", "Non-agent panes"] : [s.model || "\x00nomodel", s.model || "(unknown model)"],
+  run: (s, na) => na ? ["\xffnonagent", "Non-agent panes"] : [s.group || ("\x00solo:" + sessionKey(s)), s.group || "(no run)"],
+  state: (s, na) => {
+    if (na) return ["5:pane", "Non-agent panes"];
+    const stopped = s.state !== "live";
+    if (!stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done")) return ["0:needs", "Needs you"];
+    if (!stopped && (s.activity === "working" || s.waiting === "children")) return ["1:working", "Working"];
+    if (s.state === "live") return ["2:live", "Live"];
+    if (s.state === "crash") return ["3:crash", "Crash"];
+    return ["4:stopped", "Stopped"];
+  },
+  status: (s, na) => {
+    if (na) return ["11:pane", "Non-agent panes"];
+    if (s.waiting === "input") return ["0:needs_you", "Needs you"];
+    if (s.waiting === "auth") return ["1:needs_auth", "Needs auth"];
+    if (s.waiting === "done") return ["2:review", "Review"];
+    if (s.waiting === "children") return ["3:waiting", "Waiting"];
+    if (s.failed) return ["4:failed", "Failed"];
+    if (s.done) return ["5:done", "Done"];
+    if (s.activity === "working") return ["6:working", "Working"];
+    if (s.detached && s.state === "live") return ["7:detached", "Detached"];
+    if (s.state === "live") return ["8:idle", "Idle"];
+    if (s.state === "crash") return ["9:crash", "Crash"];
+    return ["10:inactive", "Inactive"];
+  },
+  lifecycle: (s, na) => {
+    if (na) return ["pane", "Non-agent panes"];
+    const life = s.display_phase || s.lifecycle || "";
+    return life ? [life, LIFECYCLE_LABELS[life] || life] : ["\x00unknown", "(unknown)"];
+  },
+  activity: (s, na) => {
+    if (na) return ["4:pane", "Non-agent panes"];
+    if (s.waiting) return ["0:waiting", "Waiting"];
+    if (s.activity === "working") return ["1:working", "Working"];
+    if (s.activity === "idle" || s.state === "live") return ["2:idle", "Idle"];
+    return ["3:inactive", "Inactive"];
+  },
+  effort: (s, na) => {
+    if (na) return ["\xffnonagent", "Non-agent panes"];
+    const eff = (s.effort || "").trim();
+    return eff ? [eff, eff] : ["\x00unset", "(unset)"];
+  },
+  yolo: (s, na) => na ? ["2:pane", "Non-agent panes"] : (s.yolo || yoloPendingMode(s)) ? ["0:yolo", "YOLO"] : ["1:standard", "Standard"],
+  archived: (s, na) => na ? ["2:pane", "Non-agent panes"] : sessionArchived(s) ? ["1:archived", "Archived"] : ["0:active", "Active"],
+};
+
+function groupBucket(groupBy, s, membership) {
+  const fn = GROUP_BUCKETS[groupBy];
+  if (fn) return fn(s, isNonAgentPane(s), membership);
+  if (groupBy.startsWith("tag:")) {
+    const tk = groupBy.slice(4);
+    const match = (s.labels || []).find((l) => l.startsWith(tk + "="));
+    return match ? [match.slice(tk.length + 1), match] : ["\x00untagged", "(untagged)"];
+  }
+  return ["", "(none)"];
+}
+
 // --- Sessions Filtering, Sorting & Grouping ---
 // Delegation labels affect the picker only, not the harness relationship.
 function pickerChild(s) {
   return !!s.subagent || !!s.labels?.some(label => /^ax\.parent=\s*\S/.test(label));
+}
+
+// Explicit unambiguous Session ID (or >=8 char prefix) in all-fields search can
+// reveal a non-archived worker hidden by State, without bypassing host,
+// location, mux or permissions.
+function findExplicitWorkerReveal(candidates, q) {
+  if (!q || /\s/.test(q) || S.stateFilter === "Archived") return null;
+  const slash = q.indexOf("/");
+  let qHost = "", qID = q;
+  if (slash >= 0) {
+    if (q.indexOf("/", slash + 1) >= 0) return null;
+    qHost = q.slice(0, slash);
+    qID = q.slice(slash + 1);
+    if (!qHost || !qID) return null;
+  }
+  const exact = [], prefix = [];
+  for (const cand of candidates) {
+    if (cand.isArchived) continue;
+    if (qHost && (sessionHost(cand.s) || "local").toLowerCase() !== qHost) continue;
+    const id = String(cand.s.id || "").toLowerCase();
+    if (!id) continue;
+    if (id === qID) exact.push(cand);
+    else if (qID.length >= 8 && id.startsWith(qID)) prefix.push(cand);
+  }
+  const hit = exact.length === 1 ? exact[0] : (exact.length === 0 && prefix.length === 1 ? prefix[0] : null);
+  return hit && hit.child && !hit.matches[S.stateFilter] ? hit : null;
 }
 
 // On phones the two global drawer rows and the State bar are two entry
@@ -27,9 +134,10 @@ function pickerChild(s) {
 export function recomputeRows(enterLocation = false) {
   const mobile = isMobile();
   if (mobile && !S.locQuery && ["__all__", "__live__"].includes(S.locSelectedKey)) {
-    S.locSelectedKey = S.stateFilter === "Live" || S.stateFilter === "Live + subagents" ? "__live__" : "__all__";
+    S.locSelectedKey = mobileLocationKey(S.stateFilter);
   }
   const counts = S.scopeCounts = Object.fromEntries(STATE_CYCLE.map(state => [state, 0]));
+  S.hiddenWorkerCount = 0;
   const membership = buildLocationRows();
   const all = S.snap?.sessions || [];
   reconcileYoloPending(all);
@@ -43,23 +151,25 @@ export function recomputeRows(enterLocation = false) {
     return;
   }
 
-  const activeMuxes = S.snap?.active_muxes || [];
   const activeFilterMode = S.mode !== "normal" ? S.mode : S.committedMode;
   const q = S.query.trim().toLowerCase();
 
   let list = [];
   const archived = [];
   const subagents = [];
+  const scopedAgents = [];
+  const scopedWorkers = [];
   for (const s of all) {
     const key = sessionKey(s);
     const isNonAgent = isNonAgentPane(s);
     if (isNonAgent && S.hideNonAgentPanes) continue;
     const places = membership.get(key) || [];
     const stopped = !isNonAgent && s.state !== "live";
-    const historyDim = !isNonAgent && stopped && ["live", "parent", "target", "group"].includes(selLoc.kind);
+    if (selLoc.members && !selLoc.members.has(s)) continue;
+    const historyDim = !selLoc.members && !isNonAgent && stopped && ["live", "parent", "target", "group"].includes(selLoc.kind);
     if (historyDim && S.locHideClosed) continue;
     if (selLoc.kind === "none" && (isNonAgent || places.length)) continue;
-    if (selLoc.kind === "group") {
+    if (selLoc.kind === "group" && !selLoc.members) {
       const ok = selLoc.groupDim === "host"
         ? (places.some((l) => (l.remote ? (l.host || "remote") : "local") === selLoc.groupName) || (!stopped && (sessionHost(s) || "local") === selLoc.groupName))
         : (places.some((l) => locationMuxName(l) === selLoc.groupName) || (isNonAgent && s.mux === selLoc.groupName));
@@ -67,19 +177,13 @@ export function recomputeRows(enterLocation = false) {
     }
     if (selLoc.kind === "parent" && !places.some((l) => l.parent_key === selLoc.parentKey)) continue;
     if (selLoc.kind === "target" && !places.some((l) => l.key === selLoc.locKey)) continue;
-    const liveRemoteUnlocated = !isNonAgent && !stopped && !S.muxFilter && !!sessionHost(s);
-    if (selLoc.kind === "live" && !liveRemoteUnlocated) {
+    const liveWithoutTarget = !isNonAgent && !stopped && !S.muxFilter && (s.managed || sessionHost(s));
+    if (selLoc.kind === "live" && !liveWithoutTarget) {
       const liveInLoc = places.some((l) => l.live && l.window_id && (!S.muxFilter || locationOwner(l) === S.muxFilter));
       const nonAgentNoLocs = isNonAgent && !places.length && !(S.snap?.locations?.length) && (!S.muxFilter || s.mux === S.muxFilter);
       if (!liveInLoc && !nonAgentNoLocs) continue;
     }
-    if (S.muxFilter && selLoc.kind !== "none") {
-      if (s.host) continue;
-      const prefix = (s.locator || "").split(":")[0];
-      const matches = places.length ? places.some((l) => locationOwner(l) === S.muxFilter)
-        : (s.mux === S.muxFilter || (activeMuxes.includes(prefix) && prefix === S.muxFilter));
-      if (!matches) continue;
-    }
+    if (selLoc.kind !== "none" && !matchesMux(s, places)) continue;
     if (S.hostFilter && (s.host || "local") !== S.hostFilter) {
       if (!enterLocation) continue;
       S.hostFilter = "";
@@ -104,6 +208,7 @@ export function recomputeRows(enterLocation = false) {
       Subagents: !isArchived && child,
       Archived: isArchived,
     };
+    if (!isNonAgent) scopedAgents.push({ s, key, historyDim, child, isArchived, matches });
     // Explicit marks span States. Only a pending visual range belongs to this list.
     if (S.visual?.keys.has(key) && !matches[S.stateFilter] && !enterLocation) S.visual = null;
     // Count from the same Location, host, mux and search as the results.
@@ -116,13 +221,15 @@ export function recomputeRows(enterLocation = false) {
       } else if (activeFilterMode === "filter") {
         const hay = [
           s.harness, s.cmd, s.mux, s.name, s.title, s.dir, s.model, s.model_provider, key,
-          s.locator, s.location_path, s.group, (s.labels || []).join(" "), s.host
+          s.locator, s.pane_id, s.location_path, s.location_key, s.group, (s.labels || []).join(" "), s.host
         ].join(" ").toLowerCase();
-        if (!hay.includes(q)) continue;
+        if (!hay.includes(q) && !places.some(l => [l.display_path, l.key, locationMuxName(l), rexLabel(l.display_path)]
+          .some(v => v?.toLowerCase().includes(q)))) continue;
       }
     }
     if (!isNonAgent) {
       for (const state of STATE_CYCLE) if (matches[state]) counts[state]++;
+      if (!isArchived && child) scopedWorkers.push({ key, matches });
     }
     if (!matches[S.stateFilter]) {
       if (!isNonAgent && enterLocation && isArchived) archived.push({ s, historyDim });
@@ -139,6 +246,16 @@ export function recomputeRows(enterLocation = false) {
   } else if (!list.length && archived.length) {
     S.stateFilter = "Archived";
     list = archived;
+  } else if (activeFilterMode === "filter" && q) {
+    const revealed = findExplicitWorkerReveal(scopedAgents, q);
+    if (revealed && !list.some(it => sessionKey(it.s) === revealed.key)) {
+      list.push({ s: revealed.s, historyDim: revealed.historyDim });
+    }
+  }
+  const revealState = S.stateFilter === "Live" ? "Live + subagents" : S.stateFilter === "All" ? "All + subagents" : "";
+  if (revealState && scopedWorkers.length) {
+    const shownKeys = new Set(list.map(it => sessionKey(it.s)));
+    S.hiddenWorkerCount = scopedWorkers.filter(w => w.matches[revealState] && !shownKeys.has(w.key)).length;
   }
 
   // Sort by S.sortColKey / S.sortDesc
@@ -175,99 +292,7 @@ export function recomputeRows(enterLocation = false) {
   } else {
     const groups = new Map();
     for (const it of list) {
-      const s = it.s;
-      const isNonAgent = isNonAgentPane(s);
-      let gKey = "";
-      let gLabel = "(none)";
-      if (groupBy === "host") {
-        const h = sessionHost(s);
-        gKey = h || "\x00local";
-        gLabel = h || "local";
-      } else if (groupBy === "harness") {
-        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
-        else { gKey = s.harness || "\x00unknown"; gLabel = s.harness || "(unknown)"; }
-      } else if (groupBy === "dir") {
-        gKey = s.dir || "\x00nodir";
-        gLabel = tildeTail(s.dir, 0) || "(no dir)";
-      } else if (groupBy === "location") {
-        if (s.location_key) {
-          gKey = s.location_key;
-          gLabel = s.location_path || s.locator || s.location_key;
-        } else {
-          const loc = s.location_path || s.locator || "";
-          gKey = loc || "\x00noloc";
-          gLabel = loc || "(no target)";
-        }
-      } else if (groupBy === "mux") {
-        const places = membership.get(sessionKey(s)) || [];
-        const mx = s.mux || (places[0] ? locationMuxName(places[0]) : "");
-        gKey = mx || "\x00nomux";
-        gLabel = mx ? muxLabel(mx) : "(no mux)";
-      } else if (groupBy === "model") {
-        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
-        else { gKey = s.model || "\x00nomodel"; gLabel = s.model || "(unknown model)"; }
-      } else if (groupBy === "run") {
-        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
-        else { gKey = s.group || ("\x00solo:" + sessionKey(s)); gLabel = s.group || "(no run)"; }
-      } else if (groupBy === "state") {
-        if (isNonAgent) { gKey = "5:pane"; gLabel = "Non-agent panes"; }
-        else {
-          const stopped = s.state !== "live";
-          const isNeedsYou = !stopped && (s.waiting === "input" || s.waiting === "auth" || s.waiting === "done");
-          const isWorking = !stopped && (s.activity === "working" || s.waiting === "children");
-          if (isNeedsYou) { gKey = "0:needs"; gLabel = "Needs you"; }
-          else if (isWorking) { gKey = "1:working"; gLabel = "Working"; }
-          else if (s.state === "live") { gKey = "2:live"; gLabel = "Live"; }
-          else if (s.state === "crash") { gKey = "3:crash"; gLabel = "Crash"; }
-          else { gKey = "4:stopped"; gLabel = "Stopped"; }
-        }
-      } else if (groupBy === "status") {
-        if (isNonAgent) { gKey = "11:pane"; gLabel = "Non-agent panes"; }
-        else if (s.waiting === "input") { gKey = "0:needs_you"; gLabel = "Needs you"; }
-        else if (s.waiting === "auth") { gKey = "1:needs_auth"; gLabel = "Needs auth"; }
-        else if (s.waiting === "done") { gKey = "2:review"; gLabel = "Review"; }
-        else if (s.waiting === "children") { gKey = "3:waiting"; gLabel = "Waiting"; }
-        else if (s.failed) { gKey = "4:failed"; gLabel = "Failed"; }
-        else if (s.done) { gKey = "5:done"; gLabel = "Done"; }
-        else if (s.activity === "working") { gKey = "6:working"; gLabel = "Working"; }
-        else if (s.detached && s.state === "live") { gKey = "7:detached"; gLabel = "Detached"; }
-        else if (s.state === "live") { gKey = "8:idle"; gLabel = "Idle"; }
-        else if (s.state === "crash") { gKey = "9:crash"; gLabel = "Crash"; }
-        else { gKey = "10:inactive"; gLabel = "Inactive"; }
-      } else if (groupBy === "lifecycle") {
-        if (isNonAgent) { gKey = "pane"; gLabel = "Non-agent panes"; }
-        else {
-          const life = s.display_phase || s.lifecycle || "";
-          if (life) { gKey = life; gLabel = LIFECYCLE_LABELS[life] || life; }
-          else { gKey = "\x00unknown"; gLabel = "(unknown)"; }
-        }
-      } else if (groupBy === "activity") {
-        if (isNonAgent) { gKey = "4:pane"; gLabel = "Non-agent panes"; }
-        else if (s.waiting) { gKey = "0:waiting"; gLabel = "Waiting"; }
-        else if (s.activity === "working") { gKey = "1:working"; gLabel = "Working"; }
-        else if (s.activity === "idle" || s.state === "live") { gKey = "2:idle"; gLabel = "Idle"; }
-        else { gKey = "3:inactive"; gLabel = "Inactive"; }
-      } else if (groupBy === "effort") {
-        if (isNonAgent) { gKey = "\xffnonagent"; gLabel = "Non-agent panes"; }
-        else {
-          const eff = (s.effort || "").trim();
-          if (eff) { gKey = eff; gLabel = eff; }
-          else { gKey = "\x00unset"; gLabel = "(unset)"; }
-        }
-      } else if (groupBy === "yolo") {
-        if (isNonAgent) { gKey = "2:pane"; gLabel = "Non-agent panes"; }
-        else if (s.yolo || yoloPendingMode(s)) { gKey = "0:yolo"; gLabel = "YOLO"; }
-        else { gKey = "1:standard"; gLabel = "Standard"; }
-      } else if (groupBy === "archived") {
-        if (isNonAgent) { gKey = "2:pane"; gLabel = "Non-agent panes"; }
-        else if (sessionArchived(s)) { gKey = "1:archived"; gLabel = "Archived"; }
-        else { gKey = "0:active"; gLabel = "Active"; }
-      } else if (groupBy.startsWith("tag:")) {
-        const tk = groupBy.slice(4);
-        const match = (s.labels || []).find((l) => l.startsWith(tk + "="));
-        if (match) { gKey = match.slice(tk.length + 1); gLabel = match; }
-        else { gKey = "\x00untagged"; gLabel = "(untagged)"; }
-      }
+      const [gKey, gLabel] = groupBucket(groupBy, it.s, membership);
       const bucket = groups.get(gKey) || { key: gKey, label: gLabel, members: [] };
       bucket.members.push(it);
       groups.set(gKey, bucket);
@@ -343,24 +368,22 @@ function archiveSelectionLabel() {
   return archived ? "Unarchive" : "Archive";
 }
 
-export function mutableSelection() {
+function checkedSelection(pred) {
   const keys = new Set(selectedSessionKeys());
   const selected = (S.snap?.sessions || []).filter((s) => keys.has(sessionKey(s)));
   if (selected.length !== keys.size) {
     flash("Selection changed. Clear it and select Sessions again.", true);
     return null;
   }
-  return selected.length && selected.every(canMutateSession) ? selected : null;
+  return selected.length && selected.every(pred) ? selected : null;
+}
+
+export function mutableSelection() {
+  return checkedSelection(canMutateSession);
 }
 
 export function localMutableSelection() {
-  const keys = new Set(selectedSessionKeys());
-  const selected = (S.snap?.sessions || []).filter((s) => keys.has(sessionKey(s)));
-  if (selected.length !== keys.size) {
-    flash("Selection changed. Clear it and select Sessions again.", true);
-    return null;
-  }
-  return selected.length && selected.every(canMutateLocalSession) ? selected : null;
+  return checkedSelection(canMutateLocalSession);
 }
 
 function rowKey(r) {
@@ -368,28 +391,9 @@ function rowKey(r) {
 }
 
 function scrollSessionRowIntoView(curEl) {
-  const sc = $("table-scroll");
-  if (!sc || !curEl) return;
-  const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight);
-  if (S.cursor <= 0) {
-    sc.scrollTop = 0;
-    return;
-  }
-  if (S.cursor >= S.rows.length - 1) {
-    sc.scrollTop = maxTop;
-    return;
-  }
-  const scRect = sc.getBoundingClientRect();
   const hdr = $("col-header");
   const hdrH = (!isMobile() && hdr && hdr.offsetParent) ? hdr.getBoundingClientRect().height : 0;
-  const visTop = scRect.top + hdrH;
-  const visBottom = scRect.top + sc.clientHeight;
-  const rowRect = curEl.getBoundingClientRect();
-  if (rowRect.top < visTop) {
-    sc.scrollTop = Math.max(0, sc.scrollTop - Math.ceil(visTop - rowRect.top));
-  } else if (rowRect.bottom > visBottom) {
-    sc.scrollTop = Math.min(maxTop, sc.scrollTop + Math.ceil(rowRect.bottom - visBottom));
-  }
+  scrollItemIntoView($("table-scroll"), curEl, S.cursor, S.rows.length, hdrH);
 }
 
 function updateVisualRange() {
@@ -432,13 +436,14 @@ function scopeCount(state) {
 }
 
 function scopeLabel(state) {
+  const label = stateLabel(state);
   const count = scopeCount(state);
-  return count == null ? state : `${state} (${count})`;
+  return count == null ? label : `${label} (${count})`;
 }
 
 function renderMobileChoices() {
   const states = STATE_CYCLE.map(state => [state, scopeLabel(state)]);
-  syncMobileChoice("mobile-state", states, S.stateFilter, S.stateFilter);
+  syncMobileChoice("mobile-state", states, S.stateFilter, stateLabel(S.stateFilter));
   const badge = $("mobile-state-count");
   const number = String(scopeCount(S.stateFilter) ?? "");
   if (badge.textContent !== number) badge.textContent = number;
@@ -462,6 +467,27 @@ function renderMobileChoices() {
   syncMobileChoice("mobile-sort", choices, sort, choices.find(([k]) => k === sort)[2]);
 }
 
+function hiddenWorkersInfo() {
+  return {
+    nextState: S.stateFilter === "Live" ? "Live + subagents" : "All + subagents",
+    word: S.hiddenWorkerCount === 1 ? "subagent" : "subagents",
+  };
+}
+
+function restoreCountLabel(items, { bold = false, deadWord = true, dimSub = false } = {}) {
+  const subN = items.filter((e) => e.subagent).length;
+  const regN = items.length - subN;
+  const num = (n) => bold ? `<b>${n}</b>` : String(n);
+  if (regN > 0 && subN > 0) {
+    const tail = dimSub ? `<span class="c-dim">(+${subN} sub)</span>` : `(+${subN} sub)`;
+    return `${num(regN)} ${regN === 1 ? "session" : "sessions"} ${tail}`;
+  }
+  if (regN === 0 && subN > 0) {
+    return `${num(subN)} ${subN === 1 ? "subagent" : "subagents"}`;
+  }
+  return `${num(regN)}${deadWord ? " dead" : ""} ${regN === 1 ? "session" : "sessions"}`;
+}
+
 export function renderMobileFilterBar() {
   const bar = $("mobile-filter-bar");
   if (!bar) return;
@@ -477,9 +503,13 @@ export function renderMobileFilterBar() {
   const panesHTML = (hasNonAgent || S.hideNonAgentPanes)
     ? `<button type="button" class="mob-chip${S.hideNonAgentPanes ? "" : " active"}" id="mob-panes-toggle" data-toggle-panes aria-pressed="${!S.hideNonAgentPanes}" aria-label="${S.hideNonAgentPanes ? "Show live non-agent panes" : "Hide live non-agent panes"}">Panes: ${S.hideNonAgentPanes ? "Hidden" : "Shown"}</button>`
     : "";
+  const { nextState: nextSubState, word: workerWord } = hiddenWorkersInfo();
+  const hiddenWorkersHTML = S.hiddenWorkerCount > 0
+    ? `<button type="button" class="mob-chip" id="mob-hidden-workers" data-show-subagents="${esc(nextSubState)}" aria-label="Show ${S.hiddenWorkerCount} hidden ${workerWord}">+${S.hiddenWorkerCount} ${workerWord} hidden</button>`
+    : "";
 
   const host = $("mobile-filter-pills");
-  const html = hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear mux filter">${esc(muxLabel(S.muxFilter))} ×</button>` : "") + panesHTML;
+  const html = hostHTML + (S.muxFilter ? `<button type="button" class="mob-chip active" data-clear-mux aria-label="Clear Client filter">${esc(muxLabel(S.muxFilter))} ×</button>` : "") + hiddenWorkersHTML + panesHTML;
   if (host._lastHTML !== html) {
     host.hidden = !html;
     host.innerHTML = host._lastHTML = html;
@@ -511,13 +541,7 @@ export function renderMobileFilterBar() {
   const restoreN = restItems.length;
   if (restBar) {
     restBar.hidden = restoreN <= 0;
-    const subN = restItems.filter((e) => e.subagent).length;
-    const regN = restoreN - subN;
-    const label = regN > 0 && subN > 0
-      ? `<b>${regN}</b> ${regN === 1 ? "session" : "sessions"} (+${subN} sub)`
-      : regN === 0 && subN > 0
-        ? `<b>${subN}</b> ${subN === 1 ? "subagent" : "subagents"}`
-        : `<b>${regN}</b> dead ${regN === 1 ? "session" : "sessions"}`;
+    const label = restoreCountLabel(restItems, { bold: true, deadWord: true });
     const rHTML = restoreN > 0
       ? `<button type="button" class="mob-restore-btn" id="mob-restore-trigger"><span>↺ Restore ${label}</span><span class="c-dim">›</span></button>`
       : "";
@@ -535,10 +559,13 @@ export function renderMobileFilterBar() {
     if (showSel) {
       const cnt = S.marks.size;
       const dis = cnt === 0 ? " disabled" : "";
+      const picked = S.snap?.sessions?.filter(s => S.marks.has(sessionKey(s))) || [];
+      const prefer = picked.some(managedSession);
+      const move = cnt && picked.length === cnt && picked.every(s => allows(s, "move") && managedSession(s) === prefer);
       const sHTML = `<span class="mob-sel-cnt">${cnt} selected</span>
         <div class="mob-sel-acts">
           <button type="button" class="mob-sel-btn" data-msel="tag"${dis}>Tag</button>
-          <button type="button" class="mob-sel-btn" data-msel="move"${dis}>Move</button>
+          ${move ? `<button type="button" class="mob-sel-btn" data-msel="move">${prefer ? "Prefer" : "Move"}</button>` : ""}
           <button type="button" class="mob-sel-btn" data-msel="archive"${dis}>${archiveSelectionLabel()}</button>
           <button type="button" class="mob-sel-btn is-danger" data-msel="stop"${dis}>Stop</button>
           <button type="button" class="mob-sel-btn is-done" data-msel="done">Done</button>
@@ -572,38 +599,26 @@ export function openMobileListMenu() {
   const snap = S.snap || {};
   const hostList = availableHosts();
   const activeMuxes = (snap.active_muxes || []).filter(Boolean);
-  const restoreN = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable.length : 0;
+  const restItems = !S.readOnly && Array.isArray(S.restorePlan?.restorable) ? S.restorePlan.restorable : [];
   const hasFilters = !!(S.query || S.committedMode || S.stateFilter !== "All" || S.muxFilter || S.hostFilter || S.locSelectedKey !== "__all__");
 
+  const radioSection = (summary, attr, values, activeVal, labelFn) => {
+    const rows = ["", ...values].map((v) => {
+      const active = activeVal === v;
+      return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" ${attr}="${esc(v)}">
+        <span class="mob-sheet-lbl">${esc(labelFn(v))}</span>
+        ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
+      </button>`;
+    });
+    return `<details class="mob-details"><summary>${esc(summary)}</summary><div class="mob-sheet-group">${rows.join("")}</div></details>`;
+  };
+
   const sections = [];
-
   if (hostList.length > 1) {
-    const hRows = ["", ...hostList].map((h) => {
-      const active = S.hostFilter === h;
-      const lbl = h || "All hosts";
-      return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" data-ml-host="${esc(h)}">
-        <span class="mob-sheet-lbl">${esc(lbl)}</span>
-        ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
-      </button>`;
-    });
-    sections.push(`<details class="mob-details">
-      <summary>Host · ${esc(S.hostFilter || "All")}</summary>
-      <div class="mob-sheet-group">${hRows.join("")}</div>
-    </details>`);
+    sections.push(radioSection(`Host · ${S.hostFilter || "All"}`, "data-ml-host", hostList, S.hostFilter, (h) => h || "All hosts"));
   }
-
   if (activeMuxes.length > 1) {
-    const mRows = ["", ...activeMuxes].map((m) => {
-      const active = S.muxFilter === m;
-      return `<button type="button" class="mob-sheet-row${active ? " is-active" : ""}" data-ml-mux="${esc(m)}">
-        <span class="mob-sheet-lbl">${esc(muxLabel(m) || "All multiplexers")}</span>
-        ${active ? `<span class="mob-sheet-check">✓</span>` : ""}
-      </button>`;
-    });
-    sections.push(`<details class="mob-details">
-      <summary>Multiplexer · ${esc(muxLabel(S.muxFilter) || "All")}</summary>
-      <div class="mob-sheet-group">${mRows.join("")}</div>
-    </details>`);
+    sections.push(radioSection(`Client · ${muxLabel(S.muxFilter) || "All"}`, "data-ml-mux", activeMuxes, S.muxFilter, (m) => muxLabel(m) || "All Clients"));
   }
 
   const appRows = [];
@@ -627,18 +642,10 @@ export function openMobileListMenu() {
       <span class="mob-sheet-lbl">Reset all filters</span>
     </button>`);
   }
-  if (restoreN > 0) {
-    const restItems = S.restorePlan?.restorable || [];
-    const subN = restItems.filter((e) => e.subagent).length;
-    const regN = restoreN - subN;
-    const label = regN > 0 && subN > 0
-      ? `Restore ${regN} ${regN === 1 ? "session" : "sessions"} (+${subN} sub)`
-      : regN === 0 && subN > 0
-        ? `Restore ${subN} ${subN === 1 ? "subagent" : "subagents"}`
-        : `Restore ${regN} dead ${regN === 1 ? "session" : "sessions"}`;
+  if (restItems.length > 0) {
     appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="restore">
       <span class="mob-sheet-ico">↺</span>
-      <span class="mob-sheet-lbl">${label}</span>
+      <span class="mob-sheet-lbl">Restore ${restoreCountLabel(restItems)}</span>
     </button>`);
   }
   if (snap.backups_available) appRows.push(`<button type="button" class="mob-sheet-row" data-ml-act="backups">
@@ -660,34 +667,31 @@ export function openMobileListMenu() {
 
   const bd = $("modal-backdrop");
   bd?.querySelectorAll("[data-ml-host]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      closeModal();
-      setHostFilter(btn.dataset.mlHost || "");
-    });
+    btn.addEventListener("click", () => { closeModal(); setHostFilter(btn.dataset.mlHost || ""); });
   });
   bd?.querySelectorAll("[data-ml-mux]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      closeModal();
-      setMuxFilter(btn.dataset.mlMux || "");
-    });
+    btn.addEventListener("click", () => { closeModal(); setMuxFilter(btn.dataset.mlMux || ""); });
   });
+  const menuActions = {
+    restore: openRestoreModal,
+    backups: openBackupModal,
+    settings: openSettingsModal,
+    reload: () => location.reload(),
+    "collapse-groups": () => { S.focus = "sessions"; collapseAllGroups(true); },
+    "expand-groups": () => { S.focus = "sessions"; collapseAllGroups(false); },
+    "reset-view": resetView,
+    "toggle-panes": toggleNonAgentPanes,
+    "toggle-select": () => {
+      S.mobSelectMode = !S.mobSelectMode;
+      if (!S.mobSelectMode) { S.marks.clear(); S.visual = null; }
+      recomputeAndRender();
+    },
+  };
   bd?.querySelectorAll("[data-ml-act]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const act = btn.dataset.mlAct;
+      const fn = menuActions[btn.dataset.mlAct];
       closeModal();
-      if (act === "restore") openRestoreModal();
-      else if (act === "backups") openBackupModal();
-      else if (act === "settings") openSettingsModal();
-      else if (act === "reload") location.reload();
-      else if (act === "collapse-groups") { S.focus = "sessions"; collapseAllGroups(true); }
-      else if (act === "expand-groups") { S.focus = "sessions"; collapseAllGroups(false); }
-      else if (act === "reset-view") resetView();
-      else if (act === "toggle-panes") toggleNonAgentPanes();
-      else if (act === "toggle-select") {
-        S.mobSelectMode = !S.mobSelectMode;
-        if (!S.mobSelectMode) { S.marks.clear(); S.visual = null; }
-        recomputeAndRender();
-      }
+      fn?.();
     });
   });
 }
@@ -729,7 +733,7 @@ export function renderNavbar() {
       : `<span class="mob-nav-title">Sessions</span>`;
     const left = [
       `<button type="button" class="mob-icon-btn" id="nav-drawer-btn" aria-label="Locations" title="Locations">${drawerSvg}</button>`,
-      `<div class="mob-nav-heading">${titleBtn}<span class="brand-ver">ax ${esc(axVersion())}</span></div>`,
+      `<div class="mob-nav-heading">${titleBtn}<span class="brand-ver">AgentSwitch ${esc(axVersion())}</span></div>`,
     ].filter(Boolean).join("");
 
     const connection = $("list-connection");
@@ -817,15 +821,15 @@ export function renderNavbar() {
 
   let muxControlPill = "";
   if (activeMuxes.length > 1 || S.muxFilter) {
-    muxControlPill = pickerChoice("nav-mux-flt", "Mux", ["", ...activeMuxes], S.muxFilter, "",
-      `Filter by multiplexer (${keyFor("mux_filter", "X")}) · Active: ${activeMuxes.map(muxLabel).join(", ")}`, m => muxLabel(m) || "All");
+    muxControlPill = pickerChoice("nav-mux-flt", "Client", ["", ...activeMuxes], S.muxFilter, "",
+      `Filter by Client type (${keyFor("mux_filter", "X")}) · Active: ${activeMuxes.map(muxLabel).join(", ")}`, m => muxLabel(m) || "All");
   } else if (primaryMux) {
-    muxControlPill = `<span class="nav-pill muted mono" title="Active multiplexer: ${esc(muxLabel(primaryMux))}"><span class="c-dim">Mux</span> <b>${esc(muxLabel(primaryMux))}</b></span>`;
+    muxControlPill = `<span class="nav-pill muted mono" title="Active Client: ${esc(muxLabel(primaryMux))}"><span class="c-dim">Client</span> <b>${esc(muxLabel(primaryMux))}</b></span>`;
   }
 
   // Global Scope Bar (narrows both Locations & Sessions): Host, Mux, attention, and selection state.
   const parts = [
-    `<span class="brand-mark" title="AgentSwitch — Agent Session and Target switcher"><span class="ax-tile">AgentSwitch</span><span class="brand-ver">${esc(axVersion())}</span></span>`,
+    `<span class="brand-mark" title="AgentSwitch — Agent Session and Location switcher"><span class="ax-tile">AgentSwitch</span><span class="brand-ver">${esc(axVersion())}</span></span>`,
     `<span class="bar-sep"></span>`,
     modeBadge,
     hostFilterPill,
@@ -849,7 +853,8 @@ export function renderNavbar() {
     $("nav-need")?.addEventListener("click", () => { S.stateFilter = "Needs you"; recomputeAndRender(); });
   }
 
-  const countStr = visSessions !== total ? `${visSessions}/${total} sessions` : `${total} sessions`;
+  const denom = Math.max(total, visSessions);
+  const countStr = visSessions !== denom ? `${visSessions}/${denom} sessions` : `${visSessions} sessions`;
   const liveStr = liveN > 0 ? ` · ${liveN} live` : "";
   const paneStr = visPanes > 0 ? ` · ${visPanes} pane${visPanes === 1 ? "" : "s"}` : "";
   const costPart = totalCost > 0 && S.columns.includes("cost") ? ` · ${costShort(totalCost)}` : "";
@@ -898,10 +903,15 @@ export function renderSessionsToolbar() {
   const hasNonAgent = (S.snap?.sessions || []).some(isNonAgentPane);
   const panesKey = keyFor("toggle_panes", "p");
   const panesBtn = (hasNonAgent || S.hideNonAgentPanes || S.snap?.mux_active)
-    ? `<button type="button" class="nav-pill pane-toggle-btn${S.hideNonAgentPanes ? " is-off" : ""}" id="nav-panes-toggle" aria-pressed="${!S.hideNonAgentPanes}" title="${S.hideNonAgentPanes ? "Show" : "Hide"} live non-agent mux panes${panesKey ? ` (${esc(panesKey)})` : ""}"><span class="c-dim">Panes</span> <b>${S.hideNonAgentPanes ? "Off" : "On"}</b></button>`
+    ? `<button type="button" class="nav-pill pane-toggle-btn${S.hideNonAgentPanes ? " is-off" : ""}" id="nav-panes-toggle" aria-pressed="${!S.hideNonAgentPanes}" title="${S.hideNonAgentPanes ? "Show" : "Hide"} live non-agent panes${panesKey ? ` (${esc(panesKey)})` : ""}"><span class="c-dim">Panes</span> <b>${S.hideNonAgentPanes ? "Off" : "On"}</b></button>`
+    : "";
+  const { nextState: nextSubState, word: workerWord } = hiddenWorkersInfo();
+  const hiddenWorkersBtn = S.hiddenWorkerCount > 0
+    ? `<button type="button" class="nav-pill muted" id="nav-hidden-workers" title="Show ${S.hiddenWorkerCount} filtered-out ${workerWord} (${esc(nextSubState)})">+${S.hiddenWorkerCount} ${workerWord} hidden</button>`
     : "";
   const left = [
-    pickerChoice("nav-state", "State", STATE_CYCLE, S.stateFilter, "All", "Filter Sessions by state (t)", scopeLabel),
+    pickerChoice("nav-state", "State", STATE_CYCLE, S.stateFilter, initialStateFilter(S.snap), "Filter Sessions by state (t)", scopeLabel),
+    hiddenWorkersBtn,
     pickerChoice("nav-group", "Group", dims, S.groupBy, "none", "Group Sessions by (b)", groupLabel),
     panesBtn,
   ].filter(Boolean);
@@ -920,11 +930,7 @@ export function renderSessionsToolbar() {
     const subN = restItems.filter((e) => e.subagent).length;
     const regN = restoreN - subN;
     const rKey = (S.actionToKeys?.restore && S.actionToKeys.restore[0]) || "r";
-    const label = regN > 0 && subN > 0
-      ? `<b>${regN}</b> ${regN === 1 ? "session" : "sessions"} <span class="c-dim">(+${subN} sub)</span>`
-      : regN === 0 && subN > 0
-        ? `<b>${subN}</b> ${subN === 1 ? "subagent" : "subagents"}`
-        : `<b>${regN}</b> ${regN === 1 ? "session" : "sessions"}`;
+    const label = restoreCountLabel(restItems, { bold: true, deadWord: false, dimSub: true });
     const tip = regN > 0 && subN > 0
       ? `Restore dead sessions (${regN} regular, ${subN} subagents — press ${rKey})`
       : `Restore ${restoreN} dead ${regN === 0 ? "subagents" : (restoreN === 1 ? "session" : "sessions")} (press ${rKey})`;
@@ -937,6 +943,7 @@ export function renderSessionsToolbar() {
   if (bar._lastHTML !== barHTML) {
     updatePickerControls(bar, barHTML);
     $("nav-state")?.addEventListener("change", (e) => { S.stateFilter = e.target.value; recomputeAndRender(); });
+    $("nav-hidden-workers")?.addEventListener("click", () => { S.stateFilter = nextSubState; recomputeAndRender(); });
     $("nav-group")?.addEventListener("change", (e) => setGroup(e.target.value));
     $("nav-panes-toggle")?.addEventListener("click", () => toggleNonAgentPanes());
     $("nav-clear-flt")?.addEventListener("click", () => clearFilter());
@@ -1056,9 +1063,11 @@ export function renderSessions() {
   }
   if (!S.rows.length) {
     const hasActiveFilter = !!(S.query || S.committedMode || S.stateFilter !== "All" || S.muxFilter);
+    const { nextState: nextSubState, word: workerWord } = hiddenWorkersInfo();
     const emptyHTML = `<div class="empty-state">
       <div role="status">${searching ? "No matching messages" : hasActiveFilter ? "No matching sessions" : "No sessions"}</div>
       <div style="display:flex;align-items:center;gap:8px">
+        ${S.hiddenWorkerCount > 0 ? `<button type="button" class="term-btn sm" id="empty-show-subagents" data-show-subagents="${nextSubState}">Show ${S.hiddenWorkerCount} hidden ${workerWord}</button>` : ""}
         ${hasActiveFilter ? `<button type="button" class="term-btn sm" id="empty-reset" title="Reset active filters (Ctrl-r)">Clear filters</button>` : ""}
         ${!S.readOnly ? `<button type="button" class="term-btn sm primary" id="empty-new" title="Launch new Session (${esc(keyFor("new", "c"))})">New Session${mob ? "" : ` (${esc(keyFor("new", "c"))})`}</button>` : ""}
       </div>
@@ -1067,6 +1076,7 @@ export function renderSessions() {
       list._keyedMap = null;
       list._lastHTML = emptyHTML;
       list.innerHTML = emptyHTML;
+      $("empty-show-subagents")?.addEventListener("click", e => { S.stateFilter = e.currentTarget.dataset.showSubagents; recomputeAndRender(); });
       $("empty-reset")?.addEventListener("click", resetView);
       $("empty-new")?.addEventListener("click", () => openNewSessionModal(false));
     }
@@ -1129,7 +1139,7 @@ export function renderSessions() {
       const model = nonAgent || s.harness === "shell" ? "" : sessionModelLabel(s);
       const yoloPend = nonAgent ? "" : yoloPendingMode(s);
       const yoloMark = nonAgent ? "" : (yoloPend
-        ? `<span class="c-yolo-inline is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>`
+        ? `<span class="c-yolo-inline is-pending" title="${yoloPendingLabel(yoloPend)}">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>`
         : (s.yolo ? `<span class="c-yolo-inline" title="YOLO mode enabled">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span>` : ""));
       const actBtn = S.mobSelectMode
         ? (nonAgent ? "" : `<span class="mob-sel-check${marked ? " is-on" : ""}" aria-hidden="true">${marked ? "✓" : ""}</span>`)
@@ -1145,16 +1155,20 @@ export function renderSessions() {
       if (nonAgent) {
         metaBits.push(`<span class="mob-card-h h-pane">${esc(s.cmd || "pane")}</span>`);
         if (s.mux) metaBits.push(`<span>${esc(muxLabel(s.mux))}</span>`);
-        if (s.location_path) metaBits.push(`<span>${esc(s.location_path)}</span>`);
+        if (s.location_path) metaBits.push(`<span>${esc(rexLabel(s.location_path))}</span>`);
       } else if (s.harness) {
         metaBits.push(`<span class="mob-card-h ${harnessClass(s.harness)}">${esc(s.harness)}</span>`);
+        if (s.mux === "rex") {
+          metaBits.push("<span>Rex</span>");
+          if (s.location_path) metaBits.push(`<span>${esc(rexLabel(s.location_path))}</span>`);
+        }
       }
       if (hostName) metaBits.push(`<span>${esc(hostName)}</span>`);
       const saving = S.archiveEdits.get(key)?.saving;
       const swipe = nonAgent || S.readOnly || S.mobSelectMode ? "" : `<div class="sess-swipe" data-swipe-key="${esc(key)}">
         <button type="button" data-swipe="rename" aria-label="Rename Session">${actionIcon("rename")}Rename</button>
         <button type="button" data-swipe="copy-id" aria-label="Copy Session ID">${actionIcon("copy-id")}Copy ID</button>
-        <button type="button" data-swipe="yolo" data-mode="${s.yolo ? "off" : "on"}" aria-label="${s.yolo ? "Disable" : "Enable"} YOLO"${yoloPend ? ' disabled aria-busy="true"' : ""}>${actionIcon("yolo")}${yoloPend ? "Saving…" : s.yolo ? "YOLO off" : "YOLO on"}</button>
+        ${allows(s, "permissions") ? `<button type="button" data-swipe="yolo" data-run="${esc(s.managed_run_id || "")}" data-mode="${s.yolo ? "off" : "on"}" aria-label="${s.yolo ? "Disable" : "Enable"} YOLO"${yoloPend ? ' disabled aria-busy="true"' : ""}>${actionIcon("yolo")}${yoloPend ? "Saving…" : s.yolo ? "YOLO off" : "YOLO on"}</button>` : ""}
         <button type="button" class="sess-swipe-archive" data-swipe="archive" data-archive-key="${esc(key)}" data-archive-value="${!archived}"${saving ? ' disabled aria-busy="true"' : ""}>${actionIcon("archive")}${saving ? "Saving…" : archived ? "Unarchive" : "Archive"}</button>
       </div>`;
       const html = `<div class="sess-card ${selCls}${extraCls}" data-row-key="${esc(rk)}">
@@ -1286,7 +1300,7 @@ export function renderPromptAndHints() {
       if (canAct && (r.kind === "all" || r.kind === "live" || ((r.kind === "parent" || r.kind === "target") && r.live))) {
         const createLbl = (r.kind === "all" || r.kind === "live")
           ? `new ${ctrl.parent}`
-          : `new ${ctrl.child} in ${r.kind === "parent" ? r.label : (r.loc.session || r.loc.session_id)}`;
+          : `new ${ctrl.child} in ${r.kind === "parent" ? r.label : rexLabel(r.loc.session || r.loc.session_id)}`;
         add(left, "t", createLbl, openCreateLocationModal);
       }
       if (!S.readOnly && unusedClosedLocations().length > 0) {
@@ -1297,7 +1311,7 @@ export function renderPromptAndHints() {
         add(left, keyFor("fold", "space"), r.kind === "parent" && r.collapsed ? "expand" : "collapse", toggleFold);
       }
       if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
-        add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
+        add(left, keyFor("mux_filter", "X"), `Client:${S.muxFilter || "all"}`, cycleMuxFilter);
       }
       const locGrpDims = availableLocGroups();
       if (locGrpDims.length > 1) {
@@ -1318,7 +1332,7 @@ export function renderPromptAndHints() {
       if (canAct && (r.kind === "parent" || r.kind === "target")) {
         add(left, "x", r.closed ? "forget" : "close", confirmLocationCloseOrForget);
         if (!r.closed) add(left, "R", "rename", openRenameLocationModal);
-        if (r.kind === "target" && !r.closed && !r.loc.remote && locationMuxName(r.loc) !== "tern") {
+        if (r.kind === "target" && !r.closed && canMoveLocation(r.loc, ctrl)) {
           add(left, "M", ctrl.reorder ? "reorder" : "move", () => openMoveOrSwapLocationModal("move"));
           if (ctrl.swap) add(left, "S", "swap", () => openMoveOrSwapLocationModal("swap"));
         }
@@ -1337,7 +1351,7 @@ export function renderPromptAndHints() {
     add(left, "d/u", "half page", () => scrollPreview(Math.max(120, $("preview-scroll").clientHeight / 2)));
     add(left, "g/G", "top/bottom", () => { $("preview-scroll").scrollTop = 0; });
     const cur = currentSession();
-    if (cur && cur.state === "live" && !S.readOnly) add(left, ":", "send", openSendBar);
+    if (cur && cur.state === "live" && allows(cur, "send")) add(left, ":", "send", openSendBar);
     add(left, "esc", "Sessions", () => { S.focus = "sessions"; render(); });
     add(right, keyFor("help", "?"), "help", openHelpModal);
   } else {
@@ -1356,7 +1370,7 @@ export function renderPromptAndHints() {
     } else if (curNonAgent) {
       add(left, "enter", "open pane", activateSessionEnter);
     } else {
-      add(left, "enter", cur && cur.state === "live" ? "focus" : "open", activateSessionEnter);
+      add(left, "enter", "open", activateSessionEnter);
     }
     if (S.visual || S.marks.size > 0) {
       add(left, "esc", "clear selection", clearSelection);
@@ -1367,7 +1381,7 @@ export function renderPromptAndHints() {
     add(left, keyFor("search", "/"), "search", () => startPrompt("search"));
     if (!S.readOnly) {
       add(left, keyFor("new", "c"), "new session", () => openNewSessionModal(false));
-      if (cur && !curNonAgent) add(left, keyFor("move", "M"), "move to target", openMoveSessionModal);
+      if (allows(cur, "move")) add(left, keyFor("move", "M"), managedSession(cur) ? "prefer location" : "move to location", openMoveSessionModal);
     }
     add(left, keyFor("group_by", "b"), "group", cycleGroup);
     add(left, keyFor("scope", "t"), "state", cycleState);
@@ -1375,7 +1389,7 @@ export function renderPromptAndHints() {
       add(left, keyFor("machines", "m"), `host:${S.hostFilter || "all"}`, cycleHostFilter);
     }
     if (((S.snap && S.snap.active_muxes) || []).length > 1 || S.muxFilter) {
-      add(left, keyFor("mux_filter", "X"), `mux:${S.muxFilter || "all"}`, cycleMuxFilter);
+      add(left, keyFor("mux_filter", "X"), `Client:${S.muxFilter || "all"}`, cycleMuxFilter);
     }
     add(left, keyFor("toggle_closed", "o"), S.locHideClosed ? "show closed" : "hide closed", toggleClosedHistory);
     if ((S.snap?.sessions || []).some(isNonAgentPane) || S.hideNonAgentPanes) {
@@ -1383,7 +1397,7 @@ export function renderPromptAndHints() {
     }
     if (!S.readOnly && !curNonAgent) {
       add(left, keyFor("toggle_archived", "D"), archiveSelectionLabel().toLowerCase(), toggleArchiveSelected);
-      add(left, keyFor("permissions", "Y"), "yolo", toggleYoloCurrent);
+      if (allows(cur, "permissions")) add(left, keyFor("permissions", "Y"), "yolo", toggleYoloCurrent);
     }
     add(right, keyFor("layout", "|"), "layout", toggleLayout);
     add(right, keyFor("columns", "\\"), "columns", openColumnsModal);
@@ -1391,29 +1405,30 @@ export function renderPromptAndHints() {
     add(right, keyFor("help", "?"), "help", openHelpModal);
   }
 
-  const mount = (el, items) => {
-    if (!el) return;
-    el._hintItems = items;
-    if (!el._hintBound) {
-      el._hintBound = true;
-      el.addEventListener("click", (ev) => {
-        const node = ev.target.closest(".hint-item[data-hi]");
-        if (!node || !el._hintItems) return;
-        const item = el._hintItems[Number(node.dataset.hi)];
-        if (item?.fn === toggleArchiveSelected && ev.detail > 1) return;
-        if (item && typeof item.fn === "function") item.fn();
-      });
-    }
-    const html = items.map((it, i) =>
-      `<span class="hint-item" data-hi="${i}" title="${esc(`Shortcut ${it.key} — ${it.lbl}`)}"><kbd class="kbd">${esc(it.key)}</kbd><span class="hint-lbl">${esc(it.lbl)}</span></span>`
-    ).join("");
-    if (el._lastHTML !== html) {
-      el._lastHTML = html;
-      el.innerHTML = html;
-    }
-  };
-  mount($("hints-left"), left);
-  mount($("hints-right"), right);
+  renderHintItems($("hints-left"), left, "hi", toggleArchiveSelected);
+  renderHintItems($("hints-right"), right, "hi", toggleArchiveSelected);
+}
+
+function renderHintItems(el, items, attr, skipDblClickFn = null) {
+  if (!el) return;
+  el._hintItems = items;
+  if (!el._hintBound) {
+    el._hintBound = true;
+    el.addEventListener("click", (ev) => {
+      const node = ev.target.closest(`.hint-item[data-${attr}]`);
+      if (!node || !el._hintItems) return;
+      const item = el._hintItems[Number(node.dataset[attr])];
+      if (skipDblClickFn && item?.fn === skipDblClickFn && ev.detail > 1) return;
+      if (item && typeof item.fn === "function") item.fn();
+    });
+  }
+  const html = items.map((it, i) =>
+    `<span class="hint-item" data-${attr}="${i}" title="${esc(`Shortcut ${it.key} — ${it.lbl}`)}"><kbd class="kbd">${esc(it.key)}</kbd><span class="hint-lbl">${esc(it.lbl)}</span></span>`
+  ).join("");
+  if (el._lastHTML !== html) {
+    el._lastHTML = html;
+    el.innerHTML = html;
+  }
 }
 
 
@@ -1453,17 +1468,17 @@ export function renderPreview() {
   const model = !nonAgent && (s.model || s.model_provider) ? sessionModelLabel(s) : "";
   const yoloPend = nonAgent ? "" : yoloPendingMode(s);
   const yoloChip = nonAgent ? "" : (yoloPend
-    ? `<span class="pv-yolo-chip is-pending" title="${yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…"}"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO…</span>`
+    ? `<span class="pv-yolo-chip is-pending" title="${yoloPendingLabel(yoloPend)}"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO…</span>`
     : (s.yolo ? `<span class="pv-yolo-chip" title="YOLO permission bypass enabled (press Y to toggle)"><span class="c-yolo-inline">${yoloIconSVG("yolo-svg yolo-svg-inline")}</span> YOLO</span>` : ""));
   const tagChips = nonAgent ? "" : (s.labels || []).map((l) => `<span class="pv-tag-chip" title="Tag: ${esc(l)} (press T to edit tags)">${esc(l)}</span>`).join("");
 
   const lastAge = ageOf(s.last || s.created);
   const lastStr = !lastAge ? "no output yet" : (lastAge === "now" ? "active now" : `last ${lastAge} ago`);
   const metaItems = (nonAgent ? [
-    { txt: "non-agent pane", tip: "Live non-agent process pane (not an AX agent Session)" },
-    s.mux ? { txt: muxLabel(s.mux), tip: `Multiplexer: ${muxLabel(s.mux)}` } : null,
+    { txt: "non-agent pane", tip: "Live non-agent process pane (not an AgentSwitch Session)" },
+    s.mux ? { txt: muxLabel(s.mux), tip: `Client: ${muxLabel(s.mux)}` } : null,
     { txt: sessionHost(s) || "local", tip: "Host" },
-    s.location_path ? { txt: s.location_path, tip: `Mux Target Location: ${s.location_path}` } : null,
+    s.location_path ? { txt: rexLabel(s.location_path), tip: `Location: ${s.location_path}` } : null,
     s.dir ? { txt: tildeTail(s.dir, 0), tip: `Working directory: ${s.dir}` } : null,
     lastAge ? { txt: lastStr, tip: `Last output: ${new Date(s.last).toLocaleString()}` } : null,
   ] : [
@@ -1471,33 +1486,41 @@ export function renderPreview() {
     { txt: sessionHost(s) || "local", tip: "Session host" },
     { txt: lastStr, tip: (s.last || s.created) ? `Last activity: ${new Date(s.last || s.created).toLocaleString()}` : "No output yet" },
     { txt: `in ${humanTok(s.in_tok)} / out ${humanTok(s.out_tok)}`, tip: `Tokens: ${(s.in_tok || 0).toLocaleString()} input / ${(s.out_tok || 0).toLocaleString()} output` },
-    (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) ? { txt: `ctx ${s.ctx_pct || 0}%`, tip: `Context window usage: ${s.ctx_pct || 0}%${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)})` : ""}` } : null,
+    hasSessionCtx(s) ? { txt: `ctx ${s.ctx_pct || 0}%`, tip: `Context window usage: ${s.ctx_pct || 0}%${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)})` : ""}` } : null,
     s.has_cost ? { txt: costStr(s), tip: `Estimated session cost: $${s.cost.toFixed(4)}` } : null,
-    s.location_path ? { txt: s.location_path, tip: `Mux Target Location: ${s.location_path}` } : null,
+    s.location_path ? { txt: rexLabel(s.location_path), tip: `Location: ${s.location_path}` } : null,
     s.dir ? { txt: tildeTail(s.dir, 0), tip: `Working directory: ${s.dir}` } : null,
     { txt: (s.id || "").slice(0, 12), tip: `Full session ID: ${s.id || ""} (press y to copy)` },
   ]).filter(Boolean).map((m) => `<span title="${esc(m.tip)}">${esc(m.txt)}</span>`).join("");
 
+  const history = localHistory(s);
+  const preferred = preferredTarget(s, S.snap?.locations);
+  const navigation = `${preferred ? `<button type="button" class="term-btn sm ghost" id="pv-target-btn" title="Show ${esc(preferred.display_path)} in Locations">Go to Location</button>` : ""}
+    ${history || (!sessionHost(s) && s.managed && !s.observed_only) ? `<button type="button" class="term-btn sm ghost" id="pv-clients-btn">Clients</button>` : ""}`;
   const quickBtns = nonAgent ? `<div class="pv-head-actions">
     <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open live pane view (Enter)">Open Pane</button>
-    ${!S.readOnly && !sessionHost(s) ? `<button type="button" class="term-btn sm ghost" id="pv-focus-host-btn" title="Focus pane on host multiplexer (f)">Focus Host</button>` : ""}
+    ${!S.readOnly && canFocusHost(s) ? `<button type="button" class="term-btn sm ghost" id="pv-focus-host-btn" title="Focus pane in the host Client (f)">Focus Host</button>` : ""}
   </div>` : S.readOnly ? `<div class="pv-head-actions">
+    ${navigation}
     <button type="button" class="term-btn sm ghost" id="pv-copy-id-btn" title="Copy Session ID (y)">Copy ID</button>
   </div>` : `<div class="pv-head-actions">
-    <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Target for this Session (Enter)">Open Session</button>
+    <button type="button" class="term-btn sm primary" id="pv-enter-btn" title="Open Location for this Session (Enter)">Open Session</button>
     ${!s.live_pane ? `<button type="button" class="term-btn sm ghost" id="pv-fork-btn" title="Fork Session to any host, harness, or model (F)">Fork</button>` : ""}
-    <button type="button" class="term-btn sm ghost yolo-icon-btn${yoloPend ? " is-pending" : (s.yolo ? " active-yolo" : "")}" id="pv-yolo-btn" title="${yoloPend ? (yoloPend === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…") : (s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>
+    ${allows(s, "permissions") ? `<button type="button" class="term-btn sm ghost yolo-icon-btn${yoloPend ? " is-pending" : (s.yolo ? " active-yolo" : "")}" id="pv-yolo-btn" title="${yoloPend ? yoloPendingLabel(yoloPend) : (s.yolo ? "YOLO enabled — click or press Y to turn off" : "YOLO off — click or press Y to enable")}" aria-label="Toggle YOLO mode">${yoloIconSVG("yolo-svg yolo-svg-btn")}</button>` : ""}
     <button type="button" class="term-btn sm ghost" id="pv-rename-btn" title="Rename this Session (R)">Rename</button>
     <button type="button" class="term-btn sm ghost" id="pv-tag-btn" title="Edit tags (T)">Tags</button>
+    ${canSetProject(s) ? `<button type="button" class="term-btn sm ghost" id="pv-project-btn">Project</button>` : ""}
+    ${navigation}
     <button type="button" class="term-btn sm ghost" id="pv-copy-id-btn" title="Copy Session ID (y)">Copy ID</button>
     ${s.state !== "live" && !s.live_pane ? `<button type="button" class="term-btn sm ghost" id="pv-args-btn" title="Resume with extra CLI flags (E)">Args</button>` : ""}
-    ${s.state === "live" ? `<button type="button" class="term-btn sm ghost ghost-danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
+    ${s.state === "live" && allows(s, "kill") ? `<button type="button" class="term-btn sm ghost ghost-danger" id="pv-stop-btn" title="Stop live Session (x)">Stop</button>` : ""}
   </div>`;
 
   const headHTML = `<div class="pv-head-bar">
     <div class="pv-head-main">
       <div class="pv-title-row"><span class="pv-title" title="${title}">${title}</span>${yoloChip}${tagChips}</div>
       <div class="pv-meta-line">${hPill}${metaItems}</div>
+      ${history ? `<div class="pv-meta-line"><span>${esc(clientSummary(history))}</span></div>` : ""}
     </div>
     ${quickBtns}
   </div>`;
@@ -1529,19 +1552,13 @@ export function renderPreview() {
       let whoLbl = role, whoCls = "c-dim", turnCls = "";
       if (role === "user") { whoLbl = "You"; whoCls = "c-bold"; turnCls = "user"; }
       else if (role === "assistant") { whoLbl = "Agent"; whoCls = "c-bold"; turnCls = "assistant"; }
-      else if (role === "screen" && s.harness === "pi" && !S.snap?.locations?.some(l => l.key === s.location_key && locationMuxName(l) === "tern")) return '<div class="empty-state">Pi hasn’t linked a saved conversation.</div>';
+      else if (role === "screen" && !isNonAgentPane(s) && (s.mux === "rex" || rexHistory(s))) return '<div class="empty-state">No saved conversation is available.</div>';
+      else if (role === "screen" && s.harness === "pi" && s.mux !== "tern" && !S.snap?.locations?.some(l => l.key === s.location_key && locationMuxName(l) === "tern")) return '<div class="empty-state">Pi hasn’t linked a saved conversation.</div>';
       else if (role === "screen") { whoLbl = "Terminal snapshot"; whoCls = "c-dim"; turnCls = "pv-screen"; }
       else if (role === "tool" || role === "toolResult") { whoLbl = "Tool"; whoCls = "c-dim"; turnCls = "pv-tool"; }
-      let stamp = "";
-      if (ts && ts !== "0001-01-01T00:00:00Z") {
-        const d = new Date(ts);
-        if (!isNaN(d.getTime())) {
-          const day = d.toISOString().slice(0, 10);
-          const hm = d.toTimeString().slice(0, 5);
-          stamp = day !== prevDay ? `${day.slice(5)} ${hm}` : hm;
-          prevDay = day;
-        }
-      }
+      const stamped = formatTurnStamp(ts, prevDay);
+      const stamp = stamped.stamp;
+      prevDay = stamped.day;
       if (role === "error") return turnErrorHTML(text, q, stamp);
       const formatted = (turnCls === "pv-tool" || turnCls === "pv-screen") ? applyHighlight(text, q) : renderMarkdown(text, q, s);
       return `<div class="pv-turn ${turnCls}">
@@ -1594,7 +1611,7 @@ export function renderPreview() {
     }
   }
 
-  $("send-bar").hidden = !(S.sendOpen === sessionKey(s) && !S.readOnly && !nonAgent && s.state === "live");
+  $("send-bar").hidden = !(S.sendOpen === sessionKey(s) && allows(s, "send") && !nonAgent && s.state === "live");
   renderFooter();
 }
 
@@ -1607,7 +1624,7 @@ export function renderFooter() {
     const age = ageOf(curSess.last || curSess.created);
     if (isNonAgentPane(curSess)) {
       const outStr = age ? (age === "now" ? " · last output just now" : ` · last output ${age} ago`) : "";
-      flHTML = `<span title="Live non-agent mux pane">${statusHTML(curSess, "preview")}<span class="c-dim">${esc(outStr)}</span></span>`;
+      flHTML = `<span title="Live non-agent pane">${statusHTML(curSess, "preview")}<span class="c-dim">${esc(outStr)}</span></span>`;
     } else {
       const outStr = !age ? "no output yet" : (age === "now" ? "last output just now" : `last output ${age} ago`);
       flHTML = `<span title="${esc(cellTooltip("status", curSess) || outStr)}">${statusHTML(curSess, "preview")}<span class="c-dim"> · ${esc(outStr)}</span></span>`;
@@ -1621,28 +1638,24 @@ export function renderFooter() {
   const s = currentSession();
   if (!fr) return;
   if (!s || S.readOnly || S.focus === "locations") {
-    fr._footerActs = [];
-    if (fr._lastHTML !== "") {
-      fr._lastHTML = "";
-      fr.innerHTML = "";
-    }
+    renderHintItems(fr, [], "fa");
     return;
   }
   const acts = [];
   if (isNonAgentPane(s)) {
-    if (!sessionHost(s)) acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
+    if (canFocusHost(s)) acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
   } else {
     if (s.state === "live") {
-      acts.push({ key: ":", lbl: "send", fn: openSendBar });
-      acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
+      if (allows(s, "send")) acts.push({ key: ":", lbl: "send", fn: openSendBar });
+      if (canFocusHost(s)) acts.push({ key: "f", lbl: "focus host", fn: () => focusHostSession(s) });
       const kk = keyFor("kill", "x");
-      if (kk) acts.push({ key: kk, lbl: "stop", fn: confirmKillSelected });
+      if (kk && allows(s, "kill")) acts.push({ key: kk, lbl: "stop", fn: confirmKillSelected });
     } else {
       const ok = keyFor("open_target", "O");
-      if (ok) acts.push({ key: ok, lbl: "restore Target", fn: () => restoreTarget(s) });
+      if (ok && !rexHistory(s)) acts.push({ key: ok, lbl: "restore Location", fn: () => restoreTarget(s) });
     }
     const yk = keyFor("permissions", "Y");
-    if (yk) {
+    if (yk && allows(s, "permissions")) {
       const yp = yoloPendingMode(s);
       acts.push({ key: yk, lbl: yp ? "yolo:…" : (s.yolo ? "yolo:on" : "yolo:off"), fn: toggleYoloCurrent });
     }
@@ -1651,23 +1664,7 @@ export function renderFooter() {
     const tk = keyFor("label", "T");
     if (tk) acts.push({ key: tk, lbl: "tag", fn: openTagSessionModal });
   }
-  if (!fr._actBound) {
-    fr._actBound = true;
-    fr.addEventListener("click", (ev) => {
-      const el = ev.target.closest(".hint-item[data-fa]");
-      if (!el || !fr._footerActs) return;
-      const act = fr._footerActs[Number(el.dataset.fa)];
-      if (act && typeof act.fn === "function") act.fn();
-    });
-  }
-  fr._footerActs = acts;
-  const frHTML = acts.map((a, i) =>
-    `<span class="hint-item" data-fa="${i}" title="${esc(`Shortcut ${a.key} — ${a.lbl}`)}"><kbd class="kbd">${esc(a.key)}</kbd><span class="hint-lbl">${esc(a.lbl)}</span></span>`
-  ).join("");
-  if (fr._lastHTML !== frHTML) {
-    fr._lastHTML = frHTML;
-    fr.innerHTML = frHTML;
-  }
+  renderHintItems(fr, acts, "fa");
 }
 
 export function applyLayoutDOM() {
@@ -1718,18 +1715,32 @@ let previewAbortCtrl = null;
 let previewInFlightKey = "";
 let previewRefreshKey = "";
 
+export function abortPreviewRequest(keepKey = "") {
+  clearTimeout(previewDebounceTimer);
+  previewDebounceTimer = null;
+  if (!keepKey) previewRefreshKey = "";
+  if (previewAbortCtrl && (!keepKey || previewInFlightKey !== keepKey)) {
+    try { previewAbortCtrl.abort(); } catch {}
+    previewAbortCtrl = null;
+    previewInFlightKey = "";
+  }
+}
+
+function clearPreviewState() {
+  abortPreviewRequest();
+  S.previewKey = "";
+  S.previewTurns = [];
+  S.previewLoading = false;
+  S.previewError = "";
+  renderPreview();
+}
+
 export function scheduleLoadPreview(s, delayMs = 75) {
   if (isMobile() || S.target || document.hidden) return;
   const key = sessionKey(s);
   if (!key) return;
   if (S.previewKey === key && (S.previewTurns.length || previewDebounceTimer || previewInFlightKey === key)) return;
-  clearTimeout(previewDebounceTimer);
-  previewDebounceTimer = null;
-  if (previewAbortCtrl && previewInFlightKey !== key) {
-    try { previewAbortCtrl.abort(); } catch {}
-    previewAbortCtrl = null;
-    previewInFlightKey = "";
-  }
+  abortPreviewRequest(key);
   if (S.previewKey !== key) S.previewOutbox = [];
   S.previewKey = key;
   S.previewTurns = [];
@@ -1763,6 +1774,7 @@ export async function loadPreview(s, force = false, silent = false, attempt = 0)
     previewInFlightKey = "";
   }
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const auth = S.authEpoch;
   previewAbortCtrl = ctrl;
   previewInFlightKey = key;
   S.previewKey = key;
@@ -1780,18 +1792,18 @@ export async function loadPreview(s, force = false, silent = false, attempt = 0)
   try {
     const opts = { signal: ctrl?.signal, timeoutMs: 10000 };
     if (switched || !S.previewTurns.length) {
-      const first = await api(sessionPath(s, "/turns?limit=24&tools=0&status=0"), opts);
-      if (S.previewKey !== key || previewAbortCtrl !== ctrl) return;
+      const first = await ax.turns(s, { limit: 24, tools: false, status: false }, opts);
+      if (auth !== S.authEpoch || S.previewKey !== key || previewAbortCtrl !== ctrl) return;
       S.previewTurns = first.turns || [];
       reconcileOutgoing(S.previewOutbox, S.previewTurns, null, s);
       S.previewLoading = false;
       renderPreview();
     }
-    const data = await api(sessionPath(s, "/turns?limit=24&tools=1&status=0"), opts);
+    const data = await ax.turns(s, { limit: 24, tools: true, status: false }, opts);
     if (previewAbortCtrl !== ctrl) return;
     previewAbortCtrl = null;
     previewInFlightKey = "";
-    if (S.previewKey !== key) return;
+    if (auth !== S.authEpoch || S.previewKey !== key) return;
     const nextTurns = data.turns || [];
     const outboxChanged = reconcileOutgoing(S.previewOutbox, nextTurns, null, s);
     const historyChanged = turnsSignature(nextTurns) !== turnsSignature(S.previewTurns);
@@ -1804,14 +1816,13 @@ export async function loadPreview(s, force = false, silent = false, attempt = 0)
     if (previewAbortCtrl !== ctrl) return;
     previewAbortCtrl = null;
     previewInFlightKey = "";
-    if (err && err.name === "AbortError") return;
+    if (auth !== S.authEpoch || (err && err.name === "AbortError")) return;
     if (S.previewKey !== key) return;
     S.previewLoading = false;
     if (S.previewTurns.length > 0) {
       return;
     }
     if (isTransientFetchErr(err) && attempt === 0 && navigator.onLine !== false) {
-      const auth = S.authEpoch;
       S.previewLoading = true;
       renderPreview();
       setTimeout(() => {
@@ -1822,7 +1833,7 @@ export async function loadPreview(s, force = false, silent = false, attempt = 0)
     S.previewError = err.message;
     renderPreview();
   } finally {
-    if (previewRefreshKey === key && S.previewKey === key && !previewInFlightKey) {
+    if (auth === S.authEpoch && previewRefreshKey === key && S.previewKey === key && !previewInFlightKey) {
       previewRefreshKey = "";
       loadPreview(s, true, true);
     }
@@ -1912,47 +1923,23 @@ export function moveSessionCursor(idx, marksChanged = false, immediatePreview = 
     if (marksChanged) renderMobileFilterBar();
     return;
   }
-  if (!marksChanged && syncRowSelectionInPlace(prev, true)) {
-    renderPromptAndHints();
+  const syncPreviewAfterMove = (updateFooter) => {
     if (cur && S.selectedSessionKey !== S.previewKey) {
       if (immediatePreview) loadPreview(cur);
       else scheduleLoadPreview(cur, 75);
     } else if (!cur) {
-      clearTimeout(previewDebounceTimer);
-      previewDebounceTimer = null;
-      if (previewAbortCtrl) {
-        try { previewAbortCtrl.abort(); } catch {}
-        previewAbortCtrl = null;
-      }
-      previewInFlightKey = "";
-      S.previewKey = "";
-      S.previewTurns = [];
-      S.previewLoading = false;
-      S.previewError = "";
-      renderPreview();
-    } else {
+      clearPreviewState();
+    } else if (updateFooter) {
       renderFooter();
     }
+  };
+  if (!marksChanged && syncRowSelectionInPlace(prev, true)) {
+    renderPromptAndHints();
+    syncPreviewAfterMove(true);
     return;
   }
   render();
-  if (cur && S.selectedSessionKey !== S.previewKey) {
-    if (immediatePreview) loadPreview(cur);
-    else scheduleLoadPreview(cur, 75);
-  } else if (!cur) {
-    clearTimeout(previewDebounceTimer);
-    previewDebounceTimer = null;
-    if (previewAbortCtrl) {
-      try { previewAbortCtrl.abort(); } catch {}
-      previewAbortCtrl = null;
-    }
-    previewInFlightKey = "";
-    S.previewKey = "";
-    S.previewTurns = [];
-    S.previewLoading = false;
-    S.previewError = "";
-    renderPreview();
-  }
+  syncPreviewAfterMove(false);
 }
 
 export function pageRowsCount() {
@@ -2159,12 +2146,12 @@ export function cycleMuxFilter() {
       S.muxFilter = "";
       recomputeAndRender();
     }
-    flash(activeMuxes.length === 1 ? `Only one multiplexer active (${activeMuxes[0]})` : "No multiple multiplexers active");
+    flash(activeMuxes.length === 1 ? `Only one Client active (${muxLabel(activeMuxes[0])})` : "No active Clients");
     return;
   }
   const order = ["", ...activeMuxes];
   setMuxFilter(order[(order.indexOf(S.muxFilter) + 1) % order.length]);
-  flash(S.muxFilter ? `Mux: ${muxLabel(S.muxFilter)}` : `Mux: All (${activeMuxes.map(muxLabel).join(" + ")})`);
+  flash(S.muxFilter ? `Client: ${muxLabel(S.muxFilter)}` : `Client: All (${activeMuxes.map(muxLabel).join(" + ")})`);
 }
 
 function setMuxFilter(mux) {
@@ -2316,6 +2303,15 @@ export function resetView() {
   flash("view reset");
 }
 
+function commitThemeChange(persist) {
+  applyResolvedTheme();
+  if (persist !== undefined) saveWebThemePref(persist);
+  applyTermTheme();
+  applyMermaidTheme();
+  renderNavbar();
+  if (S.target) renderTargetBar();
+}
+
 export function selectThemeProfile(id, persist = true) {
   const profiles = S.webTheme?.profiles || [];
   const prof = profiles.find((p) => p.id === id);
@@ -2330,12 +2326,7 @@ export function selectThemeProfile(id, persist = true) {
     S.themeId = id === "light" ? "light" : "dark";
     S.theme = S.themeId;
   }
-  applyResolvedTheme();
-  saveWebThemePref(persist);
-  applyTermTheme();
-  applyMermaidTheme();
-  renderNavbar();
-  if (S.target) renderTargetBar();
+  commitThemeChange(persist);
 }
 
 export function setThemeAutoMode(enabled, opts = {}, persist = true) {
@@ -2365,12 +2356,7 @@ export function setThemeAutoMode(enabled, opts = {}, persist = true) {
     }
   }
   S.themeAuto = nextAuto;
-  applyResolvedTheme();
-  saveWebThemePref(persist);
-  applyTermTheme();
-  applyMermaidTheme();
-  renderNavbar();
-  if (S.target) renderTargetBar();
+  commitThemeChange(persist);
 }
 
 export function setThemeRandomMode(enabled, persist = true) {
@@ -2384,23 +2370,14 @@ export function setThemeRandomMode(enabled, persist = true) {
     S.randomThemeId = "";
     if (!S.themeAuto && current) S.themeId = current.id;
   }
-  applyResolvedTheme();
-  saveWebThemePref(persist);
-  applyTermTheme();
-  applyMermaidTheme();
-  renderNavbar();
-  if (S.target) renderTargetBar();
+  commitThemeChange(persist);
 }
 
 export function rollRandomTheme() {
   if (!S.themeRandom) return;
   const current = activeThemeProfile();
   pickRandomBuiltInTheme(S.webTheme?.profiles || [], current?.id || "", S.themeAuto);
-  applyResolvedTheme();
-  applyTermTheme();
-  applyMermaidTheme();
-  renderNavbar();
-  if (S.target) renderTargetBar();
+  commitThemeChange(undefined);
 }
 
 // --- Prompts (Filter / Column Filter / Transcript Search / Location Filter) ---
@@ -2459,7 +2436,7 @@ export function runTranscriptSearch(q) {
   S.searchTimer = setTimeout(async () => {
     searchController = new AbortController();
     try {
-      const res = await api(`/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=120`, { signal: searchController.signal, timeoutMs: 15000 });
+      const res = await ax.search(trimmed, 120, { signal: searchController.signal });
       if (seq !== S.searchSeq || S.query.trim() !== trimmed) return;
       S.searchHits = new Set((res.hits || []).map(sessionKey));
       S.matchIdx = 0;
@@ -2500,7 +2477,7 @@ export async function refreshSnapshot() {
   const es = S.es;
   const archived = S.archiveRequested;
   try {
-    const snap = await api(`/api/v1/sessions?archived=${archived ? 1 : 0}`, { signal: controller.signal, timeoutMs: 10000 });
+    const snap = await ax.sessions(archived, { signal: controller.signal });
     if (controller.signal.aborted || S.es !== es) return;
     acceptSnapshot(snap, archived);
   } catch (err) {
@@ -2511,21 +2488,54 @@ export async function refreshSnapshot() {
   }
 }
 
+export function goToTarget(s) {
+  const key = sessionKey(s);
+  const matches = S.snap?.sessions?.filter(row => sessionKey(row) === key) || [];
+  const current = matches.length === 1 ? matches[0] : null;
+  const loc = preferredTarget(current, S.snap?.locations);
+  if (!loc || current.managed_run_id !== s.managed_run_id || current.preferred_location_key !== s.preferred_location_key ||
+      (S.hostFilter && (loc.host || "local") !== S.hostFilter) || !matchesMux(current, [loc])) {
+    flash("No exact preferred Location in scope. Check Host and Client.", true);
+    return;
+  }
+  if (S.target) closeWorkspace();
+  S.locQuery = "";
+  S.locTyping = false;
+  S.locCollapsed.delete(loc.parent_key);
+  if (S.locGroupBy === "host") S.locCollapsed.delete(locGroupKey("host", loc.host || "local"));
+  if (S.locGroupBy === "mux") S.locCollapsed.delete(locGroupKey("mux", locationMuxName(loc)));
+  S.sidebarHidden = false;
+  S.focus = "locations";
+  S.locSelectedKey = "loc:" + loc.key;
+  S.selectedSessionKey = key;
+  S.forceScrollLoc = S.forceScrollCursor = true;
+  S.visual = null;
+  if (isMobile()) setMobileDrawer(true);
+  recomputeAndRender();
+}
+
 export async function activateLocationEnter() {
   const cur = selectedLocRow();
   if (cur.kind === "group" && cur.groupKey) {
     toggleLocGroupFold(cur.groupKey);
     return;
   }
-  S.stateFilter = "All";
+  if (cur.kind === "all" || cur.kind === "live") {
+    S.focus = "sessions";
+    render();
+    return;
+  }
+  S.stateFilter = globalLocationState("__all__", S.stateFilter);
   clearFilter({ enterLocation: true });
   const r = selectedLocRow();
-  if (S.focus !== "locations") return;
-  if (S.terminalEnabled && stripCompositeJS(r.loc.session_id).startsWith("$") && stripCompositeJS(r.loc.window_id).startsWith("@")) {
+  if (S.focus !== "locations" || r.key !== cur.key || r.kind !== "target" || !r.live || !r.loc?.window_id) return;
+  if (S.readOnly || !canActOnLocation(r.loc)) return;
+  if (S.terminalEnabled && !r.loc.remote && (locationMuxName(r.loc) === "rex" ||
+      (stripCompositeJS(r.loc.session_id).startsWith("$") && stripCompositeJS(r.loc.window_id).startsWith("@")))) {
     return openLocationTerminal(r.loc, r.path);
   }
   try {
-    await api("/api/v1/locations/focus", { method: "POST", progress: "Focusing Target…", body: JSON.stringify({ location: serializeLocation(r.loc) }) });
+    await ax.focusLocation(r.loc, { progress: "Focusing Location…" });
     flash(`focused ${r.path}`);
   } catch (err) {
     flash(err.message, true);
@@ -2538,7 +2548,7 @@ export async function acknowledgeSession(s) {
   const eventTime = sessionEventTime(s) || Date.now();
   if (!S.readOnly) {
     try {
-      await api(sessionPath(s, "/visit"), { method: "POST" });
+      await ax.visit(s);
     } catch (err) {
       flash(`Could not record Session visit: ${err.message}`, true);
       return;
@@ -2567,15 +2577,17 @@ export async function activateSessionEnter() {
 }
 
 export async function focusHostSession(s) {
-  if (!sessionKey(s)) return;
+  if (!canFocusHost(s)) return;
+  const current = S.snap?.sessions?.filter(row => sessionKey(row) === sessionKey(s));
+  if (current?.length !== 1 || !canFocusHost(current[0])) return;
   if (isNonAgentPane(s)) {
-    if (S.readOnly) { flash("read-only mode", true); return; }
-    if (sessionHost(s)) { flash("This action is only available for local multiplexer panes", true); return; }
+    if (!requireWritable()) return;
+    if (sessionHost(s)) { flash("This action is only available for local panes", true); return; }
   } else if (!canMutateLocalSession(s)) {
     return;
   }
   try {
-    await api(sessionPath(s, "/focus"), { method: "POST", progress: isNonAgentPane(s) ? "Focusing pane…" : "Focusing Session…" });
+    await ax.focus(s, { progress: isNonAgentPane(s) ? "Focusing pane…" : "Focusing Session…" });
     flash(`focused ${displayName(s)} on host`);
     if (!isNonAgentPane(s)) await acknowledgeSession(s);
   } catch (err) {
@@ -2585,7 +2597,7 @@ export async function focusHostSession(s) {
 
 
 export async function toggleYoloBySession(s, explicitMode = "") {
-  if (!canMutateSession(s)) return;
+  if (!canInteractSession(s, "permissions")) return;
   if (yoloPendingMode(s)) return flash("Permission change already pending");
   const key = sessionKey(s);
   const mode = (explicitMode === "on" || explicitMode === "off") ? explicitMode : (s.yolo ? "off" : "on");
@@ -2602,10 +2614,7 @@ export async function toggleYoloBySession(s, explicitMode = "") {
   };
   renderPermission();
   try {
-    await api(sessionPath(s, "/permissions"), {
-      method: "POST", progress: "Updating permissions…",
-      body: JSON.stringify({ mode }),
-    });
+    await ax.permissions(s, mode, { progress: "Updating permissions…" });
     if (S.yoloPending[key] !== pending) return;
     pending.until = Date.now() + 15000;
     setTimeout(() => {
@@ -2627,7 +2636,7 @@ export async function toggleYoloBySession(s, explicitMode = "") {
 }
 
 export function returnToLastOrLatestSession() {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const all = ((S.snap && S.snap.sessions) || []).filter((s) => !isNonAgentPane(s) && !sessionArchived(s));
   if (S.lastEntered && S.lastEntered.kind === "location" && S.lastEntered.loc) {
     openLocationTerminal(S.lastEntered.loc, S.lastEntered.label, {
@@ -2663,7 +2672,7 @@ export async function resumeSession(s, options) {
   if (!canMutateSession(s)) return false;
   const gen = S.navGen;
   try {
-    await api(sessionPath(s, "/resume"), { method: "POST", progress: "Resuming Session…", body: JSON.stringify(options) });
+    await ax.resume(s, options, { progress: "Resuming Session…" });
     return S.navGen === gen;
   } catch (err) {
     flash(err.message, true);
@@ -2674,6 +2683,7 @@ export async function resumeSession(s, options) {
 export async function restoreTarget(s = currentSession()) {
   if (isNonAgentPane(s)) { flash("Not an agent Session", true); return; }
   if (s?.state === "live") return focusHostSession(s);
+  if (rexHistory(s)) return flash("Rex cannot restore a closed Location. Use Move to Location instead.", true);
   if (await resumeSession(s, { restore_target: true })) {
     return openSessionWorkspace(s);
   }
@@ -2715,12 +2725,11 @@ export async function archiveSessions(changes, clearMarks = false) {
   if (clearMarks) S.visual = null;
   const results = pending.map(async ({ s, key, edit, prior }) => {
     try {
-      await api(sessionPath(s), {
-        method: "PATCH", progress: edit.archived ? "Archiving Session…" : "Unarchiving Session…",
-        body: JSON.stringify({ archived: edit.archived }),
+      await ax.updateSession(s, { archived: edit.archived }, {
+        progress: edit.archived ? "Archiving Session…" : "Unarchiving Session…",
       });
     } catch (err) {
-      if (edits.get(key) === edit) {
+      if (S.archiveEdits === edits && edits.get(key) === edit) {
         // A reversal may fail while the stream still predates the first
         // successful PATCH. Restore its protection, not a fresh timeout.
         if (prior && !prior.expired) edits.set(key, prior);
@@ -2729,7 +2738,7 @@ export async function archiveSessions(changes, clearMarks = false) {
       }
       throw err;
     }
-    if (edits.get(key) !== edit) return;
+    if (S.archiveEdits !== edits || edits.get(key) !== edit) return;
     edit.saving = false;
     const current = S.snap?.sessions?.find(row => sessionKey(row) === key);
     if (current && !!current.archived === edit.archived) edits.delete(key);
@@ -2737,7 +2746,7 @@ export async function archiveSessions(changes, clearMarks = false) {
       if (current) current.archived = edit.archived;
       setTimeout(() => {
         edit.expired = true;
-        if (edits.get(key) !== edit) return;
+        if (S.archiveEdits !== edits || edits.get(key) !== edit) return;
         edits.delete(key);
         scheduleLiveRecompute();
       }, 10000);
@@ -2822,6 +2831,9 @@ const actionPaths = {
   archive: "M3 4h18v5H3z M5 9v11h14V9m-9 4h4",
   fork: "M6 4v4q0 4 6 4t6-4V4m-6 8v8M3 7l3-3 3 3m6 0 3-3 3 3",
   tag: "M3 3h9l9 9-9 9-9-9z M8 8h.1",
+  project: "M3 6h7l2 2h9v12H3z",
+  clients: "M3 4h18v12H3z M12 16v4m-5 0h10",
+  target: "M3 4h18v16H3z M3 9h18 M9 9v11",
   "copy-id": "M8 8h12v13H8z M4 16V3h12",
   stop: "M5 5h14v14H5z",
   args: "M4 6l6 6-6 6m9 0h7",
@@ -2842,31 +2854,35 @@ export function openMobileSessionActions(ri) {
   const sKey = sessionKey(s);
   const nonAgent = isNonAgentPane(s);
   const isRemote = !!sessionHost(s);
+  const openedRun = s.managed_run_id;
   const wantYoloMode = s.yolo ? "off" : "on";
   const wantArchived = !sessionArchived(s);
-  const canMove = !nonAgent && !S.readOnly && !isRemote && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
+  const canMove = !nonAgent && allows(s, "move") && !isRemote && !!(S.snap?.mux_active || (S.snap?.active_muxes || []).length > 0);
   const acts = nonAgent ? [
     { id: "open", label: "Open Pane", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
-    ...(!S.readOnly && !isRemote ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
+    ...(!S.readOnly && canFocusHost(s) ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
   ] : [
     { id: "open", label: "Open Session", cls: "primary", fn: (cur) => openSessionWorkspace(cur) },
+    ...(canSetProject(s) ? [{ id: "project", label: "Project…", cls: "", fn: openProjectModal }] : []),
+    ...(localHistory(s) || (!isRemote && s.managed && !s.observed_only) ? [{ id: "clients", label: "Clients", cls: "", fn: openClientsModal }] : []),
+    ...(preferredTarget(s, S.snap?.locations) ? [{ id: "target", label: "Go to Location", cls: "", fn: () => goToTarget(s) }] : []),
     ...(!S.readOnly && s.state !== "live" && !s.live_pane ? [
       { id: "args", label: "Resume with args…", cls: "", fn: (cur) => openResumeArgsModal(cur) },
-      ...(curHasRestoreTarget(s) ? [{ id: "restore-target", label: "Restore Target", cls: "", fn: (cur) => restoreTarget(cur) }] : []),
+      ...(curHasRestoreTarget(s) ? [{ id: "restore-target", label: "Restore Location", cls: "", fn: (cur) => restoreTarget(cur) }] : []),
     ] : []),
     ...(!S.readOnly && !s.live_pane ? [{ id: "fork", label: "Fork Session…", cls: "", fn: (cur) => openForkSessionModal(cur) }] : []),
     ...(!S.readOnly ? [
-      { id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: (cur) => toggleYoloBySession(cur, wantYoloMode) },
+      ...(allows(s, "permissions") ? [{ id: "yolo", label: s.yolo ? "Disable YOLO" : "Enable YOLO", cls: "", fn: (cur) => toggleYoloBySession(cur, wantYoloMode) }] : []),
       { id: "rename", label: "Rename Session…", cls: "", fn: (cur) => openRenameSessionModal(cur) },
       { id: "tag", label: "Edit Tags…", cls: "", fn: (cur) => openTagSessionModal([cur]) },
-      ...(canMove ? [{ id: "move", label: "Move to Target…", cls: "", fn: (cur) => openMoveSessionModal([cur]) }] : []),
+      ...(canMove ? [{ id: "move", label: managedSession(s) ? "Prefer Location…" : "Move to Location…", cls: "", fn: (cur) => openMoveSessionModal([cur]) }] : []),
     ] : []),
     ...(s.id ? [{ id: "copy-id", label: "Copy Session ID", cls: "", fn: (cur) => yankSessionID(cur) }] : []),
-    ...(!S.readOnly && s.state === "live" && !isRemote ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
+    ...(!S.readOnly && canFocusHost(s) ? [{ id: "focus", label: "Focus on host", cls: "", fn: (cur) => focusHostSession(cur) }] : []),
     ...(!S.readOnly ? [
       { id: "archive", label: wantArchived ? "Archive Session" : "Unarchive Session", cls: "", fn: (cur) => toggleArchiveSelected([cur], wantArchived) },
     ] : []),
-    ...(!S.readOnly && s.state === "live" ? [
+    ...(allows(s, "kill") && s.state === "live" ? [
       { id: "stop", label: "Stop Session", cls: "danger", fn: (cur) => confirmKillSelected([cur]) },
     ] : []),
   ];
@@ -2875,11 +2891,12 @@ export function openMobileSessionActions(ri) {
   if (nonAgent) {
     if (s.cmd) metaBits.push(`<span class="mob-meta-item">${esc(s.cmd)}</span>`);
     if (s.mux) metaBits.push(`<span class="mob-meta-item">${esc(muxLabel(s.mux))}</span>`);
-    if (s.location_path) metaBits.push(`<span class="mob-meta-dir mono">${esc(s.location_path)}</span>`);
+    if (s.location_path) metaBits.push(`<span class="mob-meta-dir mono">${esc(rexLabel(s.location_path))}</span>`);
     if (s.dir) metaBits.push(`<span class="mob-meta-dir mono">${esc(tildeTail(s.dir, 0))}</span>`);
   } else {
     if (s.id) metaBits.push(`<span class="mob-meta-dir mono">${esc(s.id)}</span>`);
-    if (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) {
+    if (localHistory(s)) metaBits.push(`<span class="mob-meta-item">${esc(clientSummary(localHistory(s)))}</span>`);
+    if (hasSessionCtx(s)) {
       metaBits.push(`<span class="mob-meta-item">ctx ${s.ctx_pct || 0}%</span>`);
     }
     if (s.in_tok || s.out_tok) metaBits.push(`<span class="mob-meta-item">${humanTok(s.in_tok)} in / ${humanTok(s.out_tok)} out</span>`);
@@ -2893,7 +2910,7 @@ export function openMobileSessionActions(ri) {
     ? `<details class="mob-details"><summary>${nonAgent ? "Pane details" : "Session details"}</summary><div class="mob-sheet-meta">${metaBits.join("")}${tagHTML}</div></details>`
     : "";
   S.modal = { type: "plain" };
-  const order = ["open", "rename", "fork", "copy-id", "tag", "yolo", "focus", "move", "args", "restore-target", "archive", "stop"];
+  const order = ["open", "rename", "fork", "copy-id", "tag", "project", "clients", "target", "yolo", "focus", "move", "args", "restore-target", "archive", "stop"];
   const rank = (a) => order.includes(a.id) ? order.indexOf(a.id) : order.length;
   acts.sort((a, b) => rank(a) - rank(b));
   const btns = acts.map((a, idx) => {
@@ -2902,8 +2919,8 @@ export function openMobileSessionActions(ri) {
     return `<button type="button" class="mob-action-card ${a.cls}" data-mact="${idx}" aria-label="${esc(a.label)}"${busy ? ' disabled aria-busy="true"' : ""}>${actionIcon(a.id)}<span>${busy ? "Saving…" : esc(label)}</span></button>`;
   }).join("");
   const sub = nonAgent
-    ? [s.cmd || "pane", s.mux ? muxLabel(s.mux) : "", s.location_path, sessionHost(s)].filter(Boolean).join(" · ")
-    : [s.harness, model, sessionHost(s)].filter(Boolean).join(" · ");
+    ? [s.cmd || "pane", s.mux ? muxLabel(s.mux) : "", rexLabel(s.location_path), sessionHost(s)].filter(Boolean).join(" · ")
+    : [s.harness, model, sessionHost(s), s.mux === "rex" && "Rex"].filter(Boolean).join(" · ");
   showModal(displayName(s), sub, `<div class="mob-target-sheet"><div class="mob-action-grid">${btns}</div>${metaHTML}</div>`, "", 440, "", { sessionHeader: true });
   $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
   $("modal-backdrop").querySelectorAll("[data-mact]").forEach((btn) => {
@@ -2912,11 +2929,14 @@ export function openMobileSessionActions(ri) {
       closeModal();
       const cur = (S.snap?.sessions || []).find((x) => sessionKey(x) === sKey);
       if (!cur) return flash("Session is no longer available", true);
+      if ((act?.id === "yolo" || act?.id === "stop") && cur.managed_run_id !== openedRun) {
+        return flash("Session changed; action canceled", true);
+      }
       if (act) act.fn(cur);
     });
   });
 }
 
 function curHasRestoreTarget(s) {
-  return !!(s && !sessionHost(s) && s.location_key);
+  return !!(s && !sessionHost(s) && s.location_key && !rexHistory(s));
 }

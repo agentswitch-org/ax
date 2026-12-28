@@ -100,6 +100,58 @@ func (m *menuState) typeFilter() bool {
 	return !m.filter.navigating()
 }
 
+func (m *menuState) matchIndex(matches []int) int {
+	if len(matches) == 0 || m.cursor < 0 || m.cursor >= len(matches) {
+		return -1
+	}
+	return matches[m.cursor]
+}
+
+// handleFilterModalKey handles shared insert-mode filter edits (Backspace,
+// Ctrl-H, runes, Enter-to-normal) and normal-mode '/' to focus the filter.
+func (m *menuState) handleFilterModalKey(query *string, e ev) bool {
+	if m.filter.navigating() {
+		if e.t == evRune && e.r == '/' {
+			m.filter = filterInsert
+			return true
+		}
+		return false
+	}
+	switch e.t {
+	case evEnter:
+		m.filter = filterNormal
+		return true
+	case evBack:
+		*query, m.cursor, m.top = dropLastRune(*query), 0, 0
+		return true
+	case evCtrl:
+		if e.r == 'h' {
+			*query, m.cursor, m.top = dropLastRune(*query), 0, 0
+			return true
+		}
+	case evRune:
+		*query += string(e.r)
+		m.cursor, m.top = 0, 0
+		return true
+	}
+	return false
+}
+
+func filterIndices[T any](items []T, query string, text func(T) string) []int {
+	out := make([]int, len(items))
+	for i := range out {
+		out[i] = i
+	}
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return out
+	}
+	pat := fuzzy.Compile(q)
+	return appendMatches(out[:0], out, func(i int) bool {
+		return pat.Matches(text(items[i]))
+	})
+}
+
 func (m *menuState) editQuery(query string, e ev) string {
 	switch e.t {
 	case evRune:
@@ -118,7 +170,50 @@ func (m *menuState) editQuery(query string, e ev) string {
 	return query
 }
 
+type keyHold struct {
+	holdKey   rune
+	holdUntil time.Time
+	holdTimer *time.Timer
+}
+
+func (h *keyHold) holdTimerCh() <-chan time.Time {
+	if h.holdKey == 0 || h.holdTimer == nil {
+		return nil
+	}
+	return h.holdTimer.C
+}
+
+func (h *keyHold) stopHold() {
+	h.holdKey = 0
+	if h.holdTimer != nil {
+		h.holdTimer.Stop()
+		h.holdTimer = nil
+	}
+}
+
+func (h *keyHold) startHold(key rune, now time.Time, canHold bool, step func(rune) bool) bool {
+	h.stopHold()
+	h.holdKey = key
+	h.holdUntil = now.Add(holdRepeatMaxDur)
+	return h.tickHold(now, canHold, step)
+}
+
+func (h *keyHold) tickHold(now time.Time, canHold bool, step func(rune) bool) bool {
+	if h.holdKey == 0 || !canHold || !now.Before(h.holdUntil) {
+		h.stopHold()
+		return false
+	}
+	moved := step(h.holdKey)
+	if h.holdTimer == nil {
+		h.holdTimer = time.NewTimer(holdRepeatInterval)
+	} else {
+		h.holdTimer.Reset(holdRepeatInterval)
+	}
+	return moved
+}
+
 type menuState struct {
+	keyHold
 	filter      filterMode
 	cycleKeys   []string
 	cancelOnEsc bool
@@ -132,24 +227,6 @@ type menuState struct {
 	hints       []menuControl
 	hintLine    string
 	hintArea    paneRect
-	holdKey     rune
-	holdUntil   time.Time
-	holdTimer   *time.Timer
-}
-
-func (m *menuState) holdTimerCh() <-chan time.Time {
-	if m.holdKey == 0 || m.holdTimer == nil {
-		return nil
-	}
-	return m.holdTimer.C
-}
-
-func (m *menuState) stopHold() {
-	m.holdKey = 0
-	if m.holdTimer != nil {
-		m.holdTimer.Stop()
-		m.holdTimer = nil
-	}
 }
 
 func (m *menuState) hasCycleKey(r rune) bool {
@@ -157,12 +234,7 @@ func (m *menuState) hasCycleKey(r rune) bool {
 		return false
 	}
 	want := keys.NormKey(string(r))
-	for _, key := range m.cycleKeys {
-		if keys.NormKey(key) == want {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(m.cycleKeys, func(key string) bool { return keys.NormKey(key) == want })
 }
 
 func (m *menuState) stepHoldKey(key rune, count int) bool {
@@ -183,17 +255,7 @@ func (m *menuState) stepHoldKey(key rune, count int) bool {
 }
 
 func (m *menuState) handleHoldTick(count int, now time.Time) bool {
-	if m.holdKey == 0 || count <= 0 || !now.Before(m.holdUntil) {
-		m.stopHold()
-		return false
-	}
-	moved := m.stepHoldKey(m.holdKey, count)
-	if m.holdTimer == nil {
-		m.holdTimer = time.NewTimer(holdRepeatInterval)
-	} else {
-		m.holdTimer.Reset(holdRepeatInterval)
-	}
-	return moved
+	return m.tickHold(now, count > 0, func(r rune) bool { return m.stepHoldKey(r, count) })
 }
 
 func (m *menuState) viewport(count, height int) int {
@@ -268,16 +330,10 @@ func (m *menuState) next(sc *screen, count int, vim bool, activate ev) (ev, bool
 		if e.t == evHold {
 			if canHold && e.holdOn && (e.r == 'j' || e.r == 'k') && !m.hasCycleKey(e.r) {
 				if m.holdKey != e.r {
-					m.stopHold()
-					now := time.Now()
-					m.holdKey = e.r
-					m.holdUntil = now.Add(holdRepeatMaxDur)
-					m.handleHoldTick(count, now)
+					m.startHold(e.r, time.Now(), true, func(r rune) bool { return m.stepHoldKey(r, count) })
 				}
-			} else if !e.holdOn {
-				if e.r == 0 || m.holdKey == e.r {
-					m.stopHold()
-				}
+			} else if !e.holdOn && (e.r == 0 || m.holdKey == e.r) {
+				m.stopHold()
 			}
 			return e, true
 		}
@@ -395,13 +451,49 @@ func chooseItems[T any](sc *screen, itemsFor func(string) []T, render func(strin
 	menu := &menuState{filter: initialFilterMode(opts.vim)}
 	defer menu.stopHold()
 	items := itemsFor(query)
+	inPaste := false
+	pasteDirty := false
 	for {
-		sc.render(render(query, items, menu))
+		if !inPaste {
+			sc.render(render(query, items, menu))
+		}
+		if inPaste {
+			e, ok := <-sc.events
+			if !ok || e.t == evEOF || e.t == evCtrlC {
+				var zero T
+				return zero, "", false
+			}
+			if sc.acceptResize(e) {
+				continue
+			}
+			switch e.t {
+			case evPasteEnd:
+				inPaste = false
+				if pasteDirty {
+					pasteDirty = false
+					items = itemsFor(query)
+					if opts.resetOnQuery {
+						menu.cursor = 0
+					}
+					menu.cursor = clamp(menu.cursor, 0, max(len(items)-1, 0))
+				}
+			case evRune:
+				if !isUnsafeTerminalRune(e.r) && menu.typeFilter() {
+					query += string(e.r)
+					pasteDirty = true
+				}
+			}
+			continue
+		}
 		e, handled := menu.nextFiltered(sc, len(items), ev{t: evEnter})
 		if handled {
 			continue
 		}
 		switch e.t {
+		case evPasteStart:
+			inPaste = true
+			pasteDirty = false
+			continue
 		case evEsc, evCtrlC:
 			var zero T
 			return zero, "", false

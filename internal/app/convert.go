@@ -47,7 +47,7 @@ func (a App) Convert(args []string) {
 			exitOnError(fmt.Errorf("usage: ax convert <id> --export-ir"), 2, "ax:")
 		}
 		source := resolveConvertSource(cfg, pos[0])
-		c, loadErr := convert.LoadForFork(harnesses[source.Harness].Format, *source)
+		c, loadErr := convert.LoadForFork(cfg, harnesses[source.Harness].Format, *source)
 		exitOnError(loadErr, 1, "ax convert:")
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetEscapeHTML(false)
@@ -58,57 +58,42 @@ func (a App) Convert(args []string) {
 		if len(pos) != 0 || target == "" {
 			exitOnError(fmt.Errorf("usage: ax convert --import-ir --to <harness> --dir <path> [--name <name>] [--allow-loss] [--json]"), 2, "ax:")
 		}
-		h, ok := harnesses[target]
-		if !ok {
-			exitOnError(fmt.Errorf("unknown destination harness %q", target), 2, "ax convert:")
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(os.Stdin, maxConvertIRBytes+1))
-		exitOnError(readErr, 1, "ax convert:")
-		if len(raw) > maxConvertIRBytes {
-			exitOnError(fmt.Errorf("conversation payload exceeds 64 MiB limit"), 1, "ax convert:")
-		}
-		var c convert.Conversation
-		exitOnError(json.Unmarshal(raw, &c), 1, "ax convert:")
-		if dir != "" {
-			c.Source.Dir, err = filepath.Abs(config.ExpandHome(dir))
-			exitOnError(err, 1, "ax convert:")
-			if !config.DirExists(c.Source.Dir) {
-				exitOnError(fmt.Errorf("directory does not exist: %s", c.Source.Dir), 1, "ax convert:")
-			}
-		}
-		if strings.TrimSpace(name) != "" {
-			c.Source.Name = strings.TrimSpace(name)
-		}
-		result, writeErr := convert.Write(c, h, allowLoss)
-		if writeErr == nil && strings.TrimSpace(name) != "" {
-			_ = meta.Update(result.ID, func(m *meta.Meta) {
-				m.Name = strings.TrimSpace(name)
-			})
-		}
-		emitConvertResult(result, writeErr, jsonOut)
-		return
-	}
-	if len(pos) != 1 || target == "" {
+	} else if len(pos) != 1 || target == "" {
 		exitOnError(fmt.Errorf("usage: ax convert <id> --to <harness> [--dir <path>] [--allow-loss] [--json]"), 2, "ax:")
 	}
 	h, ok := harnesses[target]
 	if !ok {
 		exitOnError(fmt.Errorf("unknown destination harness %q", target), 2, "ax convert:")
 	}
-	source := resolveConvertSource(cfg, pos[0])
-	c, err := convert.Load(harnesses[source.Harness].Format, *source)
-	exitOnError(err, 1, "ax convert:")
+	var c convert.Conversation
+	if importIR {
+		raw, readErr := io.ReadAll(io.LimitReader(os.Stdin, maxConvertIRBytes+1))
+		exitOnError(readErr, 1, "ax convert:")
+		if len(raw) > maxConvertIRBytes {
+			exitOnError(fmt.Errorf("conversation payload exceeds 64 MiB limit"), 1, "ax convert:")
+		}
+		exitOnError(json.Unmarshal(raw, &c), 1, "ax convert:")
+	} else {
+		source := resolveConvertSource(cfg, pos[0])
+		c, err = convert.Load(harnesses[source.Harness].Format, *source)
+		exitOnError(err, 1, "ax convert:")
+	}
 	if dir != "" {
 		c.Source.Dir, err = filepath.Abs(config.ExpandHome(dir))
 		exitOnError(err, 1, "ax convert:")
+		if importIR && !config.DirExists(c.Source.Dir) {
+			exitOnError(fmt.Errorf("directory does not exist: %s", c.Source.Dir), 1, "ax convert:")
+		}
 	}
-	result, err := convert.Write(c, h, allowLoss)
-	if err == nil && strings.TrimSpace(name) != "" {
-		_ = meta.Update(result.ID, func(m *meta.Meta) {
-			m.Name = strings.TrimSpace(name)
-		})
+	trimmedName := strings.TrimSpace(name)
+	if importIR && trimmedName != "" {
+		c.Source.Name = trimmedName
 	}
-	emitConvertResult(result, err, jsonOut)
+	result, writeErr := convert.Write(c, h, allowLoss)
+	if writeErr == nil && trimmedName != "" {
+		_ = meta.Update(result.ID, func(m *meta.Meta) { m.Name = trimmedName })
+	}
+	emitConvertResult(result, writeErr, jsonOut)
 }
 
 func resolveConvertSource(cfg config.Config, id string) *session.Session {

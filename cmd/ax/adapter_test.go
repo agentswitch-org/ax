@@ -81,7 +81,7 @@ func TestAdapterCLICommands(t *testing.T) {
 	if code := runAdapterCommand(cfg, []string{"list"}, &out, &errBuf); code != 0 {
 		t.Fatalf("adapter list failed (%d): %s", code, errBuf.String())
 	}
-	for _, want := range []string{"claude", "codex", "agy", "tmux", "cli-fixture"} {
+	for _, want := range []string{"claude", "codex", "agy", "tmux", "rex", "cli-fixture"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("adapter list output missing %q:\n%s", want, out.String())
 		}

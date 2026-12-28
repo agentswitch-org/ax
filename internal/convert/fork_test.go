@@ -30,7 +30,7 @@ func TestLoadForForkSanitizesInFlightToolCallsAndRoundTripsIR(t *testing.T) {
 	if _, err := Load("claude", src); err == nil {
 		t.Fatalf("expected strict Load to reject unresolved tool call")
 	}
-	conv, err := LoadForFork("claude", src)
+	conv, err := LoadForFork(config.Config{}, "claude", src)
 	if err != nil {
 		t.Fatalf("LoadForFork failed: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestPiForkToOMP(t *testing.T) {
 	if err := os.WriteFile(src.File, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := LoadForFork("pi", src)
+	c, err := LoadForFork(config.Config{}, "pi", src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestPiForkToOMP(t *testing.T) {
 	if err := os.WriteFile(result.Path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	back, err := LoadForFork("omp", session.Session{File: result.Path})
+	back, err := LoadForFork(config.Config{}, "omp", session.Session{File: result.Path})
 	if err != nil || len(back.PiEntries) != 6 || len(back.Messages) != 3 || back.Messages[0].Parts[0].Text != "old history" || back.Messages[2].Parts[0].Text != "recent reply" {
 		t.Fatalf("reopening OMP: %+v, %v", back, err)
 	}
@@ -140,7 +140,7 @@ func TestPiNativeForkPreservesOpaqueEntriesAndRejectsInvalidChains(t *testing.T)
 		t.Fatal(err)
 	}
 	for _, pair := range [][2]string{{"pi", "omp"}, {"omp", "pi"}, {"pi", "pi"}} {
-		c, err := LoadForForkTo(pair[0], src, pair[1])
+		c, err := LoadForForkTo(config.Config{}, pair[0], src, pair[1])
 		if err != nil || len(c.PiEntries) != 3 || len(c.Messages) != 0 {
 			t.Fatalf("native history went through portable conversion: %+v %v", c, err)
 		}
@@ -186,7 +186,7 @@ func TestLoadForForkReadsGrokTurns(t *testing.T) {
 		Format:  "grok",
 		File:    updates,
 	}
-	conv, err := LoadForFork("grok", src)
+	conv, err := LoadForFork(config.Config{}, "grok", src)
 	if err != nil {
 		t.Fatalf("LoadForFork grok failed: %v", err)
 	}

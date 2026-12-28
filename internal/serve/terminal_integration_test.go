@@ -61,11 +61,14 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = runTmux("kill-server") })
 
-	metaOut, err := runTmux("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}\t#{pid}:#{start_time}")
+	metaOut, err := runTmux("list-panes", "-t", "work:main", "-F", "#{session_id} #{window_id} #{pane_id} #{pid}:#{start_time}")
 	if err != nil {
 		t.Fatalf("list-panes: %v (%s)", err, metaOut)
 	}
-	parts := strings.Split(metaOut, "\t")
+	parts := strings.Fields(metaOut)
+	if len(parts) != 4 {
+		t.Fatalf("expected four tmux identity fields, got %q", metaOut)
+	}
 	sid, wid, pid := parts[0], parts[1], parts[2]
 	// Opening a browser viewer must select the requested Target even when
 	// the desktop is on a different window, without changing desktop focus.
@@ -151,8 +154,8 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	c1 := dialViewer()
 	c2 := dialViewer()
 	t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
-	viewers, err := runTmux("list-sessions", "-F", "#{session_name} #{window_name} #{status}")
-	if err != nil || strings.Count(viewers, " main off") != 2 || !strings.Contains(viewers, "work other ") {
+	viewers, err := runTmux("list-sessions", "-F", "#{session_name} #{window_name} #{status} #{session_windows}")
+	if err != nil || strings.Count(viewers, " main off 1") != 2 || !strings.Contains(viewers, "work other ") {
 		t.Fatalf("browser viewers missed the Target or changed desktop focus: %q (%v)", viewers, err)
 	}
 
@@ -171,7 +174,7 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 	_ = c1.Close()
 	_ = c2.Close()
 
-	// Wait for ephemeral ax-web-* grouped viewer sessions to tear down cleanly,
+	// Wait for ephemeral ax-web-* viewer sessions to tear down cleanly,
 	// while verifying the underlying real tmux session "work" and pane survive!
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
@@ -224,6 +227,19 @@ func TestRealTmuxCompetingBrowserPTYAttachesAndDisconnects(t *testing.T) {
 		}
 		if kind == websocket.BinaryMessage {
 			break
+		}
+	}
+	if err := stream.WriteMessage(websocket.BinaryMessage, []byte("printf 'shell-%s\\n' alive\r")); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for !strings.Contains(output.String(), "shell-alive") {
+		kind, chunk, err := stream.ReadMessage()
+		if err != nil {
+			t.Fatal("isolated shell input", err, output.String())
+		}
+		if kind == websocket.BinaryMessage {
+			output.Write(chunk)
 		}
 	}
 	logout := httptest.NewRequest("POST", "/api/v1/auth/logout", nil)

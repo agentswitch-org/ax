@@ -142,3 +142,63 @@ func TestTernPluginPickerEnvAndTSPSequences(t *testing.T) {
 		}
 	})
 }
+
+func TestAXQLEditorModeNegotiationBalancedRestoreAndTeardown(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "editor-modes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := out.Name()
+	sc := &screen{out: out}
+
+	// Normal enable -> disable emits balanced push/pop and modifyOtherKeys on/off.
+	sc.setAXQLEditorModes(true)
+	if !sc.editorKeys || !sc.paste || !bracketedPasteMode.Load() {
+		t.Fatalf("modes not active after enable: editorKeys=%v paste=%v atomic=%v", sc.editorKeys, sc.paste, bracketedPasteMode.Load())
+	}
+	// Duplicate disable or teardown after clean disable must not double-pop Kitty stack.
+	sc.setAXQLEditorModes(false)
+	sc.setAXQLEditorModes(false)
+	out.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if strings.Count(got, kittyKeyboardPush) != 1 || strings.Count(got, kittyKeyboardPop) != 1 {
+		t.Fatalf("unbalanced kitty keyboard push/pop: %q", got)
+	}
+	if strings.Count(got, modifyOtherKeysOn) != 1 || strings.Count(got, modifyOtherKeysOff) != 1 {
+		t.Fatalf("unbalanced modifyOtherKeys on/off: %q", got)
+	}
+	if !strings.Contains(got, bracketedPasteOn) || !strings.Contains(got, bracketedPasteOff) {
+		t.Fatalf("missing bracketed paste toggle: %q", got)
+	}
+
+	// Teardown while AXQL editor modes are still active restores Kitty and modifyOtherKeys safely.
+	out2, err := os.CreateTemp(t.TempDir(), "editor-teardown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path2 := out2.Name()
+	sc2 := &screen{out: out2, stopResize: func() {}, stopTerm: func() {}}
+	sc2.setAXQLEditorModes(true)
+	sc2.close()
+	out2.Close()
+
+	data2, err := os.ReadFile(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2 := string(data2)
+	if strings.Count(got2, kittyKeyboardPush) != 1 || strings.Count(got2, kittyKeyboardPop) != 1 {
+		t.Fatalf("teardown did not balance kitty push/pop: %q", got2)
+	}
+	if strings.Count(got2, modifyOtherKeysOn) != 1 || strings.Count(got2, modifyOtherKeysOff) != 1 {
+		t.Fatalf("teardown did not balance modifyOtherKeys on/off: %q", got2)
+	}
+	if bracketedPasteMode.Load() || sc2.editorKeys {
+		t.Fatalf("teardown left editor flags active")
+	}
+}

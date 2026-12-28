@@ -1,4 +1,4 @@
-import { S, activeThemeProfile, isValidCSSColor } from "./state.js";
+import { S, activeThemeProfile, isValidCSSColor, luminance, parseRGB } from "./state.js";
 
 const MAX_SVG_CACHE = 128;
 const MAX_PREF_CACHE = 256;
@@ -56,64 +56,7 @@ export function setMermaidEngineForTest(engine) {
   }
 }
 
-export function mermaidCacheStatsForTest() {
-  return { size: svgCache.size, inFlight: inFlight.size };
-}
-
 // --- Color parsing & theme variable construction ---
-
-function parseRGB(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return null;
-  if (s.startsWith("#")) {
-    const h = s.slice(1);
-    if (/^[0-9a-f]{3}$/i.test(h)) {
-      return [
-        parseInt(h[0] + h[0], 16),
-        parseInt(h[1] + h[1], 16),
-        parseInt(h[2] + h[2], 16),
-        1,
-      ];
-    }
-    if (/^[0-9a-f]{4}$/i.test(h)) {
-      return [
-        parseInt(h[0] + h[0], 16),
-        parseInt(h[1] + h[1], 16),
-        parseInt(h[2] + h[2], 16),
-        parseInt(h[3] + h[3], 16) / 255,
-      ];
-    }
-    if (/^[0-9a-f]{6}$/i.test(h)) {
-      return [
-        parseInt(h.slice(0, 2), 16),
-        parseInt(h.slice(2, 4), 16),
-        parseInt(h.slice(4, 6), 16),
-        1,
-      ];
-    }
-    if (/^[0-9a-f]{8}$/i.test(h)) {
-      return [
-        parseInt(h.slice(0, 2), 16),
-        parseInt(h.slice(2, 4), 16),
-        parseInt(h.slice(4, 6), 16),
-        parseInt(h.slice(6, 8), 16) / 255,
-      ];
-    }
-    return null;
-  }
-  const m = s.match(/^rgba?\(\s*(\d+(?:\.\d+)?)\s*[\s,]\s*(\d+(?:\.\d+)?)\s*[\s,]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d*(?:\.\d+)?%?))?\s*\)$/i);
-  if (!m) return null;
-  const r = Math.max(0, Math.min(255, Math.round(Number(m[1]))));
-  const g = Math.max(0, Math.min(255, Math.round(Number(m[2]))));
-  const b = Math.max(0, Math.min(255, Math.round(Number(m[3]))));
-  let a = 1;
-  if (m[4] !== undefined && m[4] !== "") {
-    a = m[4].endsWith("%") ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
-    if (!Number.isFinite(a)) a = 1;
-    a = Math.max(0, Math.min(1, a));
-  }
-  return [r, g, b, a];
-}
 
 function rgbToHex(r, g, b) {
   const ch = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
@@ -146,16 +89,6 @@ function mixHex(c1, c2, weight) {
   );
 }
 
-function luminance(hex) {
-  const rgb = parseRGB(hex);
-  if (!rgb) return 0.5;
-  const lin = (c) => {
-    const n = c / 255;
-    return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
-}
-
 function contrastInk(hex) {
   return luminance(hex) > 0.36 ? "#0f131a" : "#f4f6fa";
 }
@@ -165,6 +98,16 @@ function readCSSVar(cs, name) {
   const v = cs.getPropertyValue(name);
   return typeof v === "string" ? v.trim() : "";
 }
+
+const MERMAID_THEME_KEYS = [
+  "surface_1", "surface_2", "surface_3", "fg", "bright", "dim",
+  "border_strong", "border_focus", "accent", "green", "red", "yellow", "magenta",
+  "h_claude", "h_pi", "h_codex", "h_opencode", "h_grok", "h_agy",
+];
+
+const MERMAID_MAX_WIDTH_DIAGRAMS = [
+  "flowchart", "sequence", "gantt", "er", "class", "state", "journey", "pie", "gitGraph",
+];
 
 export function buildMermaidThemeConfig() {
   const prof = activeThemeProfile();
@@ -178,83 +121,71 @@ export function buildMermaidThemeConfig() {
 
   const defaults = isLight ? {
     bg: "#ffffff",
-    codeBg: "#f5f7fa",
-    surface1: "#f3f5f8",
-    surface2: "#e8ecf2",
-    surface3: "#dde2ec",
+    code_bg: "#f5f7fa",
+    surface_1: "#f3f5f8",
+    surface_2: "#e8ecf2",
+    surface_3: "#dde2ec",
     fg: "#1d232e",
     bright: "#0f131a",
     dim: "#525d70",
-    borderStrong: "rgba(15, 23, 42, 0.15)",
-    borderFocus: "#5ba83a",
+    border_strong: "rgba(15, 23, 42, 0.15)",
+    border_focus: "#5ba83a",
     accent: "#b2e986",
-    accentInk: "#132100",
     green: "#167a3e",
     red: "#b92b27",
     yellow: "#945800",
     magenta: "#6e249c",
-    claude: "#a84e00",
-    pi: "#672399",
-    codex: "#167a3e",
-    opencode: "#13539d",
-    grok: "#b02441",
-    agy: "#0b6b6b",
+    h_claude: "#a84e00",
+    h_pi: "#672399",
+    h_codex: "#167a3e",
+    h_opencode: "#13539d",
+    h_grok: "#b02441",
+    h_agy: "#0b6b6b",
   } : {
     bg: "#111318",
-    codeBg: "#0d1016",
-    surface1: "#161920",
-    surface2: "#1d212b",
-    surface3: "#262b38",
+    code_bg: "#0d1016",
+    surface_1: "#161920",
+    surface_2: "#1d212b",
+    surface_3: "#262b38",
     fg: "#dce1ea",
     bright: "#f4f6fa",
     dim: "#949eae",
-    borderStrong: "rgba(203, 213, 225, 0.15)",
-    borderFocus: "#b2e986",
+    border_strong: "rgba(203, 213, 225, 0.15)",
+    border_focus: "#b2e986",
     accent: "#b2e986",
-    accentInk: "#132100",
     green: "#52d282",
     red: "#f47272",
     yellow: "#f2c464",
     magenta: "#cfa3ff",
-    claude: "#f0a868",
-    pi: "#c69ef5",
-    codex: "#72d488",
-    opencode: "#7cb9f2",
-    grok: "#f08989",
-    agy: "#62d8cf",
+    h_claude: "#f0a868",
+    h_pi: "#c69ef5",
+    h_codex: "#72d488",
+    h_opencode: "#7cb9f2",
+    h_grok: "#f08989",
+    h_agy: "#62d8cf",
   };
 
-  const pick = (cssVar, profKey, fb, bgRef = defaults.bg) => {
-    const fromCSS = readCSSVar(cs, cssVar);
+  const pick = (key, bgRef = defaults.bg) => {
+    const fb = defaults[key];
+    const fromCSS = readCSSVar(cs, "--" + key.replace(/_/g, "-"));
     if (fromCSS && parseRGB(fromCSS)) return solidHex(fromCSS, bgRef, fb);
-    const fromProf = d[profKey];
+    const fromProf = d[key];
     if (fromProf && isValidCSSColor(fromProf) && parseRGB(fromProf)) {
       return solidHex(fromProf, bgRef, fb);
     }
     return solidHex(fb, bgRef, fb);
   };
 
-  const bg = pick("--bg", "bg", defaults.bg, defaults.bg);
-  const codeBg = pick("--code-bg", "code_bg", defaults.codeBg, bg);
-  const surface1 = pick("--surface-1", "surface_1", defaults.surface1, codeBg);
-  const surface2 = pick("--surface-2", "surface_2", defaults.surface2, codeBg);
-  const surface3 = pick("--surface-3", "surface_3", defaults.surface3, codeBg);
-  const fg = pick("--fg", "fg", defaults.fg, codeBg);
-  const bright = pick("--bright", "bright", defaults.bright, codeBg);
-  const dim = pick("--dim", "dim", defaults.dim, codeBg);
-  const borderStrong = pick("--border-strong", "border_strong", defaults.borderStrong, codeBg);
-  const borderFocus = pick("--border-focus", "border_focus", defaults.borderFocus, codeBg);
-  const accent = pick("--accent", "accent", defaults.accent, codeBg);
-  const green = pick("--green", "green", defaults.green, codeBg);
-  const red = pick("--red", "red", defaults.red, codeBg);
-  const yellow = pick("--yellow", "yellow", defaults.yellow, codeBg);
-  const magenta = pick("--magenta", "magenta", defaults.magenta, codeBg);
-  const hClaude = pick("--h-claude", "h_claude", defaults.claude, codeBg);
-  const hPi = pick("--h-pi", "h_pi", defaults.pi, codeBg);
-  const hCodex = pick("--h-codex", "h_codex", defaults.codex, codeBg);
-  const hOpencode = pick("--h-opencode", "h_opencode", defaults.opencode, codeBg);
-  const hGrok = pick("--h-grok", "h_grok", defaults.grok, codeBg);
-  const hAgy = pick("--h-agy", "h_agy", defaults.agy, codeBg);
+  const bg = pick("bg", defaults.bg);
+  const codeBg = pick("code_bg", bg);
+  const c = Object.fromEntries(MERMAID_THEME_KEYS.map((k) => [k, pick(k, codeBg)]));
+  const {
+    surface_1: surface1, surface_2: surface2, surface_3: surface3,
+    fg, bright, dim, border_strong: borderStrong, border_focus: borderFocus,
+    accent, green, red, yellow, magenta,
+    h_claude: hClaude, h_pi: hPi, h_codex: hCodex,
+    h_opencode: hOpencode, h_grok: hGrok, h_agy: hAgy,
+  } = c;
 
   const borderSolid = mixHex(fg, codeBg, isLight ? 0.24 : 0.26);
   const primaryBorder = mixHex(borderFocus, borderSolid, isLight ? 0.68 : 0.62);
@@ -263,10 +194,15 @@ export function buildMermaidThemeConfig() {
   const noteBorder = mixHex(yellow, borderSolid, 0.55);
   const activeBkg = mixHex(accent, surface2, isLight ? 0.30 : 0.22);
   const taskBkg = mixHex(accent, surface2, isLight ? 0.36 : 0.28);
-  const activeTaskBkg = mixHex(hOpencode, surface2, isLight ? 0.28 : 0.28);
+  const activeTaskBkg = mixHex(hOpencode, surface2, 0.28);
   const critBkg = mixHex(red, surface2, isLight ? 0.25 : 0.32);
 
   const series = [accent, hOpencode, hPi, hClaude, hAgy, hGrok, yellow, hCodex];
+  const scaleColors = [
+    surface2,
+    ...[accent, hOpencode, magenta, green, yellow, red].map((col) => mixHex(col, surface2, 0.22)),
+    surface3,
+  ];
   const fontFamily = readCSSVar(cs, "--sans") ||
     '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, system-ui, sans-serif';
 
@@ -334,48 +270,20 @@ export function buildMermaidThemeConfig() {
     gridColor: borderSolid,
     errorBkgColor: mixHex(red, codeBg, 0.2),
     errorTextColor: bright,
-    pie1: series[0],
-    pie2: series[1],
-    pie3: series[2],
-    pie4: series[3],
-    pie5: series[4],
-    pie6: series[5],
-    pie7: series[6],
-    pie8: series[7],
+    ...Object.fromEntries(series.map((col, i) => [`pie${i + 1}`, col])),
     pieTitleTextColor: bright,
     pieSectionTextColor: contrastInk(series[0]),
     pieLegendTextColor: fg,
     pieStrokeColor: codeBg,
     pieOuterStrokeColor: borderStrong,
-    git0: series[0],
-    git1: series[1],
-    git2: series[2],
-    git3: series[3],
-    git4: series[4],
-    git5: series[5],
-    git6: series[6],
-    git7: series[7],
-    gitBranchLabel0: contrastInk(series[0]),
-    gitBranchLabel1: contrastInk(series[1]),
-    gitBranchLabel2: contrastInk(series[2]),
-    gitBranchLabel3: contrastInk(series[3]),
-    gitBranchLabel4: contrastInk(series[4]),
-    gitBranchLabel5: contrastInk(series[5]),
-    gitBranchLabel6: contrastInk(series[6]),
-    gitBranchLabel7: contrastInk(series[7]),
+    ...Object.fromEntries(series.map((col, i) => [`git${i}`, col])),
+    ...Object.fromEntries(series.map((col, i) => [`gitBranchLabel${i}`, contrastInk(col)])),
     commitLabelColor: fg,
     commitLabelBackground: surface1,
     tagLabelColor: bright,
     tagLabelBackground: surface2,
     tagLabelBorder: borderSolid,
-    cScale0: surface2,
-    cScale1: mixHex(accent, surface2, 0.22),
-    cScale2: mixHex(hOpencode, surface2, 0.22),
-    cScale3: mixHex(magenta, surface2, 0.22),
-    cScale4: mixHex(green, surface2, 0.22),
-    cScale5: mixHex(yellow, surface2, 0.22),
-    cScale6: mixHex(red, surface2, 0.22),
-    cScale7: surface3,
+    ...Object.fromEntries(scaleColors.map((col, i) => [`cScale${i}`, col])),
   };
 
   const config = {
@@ -396,15 +304,7 @@ export function buildMermaidThemeConfig() {
     },
     theme: "base",
     themeVariables,
-    flowchart: { useMaxWidth: true },
-    sequence: { useMaxWidth: true },
-    gantt: { useMaxWidth: true },
-    er: { useMaxWidth: true },
-    class: { useMaxWidth: true },
-    state: { useMaxWidth: true },
-    journey: { useMaxWidth: true },
-    pie: { useMaxWidth: true },
-    gitGraph: { useMaxWidth: true },
+    ...Object.fromEntries(MERMAID_MAX_WIDTH_DIAGRAMS.map((k) => [k, { useMaxWidth: true }])),
   };
 
   const themeSig = JSON.stringify([isLight ? "light" : "dark", prof?.id || S.theme, themeVariables]);
@@ -480,9 +380,24 @@ export function sanitizeMermaidSVG(svgMarkup) {
       root = candidate;
     }
 
+    const sanitizeAttrs = (el, tag, isRoot) => {
+      for (const attr of Array.from(el.attributes || [])) {
+        const name = attr.name.toLowerCase();
+        if (name.startsWith("on") || STRIP_ATTRS.has(name)) {
+          el.removeAttribute(attr.name);
+        } else if (name === "style") {
+          const safe = sanitizeStyleText(attr.value);
+          const cleaned = isRoot ? stripInlineMaxWidth(safe) : safe;
+          if (cleaned) el.setAttribute("style", cleaned);
+          else el.removeAttribute("style");
+        } else if (!isRoot && URL_ATTRS.has(name) && !isSafeLinkHref(attr.value, tag)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    };
+
     const walk = (el) => {
-      const children = Array.from(el.children || []);
-      for (const child of children) {
+      for (const child of Array.from(el.children || [])) {
         const tag = (child.localName || child.tagName || "").toLowerCase();
         if (FORBIDDEN_TAGS.has(tag)) {
           child.remove();
@@ -491,25 +406,7 @@ export function sanitizeMermaidSVG(svgMarkup) {
         if (tag === "style") {
           child.textContent = sanitizeStyleText(child.textContent);
         }
-        const attrs = Array.from(child.attributes || []);
-        for (const attr of attrs) {
-          const name = attr.name.toLowerCase();
-          if (name.startsWith("on") || STRIP_ATTRS.has(name)) {
-            child.removeAttribute(attr.name);
-            continue;
-          }
-          if (name === "style") {
-            const safeStyle = sanitizeStyleText(attr.value);
-            if (safeStyle) child.setAttribute("style", safeStyle);
-            else child.removeAttribute("style");
-            continue;
-          }
-          if (URL_ATTRS.has(name)) {
-            if (!isSafeLinkHref(attr.value, tag)) {
-              child.removeAttribute(attr.name);
-            }
-          }
-        }
+        sanitizeAttrs(child, tag, false);
         if (tag === "a") {
           const href = child.getAttribute("href") || child.getAttribute("xlink:href");
           child.removeAttribute("target");
@@ -526,16 +423,7 @@ export function sanitizeMermaidSVG(svgMarkup) {
     };
 
     // Sanitize root <svg> attributes too.
-    for (const attr of Array.from(root.attributes || [])) {
-      const name = attr.name.toLowerCase();
-      if (name.startsWith("on") || STRIP_ATTRS.has(name)) {
-        root.removeAttribute(attr.name);
-      } else if (name === "style") {
-        const cleaned = stripInlineMaxWidth(sanitizeStyleText(attr.value));
-        if (cleaned) root.setAttribute("style", cleaned);
-        else root.removeAttribute("style");
-      }
-    }
+    sanitizeAttrs(root, "svg", true);
 
     walk(root);
 
@@ -639,23 +527,19 @@ export function loadMermaid() {
     const tag = document.createElement("script");
     tag.src = url;
     const timer = setTimeout(() => tag.onerror(), 20000);
-    tag.onload = () => {
-      clearTimeout(timer);
-      const api = globalThis.mermaid;
-      if (api && typeof api.render === "function") {
-        resolve(api);
-      } else {
-        mermaidLoadPromise = null;
-        tag.remove();
-        reject(new Error("Mermaid bundle did not initialize"));
-      }
-    };
-    tag.onerror = () => {
+    const fail = (msg) => {
       clearTimeout(timer);
       mermaidLoadPromise = null;
       tag.remove();
-      reject(new Error("Failed to load Mermaid renderer"));
+      reject(new Error(msg));
     };
+    tag.onload = () => {
+      clearTimeout(timer);
+      const api = globalThis.mermaid;
+      if (api && typeof api.render === "function") resolve(api);
+      else fail("Mermaid bundle did not initialize");
+    };
+    tag.onerror = () => fail("Failed to load Mermaid renderer");
     document.head.appendChild(tag);
   });
   return mermaidLoadPromise;
@@ -676,14 +560,18 @@ function getCachedEntry(source, themeSig) {
   return val;
 }
 
+function trimLRU(collection, max) {
+  if (collection.size > max) {
+    const oldest = collection.keys().next().value;
+    if (oldest !== undefined) collection.delete(oldest);
+  }
+}
+
 function setCachedEntry(source, themeSig, val) {
   const key = cacheKey(source, themeSig);
   if (svgCache.has(key)) svgCache.delete(key);
   svgCache.set(key, val);
-  if (svgCache.size > MAX_SVG_CACHE) {
-    const oldest = svgCache.keys().next().value;
-    if (oldest !== undefined) svgCache.delete(oldest);
-  }
+  trimLRU(svgCache, MAX_SVG_CACHE);
 }
 
 function formatMermaidError(err) {
@@ -770,15 +658,10 @@ export function renderMermaidSource(source, themeInfo = buildMermaidThemeConfig(
 
 function rememberSourcePref(prefKey, showSource) {
   if (!prefKey) return;
+  sourceViewPrefs.delete(prefKey);
   if (showSource) {
-    sourceViewPrefs.delete(prefKey);
     sourceViewPrefs.add(prefKey);
-    if (sourceViewPrefs.size > MAX_PREF_CACHE) {
-      const oldest = sourceViewPrefs.values().next().value;
-      if (oldest !== undefined) sourceViewPrefs.delete(oldest);
-    }
-  } else {
-    sourceViewPrefs.delete(prefKey);
+    trimLRU(sourceViewPrefs, MAX_PREF_CACHE);
   }
 }
 
@@ -926,12 +809,11 @@ export function hydrateMermaid(root, opts = {}) {
     const prefKey = blockPrefKey(block, occ, scopeId);
     block.dataset.mermaidPrefKey = prefKey;
 
+    const resolveWantSource = (fallback) =>
+      block.dataset.mermaidView === "source" ? true
+        : (block.dataset.mermaidView === "diagram" ? false : fallback);
     const hasSearchHit = !!block.querySelector?.("pre mark.pv-hit");
-    const wantSource = block.dataset.mermaidView === "source"
-      ? true
-      : (block.dataset.mermaidView === "diagram"
-        ? false
-        : (sourceViewPrefs.has(prefKey) || hasSearchHit));
+    const wantSource = resolveWantSource(sourceViewPrefs.has(prefKey) || hasSearchHit);
 
     if (block.dataset.mermaidTheme === themeSig && (block._mermaidEntry || block.classList?.contains("is-error"))) {
       continue;
@@ -949,11 +831,8 @@ export function hydrateMermaid(root, opts = {}) {
 
     const p = renderMermaidSource(source, themeInfo).then((entry) => {
       if (block.isConnected === false || block._mermaidReqToken !== reqToken) return;
-      const latestWantSource = block.dataset.mermaidView === "source"
-        ? true
-        : (block.dataset.mermaidView === "diagram" ? false : wantSource);
       adjustScrollAfterMutate(scrollEl, block, opts, () => {
-        applyBlockEntry(block, entry, themeSig, latestWantSource);
+        applyBlockEntry(block, entry, themeSig, resolveWantSource(wantSource));
       });
     });
     pending.push(p);

@@ -15,19 +15,54 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"golang.org/x/term"
 )
 
+func canSSHAttachTmux() bool {
+	return runtime.GOOS != "windows" && os.Getenv("SSH_TTY") != "" && os.Getenv("TMUX") == "" &&
+		term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+func unwrapTmuxPaneID(id string) (string, bool) {
+	if owner, raw, ok := strings.Cut(id, "::"); ok {
+		if owner != "tmux" {
+			return "", false
+		}
+		id = raw
+	}
+	return id, strings.HasPrefix(id, "%")
+}
+
+func probeSSHTmuxInventory(m mux.Multiplexer, cfg config.Config) (tmuxPath string, inv mux.Inventory, ok bool, err error) {
+	if !canSSHAttachTmux() || strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
+		return "", mux.Inventory{}, false, nil
+	}
+	path, err := exec.LookPath("tmux")
+	if err != nil {
+		return "", mux.Inventory{}, false, nil
+	}
+	inspector, hasInsp := mux.ProbeForInventory(m, cfg).(mux.Inspector)
+	if !hasInsp {
+		return "", mux.Inventory{}, false, nil
+	}
+	inv, err = inspector.Inventory()
+	if err != nil {
+		if noTmuxServer(err) {
+			return "", mux.Inventory{}, false, nil
+		}
+		return "", mux.Inventory{}, false, err
+	}
+	return path, inv, true, nil
+}
+
 // A new SSH pty is outside the host mux. Selecting a pane alone would
 // change the server's focus and immediately close the SSH connection.
 // A nil command leaves the SSH terminal to the normal direct resume path.
 func (a App) sshTmuxCommand(name string, harnesses []config.Harness, h config.Harness, s session.Session, override *string) ([]string, error) {
-	if runtime.GOOS == "windows" || os.Getenv("SSH_TTY") == "" || os.Getenv("TMUX") != "" || mux.EffectiveName(name) != "tmux" {
-		return nil, nil
-	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+	if !canSSHAttachTmux() || mux.BackendName(a.mux, config.Config{Mux: name}) != "tmux" {
 		return nil, nil
 	}
 	persist := name == "tmux" // Explicit remote configuration, not the Unix fallback.
@@ -50,34 +85,23 @@ func (a App) sshTmuxCommand(name string, harnesses []config.Harness, h config.Ha
 	if e, ok := live.Snapshot()[s.ID]; ok && live.Running(e) {
 		pid = e.PID
 	}
+	var argv []string
 	if err == nil {
-		argv, err := sshTmuxRouteWithInventory(path, persist, inv, pid, harnesses, h, s, override)
-		if err != nil || len(argv) < 4 || argv[1] != "attach-session" {
-			return argv, err
-		}
-		if pids := findSessionSignalPIDs(s.ID, pid); len(pids) > 0 {
-			var parts []string
-			for _, p := range pids {
-				parts = append(parts, strconv.Itoa(p))
-			}
-			winch := "kill -WINCH " + strings.Join(parts, " ") + " 2>/dev/null || true"
-			_ = exec.Command(path, "run-shell", "-b", "sleep 0.15; "+winch).Run()
-		}
-		return argv, nil
+		argv, err = sshTmuxRouteWithInventory(path, persist, inv, pid, harnesses, h, s, override)
+	} else {
+		argv, err = sshTmuxRoute(path, persist, inv.Panes, pid, h, s, override)
 	}
-	argv, err := sshTmuxRoute(path, persist, inv.Panes, pid, h, s, override)
 	if err != nil || len(argv) < 4 || argv[1] != "attach-session" {
 		return argv, err
 	}
 	// Harnesses wrapped in isolated PTY runners (e.g. systemd-run --pty with
 	// PrivatePIDs=yes) have no controlling tty in the host namespace, so kernel
 	// TIOCSWINSZ updates the PTY size without delivering SIGWINCH. Forward
-	// SIGWINCH on attach and future client resizes so the TUI always fills the
-	// attached viewport.
+	// SIGWINCH on attach so the TUI always fills the attached viewport.
 	if pids := findSessionSignalPIDs(s.ID, pid); len(pids) > 0 {
-		var parts []string
-		for _, p := range pids {
-			parts = append(parts, strconv.Itoa(p))
+		parts := make([]string, len(pids))
+		for i, p := range pids {
+			parts[i] = strconv.Itoa(p)
 		}
 		winch := "kill -WINCH " + strings.Join(parts, " ") + " 2>/dev/null || true"
 		_ = exec.Command(path, "run-shell", "-b", "sleep 0.15; "+winch).Run()
@@ -99,8 +123,7 @@ func findSessionSignalPIDs(sessionID string, fallbackPID int) []int {
 	}
 	if runtime.GOOS == "linux" && sessionID != "" {
 		selfPID := os.Getpid()
-		entries, err := os.ReadDir("/proc")
-		if err == nil {
+		if entries, err := os.ReadDir("/proc"); err == nil {
 			for _, ent := range entries {
 				if !ent.IsDir() {
 					continue
@@ -110,15 +133,10 @@ func findSessionSignalPIDs(sessionID string, fallbackPID int) []int {
 					continue
 				}
 				raw, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "cmdline"))
-				if err != nil || len(raw) == 0 {
+				if err != nil || len(raw) == 0 || !strings.Contains(strings.ReplaceAll(string(raw), "\x00", " "), sessionID) {
 					continue
 				}
-				cmdline := strings.ReplaceAll(string(raw), "\x00", " ")
-				if !strings.Contains(cmdline, sessionID) {
-					continue
-				}
-				base := filepath.Base(strings.SplitN(string(raw), "\x00", 2)[0])
-				switch base {
+				switch filepath.Base(strings.SplitN(string(raw), "\x00", 2)[0]) {
 				case "ax", "tmux", "ssh", "sshd", "sh", "bash", "zsh", "sudo", "systemd-run":
 					continue
 				}
@@ -142,40 +160,6 @@ func noTmuxServer(err error) bool {
 		strings.HasPrefix(msg, "error connecting to ") && strings.HasSuffix(msg, " (No such file or directory)")
 }
 
-func sshPane(panes []mux.Pane, s session.Session, pid int) (string, error) {
-	var target string
-	unknown := false
-	for _, p := range panes {
-		if (s.Harness == "omp" || mux.IsOMPPane(p)) && !mux.VerifiedOMP(p, s.ID) {
-			continue
-		}
-		if p.SessionID != s.ID && (pid == 0 || pid != p.PID) {
-			if p.SessionID == "" && sameWorkDir(p.Cwd, s.Dir) && (p.Cmd == s.Harness || p.Agent == s.Harness) {
-				unknown = true
-			}
-			continue
-		}
-		if pid != 0 && p.PID != pid || p.SessionID != "" && p.SessionID != s.ID {
-			return "", fmt.Errorf("live process and pane identities disagree; refusing to reconnect")
-		}
-		if target != "" && target != p.ID {
-			return "", fmt.Errorf("multiple tmux panes match; refusing to choose one")
-		}
-		target = p.ID
-	}
-	if target == "" && (pid != 0 || unknown) {
-		return "", fmt.Errorf("cannot identify the running harness's tmux pane; refusing to start another process")
-	}
-	return target, nil
-}
-
-func sameWorkDir(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
-}
-
 func sshTmuxRouteWithInventory(path string, persist bool, inv mux.Inventory, pid int, harnesses []config.Harness, h config.Harness, s session.Session, override *string) ([]string, error) {
 	hasExact := false
 	for _, p := range inv.Panes {
@@ -193,7 +177,7 @@ func sshTmuxRouteWithInventory(path string, persist bool, inv mux.Inventory, pid
 }
 
 func sshTmuxRoute(path string, persist bool, panes []mux.Pane, pid int, h config.Harness, s session.Session, override *string) ([]string, error) {
-	target, err := sshPane(panes, s, pid)
+	target, err := service.SSHPane(panes, s, pid)
 	if err != nil {
 		return nil, err
 	}
@@ -231,53 +215,28 @@ func tmuxAttachPaneArgv(path, socket, sessionID, windowID, paneID string) []stri
 }
 
 func (a App) sshAttachNativePane(cfg config.Config, id string) ([]string, error) {
-	if runtime.GOOS == "windows" || os.Getenv("SSH_TTY") == "" || os.Getenv("TMUX") != "" || strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
-		return nil, nil
-	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return nil, nil
-	}
-	path, err := exec.LookPath("tmux")
-	if err != nil {
-		return nil, nil
-	}
-	inspector, ok := mux.ProbeForInventory(a.mux, cfg).(mux.Inspector)
-	if !ok {
-		return nil, nil
-	}
-	inv, err := inspector.Inventory()
-	if err != nil {
-		if noTmuxServer(err) {
-			return nil, nil
-		}
+	path, inv, ok, err := probeSSHTmuxInventory(a.mux, cfg)
+	if !ok || err != nil {
 		return nil, err
 	}
 	p, err := adopt.NativePane(&inv, id, cfg.HarnessNames())
 	if err != nil {
 		return nil, err
 	}
-	pid := p.ID
-	if owner, raw, ok := strings.Cut(pid, "::"); ok {
-		if owner != "tmux" {
-			return nil, nil
-		}
-		pid = raw
-	}
-	if !strings.HasPrefix(pid, "%") {
+	pid, ok := unwrapTmuxPaneID(p.ID)
+	if !ok {
 		return nil, nil
 	}
 	sock, _ := inv.TmuxSocket(p.Location)
 	if p.PID > 0 {
 		var hookArgs []string
-		if sock != "" {
-			hookArgs = append(hookArgs, "-S", sock)
-		}
 		nudge := "cur=$(" + shell.QuotePosix(path)
 		if sock != "" {
+			hookArgs = []string{"-S", sock}
 			nudge += " -S " + shell.QuotePosix(sock)
 		}
 		nudge += " display-message -p -t " + shell.QuotePosix(pid) + " '#{pane_pid}' 2>/dev/null); [ \"$cur\" = " + strconv.Itoa(p.PID) + " ] && kill -WINCH " + strconv.Itoa(p.PID) + " 2>/dev/null || true"
-		_ = exec.Command(path, append(append([]string(nil), hookArgs...), "run-shell", "-b", "sleep 0.15; "+nudge)...).Run()
+		_ = exec.Command(path, append(hookArgs, "run-shell", "-b", "sleep 0.15; "+nudge)...).Run()
 	}
 	return tmuxAttachPaneArgv(path, sock, p.Location.SessionID, p.Location.WindowID, pid), nil
 }
@@ -285,25 +244,8 @@ func (a App) sshAttachNativePane(cfg config.Config, id string) ([]string, error)
 // sshAttachLivePane attaches over SSH to a newly launched or untitled tmux pane
 // tagged with @ax_session == id before its harness has written a transcript file.
 func (a App) sshAttachLivePane(cfg config.Config, id string) ([]string, error) {
-	if runtime.GOOS == "windows" || os.Getenv("SSH_TTY") == "" || os.Getenv("TMUX") != "" || strings.EqualFold(strings.TrimSpace(cfg.Mux), "none") {
-		return nil, nil
-	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return nil, nil
-	}
-	path, err := exec.LookPath("tmux")
-	if err != nil {
-		return nil, nil
-	}
-	inspector, ok := mux.ProbeForInventory(a.mux, cfg).(mux.Inspector)
-	if !ok {
-		return nil, nil
-	}
-	inv, err := inspector.Inventory()
-	if err != nil {
-		if noTmuxServer(err) {
-			return nil, nil
-		}
+	path, inv, ok, err := probeSSHTmuxInventory(a.mux, cfg)
+	if !ok || err != nil {
 		return nil, err
 	}
 	var (
@@ -313,27 +255,20 @@ func (a App) sshAttachLivePane(cfg config.Config, id string) ([]string, error) {
 	omp := live.IsOMPLaunch(id)
 	name := adopt.LaunchHarness(id)
 	for _, p := range inv.Panes {
-		if (omp || mux.IsOMPPane(p)) && !mux.VerifiedOMP(p, id) {
+		if p.Managed || ((omp || mux.IsOMPPane(p)) && !mux.VerifiedOMP(p, id)) {
 			continue
 		}
 		if p.SessionID != id && (p.SessionID != "" || p.Tag != id || name == "" || p.Harness(cfg.HarnessNames()) != name) {
 			continue
 		}
-		pid := p.ID
-		if owner, raw, ok := strings.Cut(pid, "::"); ok {
-			if owner != "tmux" {
-				continue
-			}
-			pid = raw
-		}
-		if !strings.HasPrefix(pid, "%") {
+		pid, ok := unwrapTmuxPaneID(p.ID)
+		if !ok {
 			continue
 		}
 		if target != "" && target != pid {
 			return nil, fmt.Errorf("multiple tmux panes match %q; refusing to choose one", id)
 		}
-		target = pid
-		targetPane = p
+		target, targetPane = pid, p
 	}
 	if target == "" {
 		return nil, nil

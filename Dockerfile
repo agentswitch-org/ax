@@ -3,7 +3,7 @@
 # Stateless AgentSwitch Web / Mobile Gateway container image.
 #
 # Runs `ax serve` as a thin browser and mobile PWA viewport onto remote
-# [[host]] machines over 1-hop SSH. No coding-agent Sessions or multiplexers
+# [[host]] machines over 1-hop SSH. No coding-agent Sessions or terminal Clients
 # run inside the container: closing a browser tab or restarting the pod never
 # interrupts live work on your worker hosts.
 #
@@ -56,6 +56,7 @@ RUN apk upgrade --no-cache \
     && chown -R 1000:1000 /home/ax /var/lib/ax
 
 COPY --from=builder /out/ax /usr/local/bin/ax
+COPY LICENSE THIRD-PARTY-NOTICES internal/serve/ui/vendor/LICENSE.xterm internal/serve/ui/vendor/LICENSE.mermaid /usr/share/doc/ax/
 
 ENV HOME=/home/ax \
     XDG_CONFIG_HOME=/etc/ax \

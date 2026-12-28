@@ -14,6 +14,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/wire"
 )
@@ -59,6 +60,7 @@ func TestServiceForkLocalCrossHarnessAndModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Config{
+		MuxGroup: "team",
 		Harnesses: []config.Harness{
 			{
 				Name:       "claude",
@@ -76,7 +78,7 @@ func TestServiceForkLocalCrossHarnessAndModel(t *testing.T) {
 		},
 	}
 	srcSess := session.Session{
-		Details: session.Details{ID: "11111111-1111-4111-8111-111111111111", Harness: "claude", Dir: workDir, Title: "Auth audit"},
+		Details: session.Details{ID: "11111111-1111-4111-8111-111111111111", Harness: "claude", Dir: workDir, Title: "Auth audit", Labels: []string{"team=review"}},
 		Format:  "claude",
 		File:    srcPath,
 	}
@@ -104,12 +106,92 @@ func TestServiceForkLocalCrossHarnessAndModel(t *testing.T) {
 	if len(fm.opened) != 1 {
 		t.Fatalf("expected 1 mux open, got %d", len(fm.opened))
 	}
+	if fm.opened[0].target != "review" || fm.opened[0].focus {
+		t.Fatalf("fork ignored source group or stole focus: %+v", fm.opened[0])
+	}
 	if !strings.Contains(fm.opened[0].cmd, "--model") || !strings.Contains(fm.opened[0].cmd, "gpt-6.3-astra") || !strings.Contains(fm.opened[0].cmd, "--dangerously-bypass-approvals-and-sandbox") {
 		t.Fatalf("unexpected resume cmd: %s", fm.opened[0].cmd)
 	}
 	savedMeta := meta.LoadAll()[res.ID]
-	if savedMeta.Name != "Auth audit (codex)" || session.HasLabel(savedMeta.Labels, "ax.parent") {
+	if savedMeta.Name != "Auth audit (codex)" || session.HasLabel(savedMeta.Labels, "ax.parent") || session.HasLabel(savedMeta.Labels, "team") {
 		t.Fatalf("expected saved fork name, got %+v", savedMeta)
+	}
+}
+
+func TestServiceForkOpenCodeLaunchMatchesIndexedStore(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	inherited := filepath.Join(root, "other.db")
+	t.Setenv("OPENCODE_DB", inherited)
+	db := filepath.Join(root, "selected account.db")
+	h, ok := lookupHarness(config.Default().Harnesses, "opencode")
+	if !ok {
+		t.Fatal("missing OpenCode harness")
+	}
+	h.Stores = []config.Store{
+		{DB: filepath.Join(root, "foreign.db"), Xlate: "win2unix"},
+		{DB: db}, {DB: inherited},
+	}
+	cfg := config.Config{Harnesses: []config.Harness{h}}
+	src, err := convert.Write(convert.Conversation{
+		Source:   session.Session{Details: session.Details{Dir: root}},
+		Messages: []convert.Message{{Role: "user", Parts: []convert.Part{{Kind: "text", Text: "fork me"}}}},
+	}, h, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &forkTestMux{}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: session.IndexSaved})
+	res, err := svc.Fork(t.Context(), ForkOptions{ID: src.ID, Harness: h.Name, Dir: root})
+	if err != nil || !res.Launched || res.ID == src.ID || len(m.opened) != 1 {
+		t.Fatalf("OpenCode fork: %+v, %v; opened %d", res, err, len(m.opened))
+	}
+	for _, row := range session.IndexSaved(cfg) {
+		if row.ID != res.ID {
+			continue
+		}
+		if row.Database != db || !row.Isolated || !strings.HasPrefix(row.ID, "ses_") {
+			t.Fatalf("unexpected indexed fork: %+v", row)
+		}
+		open := m.opened[0]
+		if open.id != row.ID || !strings.Contains(open.cmd, row.ID) || !strings.Contains(open.cmd, "--standalone") ||
+			!strings.Contains(open.cmd, "OPENCODE_DB") || !strings.Contains(open.cmd, row.Database) || strings.Contains(open.cmd, inherited) {
+			t.Fatalf("launch disagrees with indexed fork: %s", open.cmd)
+		}
+		return
+	}
+	t.Fatalf("missing indexed fork %s", res.ID)
+}
+
+func TestObservedSavedForkLeavesOriginalUntouched(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	src := PeerSession(journalReport().Sessions[0], "")
+	src.Format, src.Dir, src.File = "omp", root, filepath.Join(root, "source.jsonl")
+	raw := `{"type":"session","version":3,"id":"` + src.ID + `","cwd":"` + filepath.ToSlash(root) + `"}
+{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"original"}}
+`
+	if err := os.WriteFile(src.File, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{Harnesses: []config.Harness{
+		{Name: "omp", Format: "omp"},
+		{Name: "codex", Format: "codex", Glob: config.StringList{filepath.Join(root, "sessions", "*", "*", "*", "rollout-*.jsonl")}},
+	}}
+	m := &fakeMux{active: true}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return []session.Session{src} },
+	})
+	result, err := svc.Fork(t.Context(), ForkOptions{ID: src.ID, Harness: "codex", Dir: root, Launch: BoolPtr(false)})
+	if err != nil || !src.ObservedOnly || result.ID == "" || result.ID == src.ID || result.Messages != 1 {
+		t.Fatalf("independent fork of a saved transcript: %+v %v", result, err)
+	}
+	if got, err := os.ReadFile(src.File); err != nil || string(got) != raw || len(m.closed)+len(m.opened)+len(m.sent) != 0 {
+		t.Fatalf("source transcript or owner changed: %s %v", got, err)
+	}
+	src.ID, src.LivePane = "pane-0123456789abcdef01234567", "%1"
+	if _, err := svc.Fork(t.Context(), ForkOptions{ID: src.ID, Harness: "codex", Dir: root, Launch: BoolPtr(false)}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("raw terminal treated as saved source: %v", err)
 	}
 }
 
@@ -336,5 +418,176 @@ func TestServiceForkRemoteRejectsMissingDirAndSanitizesPlaceholderModel(t *testi
 	}
 	if res.Dir != "/home/worker/work" || res.Model != "" || strings.Contains(attachCall, "--model") {
 		t.Fatalf("expected resolved remote dir and sanitized model, got res=%+v attach=%q", res, attachCall)
+	}
+}
+
+func TestForkRelayLossCompatibility(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	src := session.Session{Details: session.Details{ID: "source", Harness: "claude", Dir: root}, Format: "claude", File: filepath.Join(root, "source.jsonl")}
+	const raw = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{"cmd":"false"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"failed"}]}}
+`
+	if err := os.WriteFile(src.File, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, source string
+		strict       bool
+		wantCalls    string
+	}{
+		{"v0.10.5 local", "box/source", false, "fork_local"},
+		{"v0.10.5 transfer", "source", false, "import_ir_begin import_ir_chunk import_ir_commit"},
+		{"legacy import", "source", false, "import_ir_begin import_ir"},
+		{"missing begin despite hello", "source", true, "import_ir_begin import_ir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := New(Options{
+				LoadConfig: func() (config.Config, error) {
+					return config.Config{NodeID: "gw", Harnesses: []config.Harness{{Name: "claude", Format: "claude"}}}, nil
+				},
+				Mux:           &forkTestMux{},
+				IndexSessions: func(config.Config) []session.Session { return []session.Session{src} },
+			})
+			// A stale inventory claim is not evidence about the connected writer.
+			rep := wire.Report{SchemaVersion: wire.SchemaVersion, NodeID: "node", Capability: &wire.Capability{StrictFork: true},
+				Sessions: []wire.Session{{Details: src.Details, Format: src.Format}}}
+			var mu sync.Mutex
+			var calls []string
+			// Like v0.10.5, accept the old methods and ignore unknown fields.
+			attachTestRelayPeer(t, svc, "box", "node", wire.Capability{LocalFork: true, StrictFork: tc.strict}, rep, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, method)
+				switch method {
+				case "fork_local", "import_ir_commit", "import_ir":
+					return peerlink.ImportIRRes{ID: "copy", Launched: true}, nil
+				case "import_ir_begin":
+					if strings.Contains(tc.wantCalls, "import_ir_chunk") {
+						return peerlink.ImportIRBeginRes{TransferID: "one"}, nil
+					}
+				case "import_ir_chunk":
+					return nil, nil
+				}
+				return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "unknown rpc method " + method}
+			})
+			checkCalls := func(want string) {
+				t.Helper()
+				mu.Lock()
+				defer mu.Unlock()
+				if got := strings.Join(calls, " "); got != want {
+					t.Fatalf("RPCs = %q, want %q", got, want)
+				}
+				calls = nil
+			}
+			opts := ForkOptions{ID: tc.source, DestHost: "box", Harness: "codex", Dir: root}
+			for _, opt := range []*bool{nil, BoolPtr(false)} {
+				opts.AllowLoss = opt
+				if res, err := svc.Fork(t.Context(), opts); err == nil || res.ID != "" || res.Launched {
+					t.Fatalf("strict fork reached legacy writer: %+v, %v", res, err)
+				} else if !tc.strict && !strings.Contains(err.Error(), "upgrade") {
+					t.Fatalf("missing upgrade advice: %v", err)
+				}
+				if tc.strict {
+					checkCalls("import_ir_begin")
+				} else {
+					checkCalls("")
+				}
+			}
+			opts.AllowLoss = BoolPtr(true)
+			if res, err := svc.Fork(t.Context(), opts); err != nil || res.Key != "box/copy" || !res.Launched {
+				t.Fatalf("opted-in legacy fork: %+v, %v", res, err)
+			}
+			checkCalls(tc.wantCalls)
+		})
+	}
+}
+
+func TestForkAllowLossHonoredLocallyRelayAndSSH(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+
+	workDir := filepath.Join(home, "repo")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Claude transcript with a tool_result having is_error=true, which records a deterministic
+	// loss ("tool error flag unavailable in Codex output records") when writing to codex.
+	srcFile := filepath.Join(home, "lossy.jsonl")
+	raw := `{"type":"user","uuid":"u1","timestamp":"2026-12-16T05:00:00Z","cwd":"` + filepath.ToSlash(workDir) + `","message":{"role":"user","content":"check this"}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-12-16T05:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"cmd":"false"}}]}}
+{"type":"user","uuid":"u2","parentUuid":"a1","timestamp":"2026-12-16T05:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","is_error":true,"content":"failed"}]}}
+`
+	if err := os.WriteFile(srcFile, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Mux = "none"
+	cfg.Hosts = []config.Host{{Name: "sshbox", Transport: "ssh sshbox", Shell: "posix"}}
+	svc := New(Options{
+		LoadConfig: func() (config.Config, error) { return cfg, nil },
+		Mux:        mux.New("none"),
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{
+				Details: session.Details{ID: "loss-src-1", Harness: "claude", Dir: workDir, Title: "Lossy"},
+				Format:  "claude",
+				File:    srcFile,
+			}}
+		},
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) { return wire.Report{}, nil },
+	})
+
+	conv, err := svc.ExportForkIRLocal(t.Context(), "loss-src-1", "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := peerlink.ImportIRReq{Conversation: conv, Harness: "codex", Dir: workDir, Launch: true}
+	opts := ForkOptions{ID: "loss-src-1", Harness: "codex", Dir: workDir}
+	for _, opt := range []*bool{nil, BoolPtr(false)} {
+		req.AllowLoss, opts.AllowLoss = opt, opt
+		if _, err := svc.ImportForkIRLocal(t.Context(), req); err == nil || !strings.Contains(err.Error(), "unsupported content") {
+			t.Fatalf("strict relay import: %v", err)
+		}
+		if _, err := svc.Fork(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "unsupported content") {
+			t.Fatalf("strict local fork: %v", err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codex", "sessions")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("strict fork touched the destination: %v", err)
+	}
+	req.AllowLoss, req.Launch = BoolPtr(true), false
+	if res, err := svc.ImportForkIRLocal(t.Context(), req); err != nil || res.ID == "" || len(res.Losses) == 0 {
+		t.Fatalf("opted-in relay import: %+v, %v", res, err)
+	}
+	opts.AllowLoss, opts.Launch = BoolPtr(true), BoolPtr(false)
+	if res, err := svc.Fork(t.Context(), opts); err != nil || res.ID == "" || len(res.Losses) == 0 {
+		t.Fatalf("opted-in local fork: %+v, %v", res, err)
+	}
+	var sshImportArgvs []string
+	restoreExec := setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
+		if strings.Contains(strings.Join(argv, " "), "HOME:") {
+			return []byte("HOME:/work\nEXISTS:1\nPREFIX:/work\n"), nil
+		}
+		return nil, nil
+	})
+	defer restoreExec()
+	setRemoteHostExecStdinForTest(t, func(_ context.Context, argv []string, _ []byte) ([]byte, error) {
+		sshImportArgvs = append(sshImportArgvs, strings.Join(argv, " "))
+		return json.Marshal(convert.Result{ID: "44444444-4444-4444-8444-444444444444", Harness: "codex", Messages: 1})
+	})
+
+	opts.DestHost, opts.Dir = "sshbox", "/work"
+	for i, opt := range []*bool{nil, BoolPtr(false), BoolPtr(true)} {
+		opts.AllowLoss = opt
+		if _, err := svc.Fork(t.Context(), opts); err != nil {
+			t.Fatalf("SSH fork: %v", err)
+		}
+		if len(sshImportArgvs) != i+1 || strings.Contains(sshImportArgvs[i], "--allow-loss") != (i == 2) {
+			t.Fatalf("unexpected SSH imports: %v", sshImportArgvs)
+		}
 	}
 }

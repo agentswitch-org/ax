@@ -21,9 +21,12 @@ import (
 )
 
 //go:embed omp/route.ts
-var ompRouteExtension []byte
+var ompRouteSource []byte
 
-// ExecOMPLaunch runs in the placed Target so the registered PID survives exec.
+var ompRouteExtension = withRouteHelpers(ompRouteSource)
+
+// ExecOMPLaunch also handles commands saved by older mux layouts. Apply
+// the same terminal and supervision checks as a fresh `ax omp` launch.
 func ExecOMPLaunch(cfg config.Config, args []string) error {
 	id := os.Getenv("AX_SESSION_ID")
 	h, ok := harness.LookupConfig(cfg.Harnesses, "omp")
@@ -34,7 +37,7 @@ func ExecOMPLaunch(cfg config.Config, args []string) error {
 	if err != nil {
 		return err
 	}
-	return execNativeFn(id, plan)
+	return execInteractive(h, id, plan)
 }
 
 func prepareOMPRoute(plan *nativeCommand) error {
@@ -46,7 +49,9 @@ func prepareOMPRoute(plan *nativeCommand) error {
 	if err := installOMPRoute(path, false); err != nil {
 		return err
 	}
-	plan.Argv = slices.Insert(plan.Argv, 3, "--extension", path)
+	if !slices.Contains(plan.Argv[3:], path) {
+		plan.Argv = slices.Insert(plan.Argv, 3, "--extension", path)
+	}
 	plan.Env = append(plan.Env, "AX_OMP_ROUTE_DIR="+dir)
 	return nil
 }
@@ -170,7 +175,7 @@ func ReopenOMP() (string, error) {
 	path, err := filepath.Abs(axdir.StatePath("omp-tui", "route.ts"))
 	argv := live.ProcessArgv(pid)
 	if err != nil || pid <= 1 || !ompReopenArgs(argv, path) {
-		return "", errors.New("not an AX omp reopen")
+		return "", errors.New("not an AgentSwitch omp reopen")
 	}
 	// A process name (or argv[0]) alone is not executable identity. Tern's
 	// bundled omp may be a symlink to a version-numbered native binary.

@@ -12,13 +12,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Query only this PID. Never pass an OSC-supplied path to an OS tool.
-func ompJournalWriter(ctx context.Context, pid int, source journalSource) (journalFD, bool) {
+func ompForegroundBinary(pid int, source journalSource) os.FileInfo {
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil || kp == nil || int(kp.Proc.P_pid) != pid || int(kp.Eproc.Pgid) != pid || int(kp.Eproc.Tpgid) != pid || !source.matchesTTY(uint64(kp.Eproc.Tdev)) {
-		return journalFD{}, false
+		return nil
 	}
-	binary := installedOMPExecutable(source.managedDir, live.ProcessExePath(pid), unix.ByteSliceToString(kp.Proc.P_comm[:]))
+	return installedOMPExecutable(source.managedDir, live.ProcessExePath(pid), unix.ByteSliceToString(kp.Proc.P_comm[:]))
+}
+
+// Query only this PID. Never pass an OSC-supplied path to an OS tool.
+func ompJournalWriter(ctx context.Context, pid int, source journalSource) (journalFD, bool) {
+	binary := ompForegroundBinary(pid, source)
 	if binary == nil {
 		return journalFD{}, false
 	}

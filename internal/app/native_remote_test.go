@@ -13,6 +13,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
+	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -204,7 +205,7 @@ func TestQuotedSSHOptionsSurviveTransportModes(t *testing.T) {
 		if mode == transportInteractive {
 			prefix = append(prefix, "-t")
 		}
-		want := append(prefix, "-o", `ProxyCommand=bridge --label "with spaces"`, "-i", "key with spaces", "fixture", "'ax'", "'attach'", "'literal id'")
+		want := append(prefix, "-o", `ProxyCommand=bridge --label "with spaces"`, "-i", "key with spaces", "fixture", "env AX_ORIGIN_CLIENT=ssh:peer 'ax'", "'attach'", "'literal id'")
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("mode %v: argv=%q err=%v, want %q", mode, got, err, want)
 		}
@@ -221,5 +222,101 @@ func TestRemoteNewReportsWindowFailure(t *testing.T) {
 	})
 	if !errors.Is(err, mx.openErr) || len(mx.opens) != 1 || !strings.Contains(mx.opens[0].cmd, "--with-args") || !strings.Contains(mx.opens[0].cmd, "Press Enter to dismiss") {
 		t.Fatalf("remote window failure hidden: opens=%+v err=%v", mx.opens, err)
+	}
+}
+
+func TestSSHPeerPolicyInteractiveCommands(t *testing.T) {
+	posixHost := config.Host{Name: "devbox", Transport: "ssh devbox", Shell: "posix"}
+	envSSHHost := config.Host{Name: "envbox", Transport: "env FOO=1 ssh envbox", Shell: "posix"}
+	pwshHost := config.Host{Name: "winbox", Transport: "ssh winbox", Shell: "pwsh"}
+	rawHost := config.Host{Name: "pod", Transport: "kubectl exec -it pod --", RawArgv: true}
+	customHost := config.Host{Name: "bridge", Transport: "bridge box", Shell: "posix"}
+
+	hasArgPrefix := func(t *testing.T, cmd, prefix string) bool {
+		t.Helper()
+		argv, ok := shell.FinalRawCommand(cmd)
+		if !ok || len(argv) == 0 {
+			t.Fatalf("failed to parse rendered command %q", cmd)
+		}
+		for _, a := range argv {
+			if strings.HasPrefix(a, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range []struct {
+		name       string
+		host       config.Host
+		wantMarker string
+		wantNew    string
+		wantMarked bool
+	}{
+		{"posix ssh", posixHost, "env AX_ORIGIN_CLIENT=ssh:peer ", "env AX_ORIGIN_CLIENT=ssh:", true},
+		{"env wrapped ssh", envSSHHost, "env AX_ORIGIN_CLIENT=ssh:peer ", "env AX_ORIGIN_CLIENT=ssh:", true},
+		{"pwsh ssh", pwshHost, "$env:AX_ORIGIN_CLIENT='ssh:peer'; ", "$env:AX_ORIGIN_CLIENT='ssh:", true},
+		{"raw_argv", rawHost, "AX_ORIGIN_CLIENT", "AX_ORIGIN_CLIENT", false},
+		{"custom non-ssh", customHost, "AX_ORIGIN_CLIENT", "AX_ORIGIN_CLIENT", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, build := range []struct {
+				label string
+				fn    func(config.Host, ...string) (string, error)
+			}{
+				{"remoteInteractiveCommand", remoteInteractiveCommand},
+				{"remoteInteractiveCommandResolved", remoteInteractiveCommandResolved},
+			} {
+				first, err := build.fn(tc.host, "attach", "rem-1", "--args", "")
+				if err != nil {
+					t.Fatalf("%s attach: %v", build.label, err)
+				}
+				second, err := build.fn(tc.host, "attach", "rem-1", "--args", "")
+				if err != nil {
+					t.Fatalf("%s attach repeat: %v", build.label, err)
+				}
+				if first != second {
+					t.Fatalf("%s attach marker changed across invocations:\n1: %s\n2: %s", build.label, first, second)
+				}
+				if got := hasArgPrefix(t, first, tc.wantMarker); got != tc.wantMarked {
+					t.Fatalf("%s attach = %q, hasArgPrefix(%q)=%v want %v", build.label, first, tc.wantMarker, got, tc.wantMarked)
+				}
+
+				newCmd, err := build.fn(tc.host, "new", "--with-args")
+				if err != nil {
+					t.Fatalf("%s new: %v", build.label, err)
+				}
+				if got := hasArgPrefix(t, newCmd, tc.wantNew); got != tc.wantMarked {
+					t.Fatalf("%s new = %q, hasArgPrefix(%q)=%v want %v", build.label, newCmd, tc.wantNew, got, tc.wantMarked)
+				}
+			}
+
+			empty := ""
+			_, winCmd, _, err := sessionWindowCommand(config.Harness{}, tc.host, session.Session{
+				Host:    tc.host.Name,
+				Details: session.Details{ID: "rem-1"},
+			}, &empty)
+			if err != nil {
+				t.Fatalf("sessionWindowCommand attach: %v", err)
+			}
+			if got := hasArgPrefix(t, winCmd, tc.wantMarker); got != tc.wantMarked {
+				t.Fatalf("sessionWindowCommand attach = %q, hasArgPrefix(%q)=%v want %v", winCmd, tc.wantMarker, got, tc.wantMarked)
+			}
+		})
+	}
+
+	// Managed __ax_view commands keep their exact unmarked argv contract.
+	runID := strings.Repeat("a", 32)
+	_, viewCmd, _, err := sessionWindowCommand(config.Harness{}, posixHost, session.Session{
+		Host:         posixHost.Name,
+		Managed:      true,
+		ManagedRunID: runID,
+		Details:      session.Details{ID: "rem-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("sessionWindowCommand __ax_view: %v", err)
+	}
+	if strings.Contains(viewCmd, "AX_ORIGIN_CLIENT") {
+		t.Fatalf("__ax_view unexpectedly marked: %q", viewCmd)
 	}
 }

@@ -3,6 +3,7 @@
 package serve
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/agentswitch-org/ax/internal/service"
@@ -11,25 +12,24 @@ import (
 func terminalSupported() bool { return false }
 
 func (s *Server) handleSessionTerminal(w http.ResponseWriter, r *http.Request) {
-	id, _ := IdentityFromContext(r.Context())
-	if s.readOnly || id.ReadOnly || s.noTerminal {
-		writeError(w, http.StatusForbidden, "interactive terminal is disabled on this server")
-		return
-	}
-	if !s.sameOrigin(r) {
-		writeError(w, http.StatusForbidden, "cross-origin terminal request rejected")
+	if !s.allowTerminalWebSocket(w, r) {
 		return
 	}
 	sessID := requestSessionKey(r)
-	opts := service.TerminalOptions{
-		Yolo:       r.URL.Query().Get("yolo") == "1" || r.URL.Query().Get("yolo") == "true",
-		Args:       r.URL.Query().Get("args"),
-		HideStatus: r.URL.Query().Get("status") == "off" || r.URL.Query().Get("hide_status") == "1",
-		AttachOnly: r.URL.Query().Get("attach_only") == "1" || r.URL.Query().Get("attach_only") == "true",
+	opts := sessionTerminalOptions(r)
+	if opts.Resume && !s.requireCallerScope(w, r, service.ScopeSessionLifecycle) {
+		return
 	}
 	plan, err := s.svc.PlanSessionTerminal(r.Context(), sessID, opts)
 	if err != nil {
+		if errors.Is(err, service.ErrForbidden) {
+			s.telemetry.recordAuthFailure("forbidden")
+		}
 		writeServiceErr(w, err)
+		return
+	}
+	if terminalRequiresLifecycle(opts, plan) &&
+		!s.requireCallerScope(w, r, service.ScopeSessionLifecycle) {
 		return
 	}
 	if plan.Mode == "relay-pty" {

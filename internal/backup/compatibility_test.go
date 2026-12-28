@@ -146,6 +146,38 @@ func TestOverwriteSafetyAndLossPreflight(t *testing.T) {
 	}
 }
 
+func TestRestoreIncompatibleIDConflicts(t *testing.T) {
+	home, cfg := fixtureHost(t, "opencode", "pi")
+	id := seedPiFixture(t, home, home).sessionID
+	src := fixtureSession(t, cfg, id)
+	rec := canonical(id, "pi", home)
+	for _, dry := range []bool{true, false} {
+		opts := backup.ImportOptions{TargetHarness: "opencode", DryRun: dry}
+		if r := backup.ImportSession(cfg, rec, []session.Session{src}, opts); r.Status != "skipped" {
+			t.Fatal(r)
+		}
+		opts.Conflict = backup.ConflictOverwrite
+		if r := backup.ImportSession(cfg, rec, []session.Session{src}, opts); r.Status != "error" || !strings.Contains(r.Error, "fork") {
+			t.Fatal(r)
+		}
+		opts.Conflict = backup.ConflictFork
+		r := backup.ImportSession(cfg, rec, []session.Session{src}, opts)
+		if !strings.HasPrefix(r.RestoredID, "ses_") || r.OriginID != id {
+			t.Fatal(r)
+		}
+		if dry {
+			if r.Status != "would_fork" || len(session.IndexSaved(cfg)) != 1 {
+				t.Fatalf("dry-run wrote a copy: %+v", r)
+			}
+		} else if r.Status != "forked" || fixtureSession(t, cfg, r.RestoredID).Harness != "opencode" {
+			t.Fatal(r)
+		}
+	}
+	if got := fixtureSession(t, cfg, id); got.File != src.File || got.Harness != "pi" {
+		t.Fatalf("changed source: %+v", got)
+	}
+}
+
 func TestSelectiveRestoreAndBatchOwnership(t *testing.T) {
 	home, cfg := fixtureHost(t, "claude", "codex")
 	run := func(records []backup.SessionRecord, opts backup.RestoreOptions) (backup.RestoreResult, error) {
@@ -199,11 +231,12 @@ func TestOpenCodeProviderSchemaAndTransactionalOverwrite(t *testing.T) {
 		}
 	}
 	exec(sparseOpenCode)
-	conv := convert.Conversation{Source: session.Session{Details: session.Details{ID: parentID, Dir: home, Title: "provider fixture"}}, Messages: []convert.Message{{Role: "user", Parts: []convert.Part{{Kind: "text", Text: "keep original"}}}}}
-	if _, err := convert.WriteWithID(conv, h, parentID, false); err != nil {
+	const id = "ses_providerFixture"
+	conv := convert.Conversation{Source: session.Session{Details: session.Details{ID: id, Dir: home, Title: "provider fixture"}}, Messages: []convert.Message{{Role: "user", Parts: []convert.Part{{Kind: "text", Text: "keep original"}}}}}
+	if _, err := convert.WriteWithID(conv, h, id, false); err != nil {
 		t.Fatal(err)
 	}
-	owner := fixtureSession(t, cfg, parentID)
+	owner := fixtureSession(t, cfg, id)
 	rec, err := backup.ExportSession(cfg, h, owner, backup.ExportOptions{IncludeNative: true})
 	if err != nil || len(rec.Messages) != 1 || rec.Messages[0].Parts[0].Text != "keep original" {
 		t.Fatalf("provider export: %+v %v", rec, err)
@@ -216,7 +249,7 @@ func TestOpenCodeProviderSchemaAndTransactionalOverwrite(t *testing.T) {
 				t.Fatalf("expected transaction failure: %+v", res)
 			}
 			var text string
-			if err := db.QueryRow(`SELECT p.data FROM session_v2 s JOIN session_message m ON s.id=m.session_id JOIN session_part p ON p.message_id=m.id WHERE s.id=?`, parentID).Scan(&text); err != nil || !strings.Contains(text, "keep original") {
+			if err := db.QueryRow(`SELECT p.data FROM session_v2 s JOIN session_message m ON s.id=m.session_id JOIN session_part p ON p.message_id=m.id WHERE s.id=?`, id).Scan(&text); err != nil || !strings.Contains(text, "keep original") {
 				t.Fatalf("lost rows: %q %v", text, err)
 			}
 		}
@@ -229,7 +262,7 @@ func TestOpenCodeProviderSchemaAndTransactionalOverwrite(t *testing.T) {
 	if _, err := backup.ExportSession(cfg, h, owner, backup.ExportOptions{IncludeNative: true}); err == nil {
 		t.Fatal("accepted missing Session")
 	}
-	owner.ID = parentID
+	owner.ID = id
 	exec(`UPDATE session_part SET data='bad data'`)
 	if _, err := backup.ExportSession(cfg, h, owner, backup.ExportOptions{}); err == nil {
 		t.Fatal("ignored corrupt part JSON")

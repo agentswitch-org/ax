@@ -111,20 +111,6 @@ func precomputeBonus(text []rune) []float64 {
 }
 
 func score(query, text []rune, fold bool) float64 {
-	p := Compile(string(query))
-	if p.fold != fold {
-		p = Pattern{query: append([]rune(nil), query...), cells: make([]matchCell, len(query)), fold: fold, other: map[rune][]int{}}
-		for i, r := range query {
-			if fold {
-				r = unicode.ToLower(r)
-			}
-			p.query[i] = r
-			if r < 128 {
-				p.ascii[r] = append(p.ascii[r], i)
-			} else {
-				p.other[r] = append(p.other[r], i)
-			}
-		}
-	}
+	p := compileWithFold(string(query), fold)
 	return p.score(string(text))
 }

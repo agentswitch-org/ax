@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
@@ -147,6 +148,17 @@ func TestOMPVersionedPreSaveLaunchAndSend(t *testing.T) {
 	if err != nil || len(snap.Sessions) != 1 || snap.Sessions[0].ID != id || snap.Sessions[0].State != state.Live {
 		t.Fatalf("pre-save snapshot: %+v %v", snap.Sessions, err)
 	}
+	query, err := svc.AXQL(ctx, AXQLRequest{Query: "SELECT id, location_id, live FROM sessions"}, false)
+	if err != nil || len(query.Rows) != 1 || query.Keys[0] != id || query.Rows[0][0] != id || query.Rows[0][1] != AXQLLocationKey("", loc.Key()) || query.Rows[0][2] != true {
+		t.Fatalf("query lost pre-save identity: %+v %v", query, err)
+	}
+	if _, err := svc.AXQL(ctx, AXQLRequest{Query: "UPDATE sessions SET status = 'archived' WHERE id = '" + id + "'"}, true); !errors.Is(err, ErrAXQLMutationRejected) {
+		t.Fatalf("pre-save alias became a saved Session: %v", err)
+	}
+	got, err := svc.Inspect(ctx, id, InspectOptions{Stage: true})
+	if err != nil || !slices.Equal(got.LocationKeys, []string{loc.Key()}) || !got.Capabilities.Send || !got.Capabilities.Interrupt || got.Capabilities.Stage {
+		t.Fatalf("verified OMP route lost input: %+v %v", got, err)
+	}
 	if err := svc.Send(ctx, SendOptions{ID: id, Text: "message", Enter: true, ResumeIfStopped: true}); err != nil || !slices.Equal(m.sent, []string{"%9:message"}) || len(m.opened) != 0 {
 		t.Fatalf("pre-save send: %v sent=%v opened=%v", err, m.sent, m.opened)
 	}
@@ -249,23 +261,35 @@ func TestOMPLaunchCommandSupportsTernAndTmux(t *testing.T) {
 		supportsRoute bool
 		extra         []string
 		wantTrack     bool
+		wantManaged   bool
 	}{
-		{"tmux or tern interactive", true, nil, true},
-		{"non-routed backend", false, nil, false},
-		{"no-tools disables route", true, []string{"--no-tools"}, false},
-		{"print disables route", true, []string{"--print"}, false},
+		{"tmux or tern interactive", true, nil, true, true},
+		{"non-routed backend", false, nil, false, true},
+		{"prompt in routed Location", true, []string{"serve"}, true, true},
+		{"prompt in non-routed Location", false, []string{"export"}, false, true},
+		{"no-tools disables route", true, []string{"--no-tools"}, false, true},
+		{"print disables route", true, []string{"--print"}, false, false},
+		{"utility disables route", true, []string{"session", "lease", "--json"}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := harness.LaunchPlanOptions{NewID: "10000000-0000-4000-8000-000000000010", Dir: t.TempDir(), Args: tc.extra}
-			launch, err := buildLaunchCommand(cfg, h, opts, tc.supportsRoute)
+			launch, err := buildLaunchCommand(t.Context(), cfg, h, opts, tc.supportsRoute)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if launch.trackRoute != tc.wantTrack {
 				t.Fatalf("trackRoute = %v, want %v", launch.trackRoute, tc.wantTrack)
 			}
-			if !strings.Contains(launch.command, "__ax_omp_launch") {
-				t.Fatalf("stock omp launch lost wrapper: %q", launch.command)
+			if broker.Available() {
+				if strings.Contains(launch.command, "__ax_run") != tc.wantManaged {
+					t.Fatalf("wrong supervision for service launch: %q", launch.command)
+				}
+				plan, err := PlanInteractiveLaunch(cfg, h, opts, true)
+				if err != nil || plan.Managed() != tc.wantManaged {
+					t.Fatalf("wrong supervision for picker launch: %q, %v", plan.Argv, err)
+				}
+			} else if tc.wantTrack && !strings.Contains(launch.command, "__ax_omp_launch") {
+				t.Fatalf("interactive omp launch lost wrapper: %q", launch.command)
 			}
 		})
 	}

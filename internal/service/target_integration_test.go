@@ -8,18 +8,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/testcmd"
 )
 
 func startEphemeralTmux(t *testing.T) (socket string, run func(args ...string) string) {
 	t.Helper()
+	testcmd.OwnSupervisors(t)
 	tmuxBin, err := exec.LookPath("tmux")
 	if err != nil {
 		t.Skip("tmux not installed")
@@ -34,7 +39,9 @@ func startEphemeralTmux(t *testing.T) (socket string, run func(args ...string) s
 	run = func(args ...string) string {
 		t.Helper()
 		full := append([]string{"-S", socket, "-f", "/dev/null"}, args...)
-		cmd := exec.Command(tmuxBin, full...)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, tmuxBin, full...)
 		cmd.Env = filteredEnv(os.Environ(), "TMUX", "TMUX_PANE")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -58,8 +65,9 @@ func startEphemeralTmux(t *testing.T) (socket string, run func(args ...string) s
 		_ = killCmd.Run()
 	})
 
-	t.Setenv("TMUX", socket+",1,0")
+	t.Setenv("TMUX", run("display-message", "-p", "-t", "work:main", "#{socket_path},#{pid},0"))
 	t.Setenv("TMUX_PANE", run("list-panes", "-t", "work:main", "-F", "#{pane_id}"))
+	t.Setenv("AX_ORIGIN_TMUX_PANE", os.Getenv("TMUX_PANE"))
 	return socket, run
 }
 
@@ -80,16 +88,21 @@ func filteredEnv(env []string, drop ...string) []string {
 	return out
 }
 
-func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	_, run := startEphemeralTmux(t)
-
-	metaOut := run("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}\t#{pid}:#{start_time}")
-	parts := strings.Split(metaOut, "\t")
+func initialTmuxPane(t *testing.T, run func(...string) string) (mux.Location, string) {
+	t.Helper()
+	// tmux 3.8 expands tabs in format output. These IDs never contain spaces.
+	metaOut := run("list-panes", "-t", "work:main", "-F", "#{session_id} #{window_id} #{pane_id} #{pid}:#{start_time}")
+	parts := strings.Fields(metaOut)
 	if len(parts) != 4 {
 		t.Fatalf("unexpected tmux pane metadata: %q", metaOut)
 	}
-	sid, wid, pid := parts[0], parts[1], parts[2]
+	return mux.Location{Instance: parts[3], SessionID: parts[0], Session: "work", WindowID: parts[1], Window: "main"}, parts[2]
+}
+
+func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	_, run := startEphemeralTmux(t)
+	loc, pid := initialTmuxPane(t, run)
 
 	svc := New(Options{
 		LoadConfig: func() (config.Config, error) {
@@ -101,7 +114,6 @@ func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
 
-	loc := mux.Location{Instance: parts[3], SessionID: sid, Session: "work", WindowID: wid, Window: "main"}
 	ctx := context.Background()
 
 	// 1. Initial single-pane layout
@@ -197,7 +209,7 @@ func TestRealTmuxTargetLayoutAndActions(t *testing.T) {
 
 func TestRealTmuxConcurrentResumeDoesNotDuplicateWindow(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	_, run := startEphemeralTmux(t)
+	socket, run := startEphemeralTmux(t)
 
 	sessDir := t.TempDir()
 	const sessID = "11111111-2222-4333-8444-555555555555"
@@ -205,9 +217,9 @@ func TestRealTmuxConcurrentResumeDoesNotDuplicateWindow(t *testing.T) {
 	cfg.Mux = "tmux"
 	cfg.Harnesses = []config.Harness{
 		{
-			Name:       "sleep",
+			Name:       "fixture",
 			Format:     "custom",
-			ResumeArgv: []string{"sleep", "30"},
+			ResumeArgv: []string{"/bin/sh", "-c", `tmux -S "$1" wait-for -S started && exec /bin/cat`, "fixture", socket},
 		},
 	}
 
@@ -216,7 +228,7 @@ func TestRealTmuxConcurrentResumeDoesNotDuplicateWindow(t *testing.T) {
 		Mux:        mux.New("tmux"),
 		IndexSessions: func(config.Config) []session.Session {
 			return []session.Session{
-				{Details: session.Details{ID: sessID, Harness: "sleep", Dir: sessDir, Name: "Concurrent"}},
+				{Details: session.Details{ID: sessID, Harness: "fixture", Dir: sessDir, Name: "Concurrent"}},
 			}
 		},
 	})
@@ -239,11 +251,77 @@ func TestRealTmuxConcurrentResumeDoesNotDuplicateWindow(t *testing.T) {
 		}
 	}
 
-	// Wait briefly for panes to settle and assert ONLY ONE new window was opened.
-	time.Sleep(150 * time.Millisecond)
+	run("wait-for", "started")
 	afterWins := len(strings.Split(run("list-windows", "-a", "-F", "#{window_id}"), "\n"))
 	if afterWins != beforeWins+1 {
 		t.Fatalf("concurrent Resume opened %d windows (before=%d after=%d), want exactly 1", afterWins-beforeWins, beforeWins, afterWins)
+	}
+}
+
+func TestRealTmuxResumeDuringViewerRegistration(t *testing.T) {
+	if !broker.Available() {
+		t.Skip("managed terminals unavailable")
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	socket, run := startEphemeralTmux(t)
+	run("set-environment", "-g", "AX_TEST_LAUNCH_GATE", socket)
+	ctx := t.Context()
+	const id = "12341111-2222-4333-8444-555555555555"
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Mux = "tmux"
+	cfg.Harnesses = []config.Harness{{Name: "fixture", Format: "custom", ResumeArgv: []string{"/bin/cat"}}}
+	svc := New(Options{Mux: mux.New("tmux"), LoadConfig: func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{Details: session.Details{ID: id, Harness: "fixture", Dir: dir}}}
+		}})
+	opts := ResumeOptions{ID: id, NoFocus: true}
+	if err := svc.Resume(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	run("wait-for", "launcher")
+	pid, err := strconv.Atoi(run("display-message", "-p", "-t", "work:1", "#{pane_pid}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := live.ProcessArgv(pid)
+	if len(argv) < 7 || argv[1] != "__ax_run" || argv[3] != id {
+		t.Fatalf("unexpected launcher: %q", argv)
+	}
+	if err := svc.Resume(ctx, opts); err != nil {
+		t.Fatalf("before owner startup: %v", err)
+	}
+
+	// Publish the exact launch while its real tmux client is still gated.
+	// The handshake can complete only via input from that viewer.
+	info, err := broker.Start(ctx, broker.Spec{ID: id, LaunchKey: argv[2], Harness: argv[4], Format: argv[5],
+		Dir: dir, Env: os.Environ(), Argv: []string{"/bin/sh", "-c", `read -r line && tmux -S "$1" wait-for -S attached; exec /bin/cat`, "fixture", socket}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Stop(context.Background(), id, info.RunID)
+	if err := svc.Resume(ctx, opts); err != nil {
+		t.Fatalf("before viewer registration: %v", err)
+	}
+	if now, ok := broker.Lookup(id); !ok || now.RunID != info.RunID || len(now.Clients) != 0 {
+		t.Fatalf("opened another viewer before join: %+v", now)
+	}
+	run("wait-for", "-S", "join")
+	run("send-keys", "-t", "work:1", "Enter")
+	run("wait-for", "attached")
+	if err := svc.Resume(ctx, opts); err != nil {
+		t.Fatalf("after viewer registration: %v", err)
+	}
+	// A background ensure never focuses a client or relies on its tmux server.
+	t.Setenv("TMUX", socket+","+strconv.Itoa(os.Getpid())+",0")
+	if err := svc.Resume(ctx, opts); err != nil {
+		t.Fatalf("background resume depended on the caller's tmux server: %v", err)
+	}
+	if now, ok := broker.Lookup(id); !ok || now.RunID != info.RunID || len(now.Clients) != 1 || now.Clients[0] != pid {
+		t.Fatalf("expected only original viewer %d: %+v", pid, now)
+	}
+	if got := run("list-windows", "-a", "-F", "#{window_id}"); len(strings.Fields(got)) != 2 {
+		t.Fatalf("expected only main and original launch: %s", got)
 	}
 }
 
@@ -256,7 +334,8 @@ func TestRealTmuxAllDormantBrowserResume(t *testing.T) {
 	cfg.Harnesses = []config.Harness{{Name: "sleep", Format: "custom", ResumeArgv: []string{"sleep", "30"}}}
 	dir := t.TempDir()
 	const id = "11331111-2222-4333-8444-555555555555"
-	svc := New(Options{Mux: mux.NewComposite([]string{"tmux", "zellij"}), LoadConfig: func() (config.Config, error) { return cfg, nil },
+	m := mux.NewComposite([]string{"tmux", "zellij"})
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil },
 		IndexSessions: func(config.Config) []session.Session {
 			return []session.Session{{Details: session.Details{ID: id, Harness: "sleep", Dir: dir}}}
 		}})
@@ -265,18 +344,38 @@ func TestRealTmuxAllDormantBrowserResume(t *testing.T) {
 		t.Fatal(plan, err)
 	}
 	ready, err := svc.FinalizeSessionTerminal(t.Context(), plan)
-	if err != nil || ready.NeedsTmuxResume || ready.Mode != "tmux-viewer" || len(ready.Argv) < 3 || ready.Argv[2] != socket {
+	if err != nil || ready.NeedsTmuxResume {
 		t.Fatal(ready, err)
+	}
+	loc, paneID := ready.location, ready.paneID
+	if broker.Available() {
+		if ready.Mode != ManagedTerminalMode || ready.RunID == "" || ready.SessionID != id {
+			t.Fatalf("browser captured a viewer instead of the resumed owner: %+v", ready)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for !loc.IsTarget() && time.Now().Before(deadline) {
+			for _, p := range m.Panes() {
+				if p.Managed && p.SessionVerified && p.SessionID == id {
+					loc, paneID = p.Location, p.ID
+					break
+				}
+			}
+			if !loc.IsTarget() {
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+	} else if ready.Mode != "tmux-viewer" || len(ready.Argv) < 3 || ready.Argv[2] != socket {
+		t.Fatal(ready)
 	}
 	if got := run("list-panes", "-a", "-F", "#{@ax_session}"); strings.Count(got, id) != 1 {
 		t.Fatal("wrong Session count", got)
 	}
-	if _, err := svc.TargetLayout(t.Context(), ready.location); err != nil {
+	if _, err := svc.TargetLayout(t.Context(), loc); err != nil {
 		t.Fatal(err)
 	}
-	stale := ready.location
+	stale := loc
 	stale.Instance = "tmux::1:1"
-	if _, err := svc.TargetAction(t.Context(), TargetActionOptions{Location: toTargetLocation(stale), Action: "close_pane", PaneID: ready.paneID}); err == nil {
+	if _, err := svc.TargetAction(t.Context(), TargetActionOptions{Location: toTargetLocation(stale), Action: "close_pane", PaneID: paneID}); err == nil {
 		t.Fatal("stale instance accepted")
 	}
 	if err := svc.ChangeLocation(t.Context(), "", stale, "rename", "stale", mux.Location{}); err == nil {
@@ -298,7 +397,7 @@ func TestHeadlessDiscoveryPreservesLocationOwner(t *testing.T) {
 	for name, script := range map[string]string{
 		"tmux": `#!/bin/sh
 case "$*" in
-  list-sessions*|"-u list-panes"*) exit 0 ;;
+  "-N list-sessions"*|"-u list-panes"*) exit 0 ;;
   *) exit 1 ;;
 esac
 `,
@@ -381,10 +480,10 @@ esac
 		},
 	})
 	if !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("Launch into peer Target = %v, want ErrInvalidInput", err)
+		t.Fatalf("Launch into peer Location = %v, want ErrInvalidInput", err)
 	}
 	if raw, _ := os.ReadFile(logFile); strings.Contains(string(raw), "new-pane") || strings.Contains(string(raw), "focus-pane") {
-		t.Fatalf("peer Target Launch ran local zellij mutations:\n%s", string(raw))
+		t.Fatalf("peer Location Launch ran local zellij mutations:\n%s", string(raw))
 	}
 
 	// 2. Composite ["tmux", "zellij"] must launch a named new tab under a live Zellij parent.
@@ -419,12 +518,7 @@ func TestLaunchShellIntoAgentTargetReturnsNewPaneWithoutTaggingSession(t *testin
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	_, run := startEphemeralTmux(t)
 
-	metaOut := run("list-panes", "-t", "work:main", "-F", "#{session_id}\t#{window_id}\t#{pane_id}\t#{pid}:#{start_time}")
-	parts := strings.Split(metaOut, "\t")
-	if len(parts) != 4 {
-		t.Fatalf("unexpected tmux pane metadata: %q", metaOut)
-	}
-	sid, wid, agentPane, inst := parts[0], parts[1], parts[2], parts[3]
+	loc, agentPane := initialTmuxPane(t, run)
 	run("set-option", "-p", "-t", agentPane, "@ax_session", "agent-0")
 
 	cfg := config.Default()
@@ -437,16 +531,11 @@ func TestLaunchShellIntoAgentTargetReturnsNewPaneWithoutTaggingSession(t *testin
 		},
 	})
 	workDir := t.TempDir()
+	target := toTargetLocation(loc)
 	res, err := svc.Launch(t.Context(), LaunchOptions{
-		Harness: "shell",
-		Dir:     workDir,
-		Location: &TargetLocation{
-			Instance:  inst,
-			SessionID: sid,
-			Session:   "work",
-			WindowID:  wid,
-			Window:    "main",
-		},
+		Harness:  "shell",
+		Dir:      workDir,
+		Location: &target,
 	})
 	if err != nil {
 		t.Fatalf("Launch(shell) failed: %v", err)
@@ -454,8 +543,8 @@ func TestLaunchShellIntoAgentTargetReturnsNewPaneWithoutTaggingSession(t *testin
 	if res.PaneID == "" || res.PaneID == agentPane {
 		t.Fatalf("Launch(shell) PaneID = %q, want new pane distinct from %q", res.PaneID, agentPane)
 	}
-	if res.Location == nil || res.Location.WindowID != wid {
-		t.Fatalf("Launch(shell) Location = %+v, want window %q", res.Location, wid)
+	if res.Location == nil || res.Location.WindowID != loc.WindowID {
+		t.Fatalf("Launch(shell) Location = %+v, want window %q", res.Location, loc.WindowID)
 	}
 	// The new shell pane must not be tagged with @ax_session (a shell is not a Session).
 	tag := run("display-message", "-p", "-t", res.PaneID, "#{@ax_session}")
@@ -463,7 +552,7 @@ func TestLaunchShellIntoAgentTargetReturnsNewPaneWithoutTaggingSession(t *testin
 		t.Fatalf("shell pane %s was tagged with @ax_session=%q", res.PaneID, tag)
 	}
 	// TargetLayout must include the new shell pane as kind=shell with empty session_id.
-	layout, err := svc.TargetLayout(t.Context(), mux.Location{Instance: inst, SessionID: sid, Session: "work", WindowID: wid, Window: "main"})
+	layout, err := svc.TargetLayout(t.Context(), loc)
 	if err != nil {
 		t.Fatalf("TargetLayout: %v", err)
 	}

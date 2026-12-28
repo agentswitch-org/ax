@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
@@ -186,9 +185,9 @@ func (h herdr) locations(s herdrSnapshot) Inventory {
 	return inv
 }
 
-func (h herdr) Inventory() (Inventory, error) {
-	return h.inventory(false)
-}
+func (h herdr) Inventory() (Inventory, error) { return managedInventory(h) }
+
+func (h herdr) nativeInventory() (Inventory, error) { return h.inventory(false) }
 
 func (h herdr) inventory(strictProcessInfo bool) (Inventory, error) {
 	snap, err := h.snapshot()
@@ -196,10 +195,6 @@ func (h herdr) inventory(strictProcessInfo bool) (Inventory, error) {
 		return h.locations(snap), err
 	}
 	return h.inventoryFromSnapshotOpts(snap, strictProcessInfo)
-}
-
-func (h herdr) inventoryFromSnapshot(snap herdrSnapshot) (Inventory, error) {
-	return h.inventoryFromSnapshotOpts(snap, false)
 }
 
 func (h herdr) inventoryFromSnapshotOpts(snap herdrSnapshot, strictProcessInfo bool) (Inventory, error) {
@@ -332,7 +327,7 @@ func (h herdr) inventoryFromSnapshotTargetLastDetail(snap herdrSnapshot, targetP
 		rawByID[pane.ID] = pane
 		panes = append(panes, pane)
 	}
-	inv.Finalize(panes, names, cfg.Harnesses)
+	inv.FinalizeForConfig(panes, cfg)
 	inv.Complete = inspectErr == nil
 	return inv, lastAttempted, rawByID, cfg, hosts, targetRaw, targetErr, inspectErr
 }
@@ -749,128 +744,103 @@ func flattenedRemoteTransportMatchesWithArgv0(rawStart string, wantFields []stri
 	if checkWords(h.AXWords("attach", remoteID)) {
 		return true
 	}
+	isSSH := h.IsSSHTransport(wantFields)
+	if isSSH && checkWords(h.PrefixSSHPeerPolicy(h.AXWords("attach", remoteID))) {
+		return true
+	}
 	plainWords := []string{cmp.Or(h.Ax, "ax"), "attach", remoteID}
-	return checkWords(plainWords)
+	if checkWords(plainWords) {
+		return true
+	}
+	return isSSH && checkWords(h.PrefixSSHPeerPolicy(plainWords))
 }
 
 func herdrPaneMatchesRemoteTransportStatus(pane Pane, rawTag, agent string, hosts []config.Host) (matched bool, unverified bool) {
-	hostName, remoteID, isRem := strings.Cut(agent, "/")
-	if !isRem || hostName == "" || remoteID == "" {
+	hostName, remoteID, isRem := splitRemoteAgent(agent)
+	if !isRem {
 		return false, false
 	}
-	for _, h := range hosts {
-		if h.Name != hostName {
-			continue
+	h, found := findHost(hosts, hostName)
+	if !found {
+		return false, false
+	}
+	fields, _, err := h.TransportFields(true)
+	if err != nil || len(fields) == 0 {
+		return false, false
+	}
+	ev := evalRemoteTransport(h, fields, pane.Endpoint, pane.fgCwd, cmp.Or(pane.fgCwd, pane.Cwd))
+	if !ev.envRes.OK {
+		if !pane.Shell() && pane.PID > 0 && rawTag == agent && (pane.Endpoint == "" || ev.epTagMatched || ev.wantEP == "") {
+			return false, true
 		}
-		fields, _, err := h.TransportFields(true)
-		if err != nil || len(fields) == 0 {
-			return false, false
+		return false, false
+	}
+	execFields := ev.envRes.ExecFields
+	if len(execFields) == 0 {
+		return false, false
+	}
+	argv0 := ev.envRes.Argv0Override
+	gotBin := normalizeExecBase(pane.Cmd)
+	if gotBin != normalizeExecBase(execFields[0]) && (argv0 == "" || gotBin != normalizeExecBase(argv0)) {
+		return false, false
+	}
+	if ev.epMismatch {
+		return false, false
+	}
+	if pane.PID > 0 && strings.TrimSpace(pane.Start) == "" {
+		return false, rawTag == agent
+	}
+	wrappedEnv := ev.envRes.HasEnvPrefix
+	relEnv, relArg, dynEnv, relWD := ev.relEnv, ev.relArg, ev.dynEnv, ev.relWD
+	if pane.unverifiedStart {
+		if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+			return false, true
 		}
-		expanded, usedEnv, splitOK := expandEnvSplitStringWithMeta(fields)
-		if !splitOK {
-			wantEP := RemoteEndpointTag(h)
-			epTagMatched := pane.Endpoint != "" && RemoteEndpointTagMatches(h, pane.Endpoint, cmp.Or(pane.fgCwd, pane.Cwd))
-			if !pane.Shell() && pane.PID > 0 && rawTag == agent && (pane.Endpoint == "" || epTagMatched || wantEP == "") {
-				return false, true
-			}
-			return false, false
+		if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) ||
+			(wrappedEnv && startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true)) ||
+			flattenedRemoteTransportMatches(pane.Start, fields, h, remoteID) ||
+			(wrappedEnv && flattenedRemoteTransportMatchesWithArgv0(pane.Start, execFields, h, remoteID, argv0)) {
+			return false, true
 		}
-		execFields := unwrapEnvFieldsExpanded(expanded)
-		if len(execFields) == 0 {
-			return false, false
-		}
-		argv0 := envArgv0Override(fields)
-		wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
-		gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(pane.Cmd)), ".exe")
-		if gotBin != wantBin && (argv0 == "" || gotBin != strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")) {
-			return false, false
-		}
-		wantEP := RemoteEndpointTag(h)
-		relEnv := transportHasRelativeEnv(fields, execFields)
-		relArg := transportHasRelativeArg(execFields)
-		dynEnv := usedEnv
-		wdMatch := true
-		relWD := ""
-		if relEnv || relArg {
-			wdMatch = false
-			if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
-				relWD = effectiveTransportWD(fields, execFields, wd)
-				if pane.fgCwd != "" && relWD != "" {
-					wdMatch = sameCleanDir(pane.fgCwd, relWD)
-				}
-			}
-		}
-		epTagMatched := pane.Endpoint != "" && RemoteEndpointTagMatches(h, pane.Endpoint, cmp.Or(pane.fgCwd, pane.Cwd))
-		epMatches := epTagMatched && wdMatch
-		legacyEP := ""
-		if relEnv || relArg {
-			legacyEP = legacyRemoteEndpointTag(h)
-		}
-		epLegacyRel := (relEnv || relArg) && pane.Endpoint != "" && legacyEP != "" && pane.Endpoint == legacyEP && !epTagMatched
-		if pane.Endpoint != "" && wantEP != "" && !epTagMatched && !epLegacyRel {
-			return false, false
-		}
-		if pane.PID > 0 && strings.TrimSpace(pane.Start) == "" {
-			if rawTag == agent {
-				return false, true
-			}
-			return false, false
-		}
-		wrappedEnv := hasEnvWrapper(fields)
-		if pane.unverifiedStart {
-			if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
-				return false, true
-			}
-			if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) ||
-				(wrappedEnv && startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true)) ||
-				flattenedRemoteTransportMatches(pane.Start, fields, h, remoteID) ||
-				(wrappedEnv && flattenedRemoteTransportMatchesWithArgv0(pane.Start, execFields, h, remoteID, argv0)) {
-				return false, true
-			}
-			return false, false
-		}
-		if wrappedEnv || relEnv || relArg || dynEnv {
-			if epMatches {
-				if argv0 != "" {
-					if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
-						return true, false
-					}
-					if startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true) {
-						return verifyArgv0ExeMatch(pane.PID, execFields[0], relWD, fields)
-					}
-					return false, false
-				}
-				return startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
-			}
-			if pane.Endpoint == "" || epLegacyRel || (epTagMatched && !wdMatch) {
-				if !relEnv && !relArg && !dynEnv && startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, false) {
+		return false, false
+	}
+	if wrappedEnv || relEnv || relArg || dynEnv {
+		if ev.epMatches {
+			if argv0 != "" {
+				if strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 					return true, false
 				}
-				if !relEnv && !relArg && !dynEnv && startHasDifferentEnvTransport(pane.Start, fields, execFields, h, remoteID) {
-					return false, false
+				if startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true) {
+					return verifyArgv0ExeMatch(pane.PID, execFields[0], relWD, fields)
 				}
-				if argv0 != "" {
-					if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
-						return false, true
-					}
-					if startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true) {
-						okExe, unvExe := verifyArgv0ExeMatch(pane.PID, execFields[0], relWD, fields)
-						if okExe || unvExe {
-							return false, true
-						}
-						return false, false
-					}
-					return false, false
-				}
-				if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+				return false, false
+			}
+			return startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
+		}
+		if pane.Endpoint == "" || ev.epLegacyRel || (ev.epTagMatched && !ev.wdMatch) {
+			if !relEnv && !relArg && !dynEnv && startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, false) {
+				return true, false
+			}
+			if !relEnv && !relArg && !dynEnv && startHasDifferentEnvTransport(pane.Start, fields, execFields, h, remoteID) {
+				return false, false
+			}
+			if argv0 != "" {
+				if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
 					return false, true
 				}
+				if startMatchesFullTransportWithArgv0(pane.Start, execFields, h, remoteID, relWD, argv0, true) {
+					okExe, unvExe := verifyArgv0ExeMatch(pane.PID, execFields[0], relWD, fields)
+					return false, okExe || unvExe
+				}
+				return false, false
 			}
-			return false, false
+			if startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, true) || startMatchesFullTransportInDir(pane.Start, execFields, h, remoteID, relWD, true) || strings.Contains(pane.Start, restoreWrapperMarker(agent)) {
+				return false, true
+			}
 		}
-		return startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, false) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
+		return false, false
 	}
-	return false, false
+	return startMatchesFullTransportInDir(pane.Start, fields, h, remoteID, relWD, false) || strings.Contains(pane.Start, restoreWrapperMarker(agent)), false
 }
 
 func herdrPaneMatchesRemoteTransport(pane Pane, agent string, hosts []config.Host) bool {
@@ -879,14 +849,12 @@ func herdrPaneMatchesRemoteTransport(pane Pane, agent string, hosts []config.Hos
 }
 
 func herdrEndpointForAgent(agent string, hosts []config.Host) string {
-	hostName, remoteID, isRem := strings.Cut(agent, "/")
-	if !isRem || hostName == "" || remoteID == "" {
+	hostName, _, isRem := splitRemoteAgent(agent)
+	if !isRem {
 		return ""
 	}
-	for _, h := range hosts {
-		if h.Name == hostName {
-			return RemoteEndpointTag(h)
-		}
+	if h, found := findHost(hosts, hostName); found {
+		return RemoteEndpointTag(h)
 	}
 	return ""
 }
@@ -945,6 +913,21 @@ func herdrInventoryPaneOpts(p herdrPane, info herdrProcessInfo, names map[string
 	agentMismatch := pane.PID > 0 && pane.Agent != "" && !herdrCmdMatchesAgent(pane, p.Agent, names)
 	if agentMismatch {
 		pane.Agent, pane.AgentStatus = "", ""
+	}
+	if candidate := paneCandidateHarness(pane, procArgv, names, nil); candidate != "" {
+		nonInteractive := false
+		if len(procArgv) > 0 {
+			nonInteractive = isNonInteractiveHarnessArgv(candidate, procArgv, nil, true)
+		} else if pane.unverifiedStart && strings.TrimSpace(pane.Start) != "" {
+			nonInteractive = isNonInteractiveHarnessArgv(candidate, strings.Fields(pane.Start), nil, false)
+		} else {
+			nonInteractive = isNonInteractivePaneStart(pane, candidate, nil)
+		}
+		if nonInteractive {
+			pane.Agent, pane.AgentStatus = "", ""
+			pane.fgRejected = true
+			return pane
+		}
 	}
 	if hostName, remoteID, isRem := strings.Cut(tag, "/"); isRem && hostName != "" && remoteID != "" {
 		if pane.PID > 0 && herdrPaneMatchesRemoteTransport(pane, tag, hosts) {
@@ -1041,21 +1024,41 @@ func (h herdr) tag(pane, session string) error {
 }
 
 func (h herdr) tagPreservingEndpoint(pane, session string) error {
+	return h.reportSession(pane, session, herdrParams{})
+}
+
+// Herdr accepts at most 16 updates per report. A short final chunk (or
+// an explicit empty one) terminates the identity even after a longer tag.
+func (h herdr) reportSession(pane, session string, tokens herdrParams) error {
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(session))
 	if len(encoded) > 16*80 {
 		return fmt.Errorf("AgentSwitch session identity is too long for Herdr pane metadata")
 	}
-	tokens := herdrParams{}
-	for i := 0; i < 16; i++ {
+	report := func() error {
+		return h.call("pane.report_metadata", herdrParams{"pane_id": pane, "source": "ax", "tokens": tokens}, nil)
+	}
+	if len(tokens) != 0 && len(encoded) >= (16-len(tokens))*80 {
+		// A full-size identity requires a separate report. Invalidate the
+		// old identity atomically with the endpoint change, never splice IDs.
+		tokens["ax_session_0"] = nil
+		if err := report(); err != nil {
+			return err
+		}
+		clear(tokens)
+	}
+	for i := range 16 {
 		key := "ax_session_" + strconv.Itoa(i)
 		if encoded == "" {
 			tokens[key] = nil
-			continue
+			break
 		}
 		size := min(len(encoded), 80)
 		tokens[key], encoded = encoded[:size], encoded[size:]
+		if size < 80 {
+			break
+		}
 	}
-	return h.call("pane.report_metadata", herdrParams{"pane_id": pane, "source": "ax", "tokens": tokens}, nil)
+	return report()
 }
 
 func (h herdr) tagWithEndpoint(pane, session, endpoint string) error {
@@ -1063,20 +1066,7 @@ func (h herdr) tagWithEndpoint(pane, session, endpoint string) error {
 }
 
 func (h herdr) tagWithMeta(pane, session, endpoint, harnessName string) error {
-	encoded := base64.RawURLEncoding.EncodeToString([]byte(session))
-	if len(encoded) > 16*80 {
-		return fmt.Errorf("AgentSwitch session identity is too long for Herdr pane metadata")
-	}
 	tokens := herdrParams{}
-	for i := 0; i < 16; i++ {
-		key := "ax_session_" + strconv.Itoa(i)
-		if encoded == "" {
-			tokens[key] = nil
-			continue
-		}
-		size := min(len(encoded), 80)
-		tokens[key], encoded = encoded[:size], encoded[size:]
-	}
 	if endpoint != "" {
 		tokens["ax_endpoint"] = endpoint
 	} else {
@@ -1087,7 +1077,7 @@ func (h herdr) tagWithMeta(pane, session, endpoint, harnessName string) error {
 	} else {
 		tokens["ax_harness"] = nil
 	}
-	return h.call("pane.report_metadata", herdrParams{"pane_id": pane, "source": "ax", "tokens": tokens}, nil)
+	return h.reportSession(pane, session, tokens)
 }
 
 func (h herdr) Panes() []Pane {
@@ -1115,6 +1105,20 @@ func (h herdr) agentPane(id string) (Pane, error) {
 }
 
 func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]bool, verify PaneVerifier) (Pane, error) {
+	inspectTarget := func(snap herdrSnapshot, targetPaneID, lookupID string) (Inventory, string, map[string]Pane, config.Config, Pane, error) {
+		inv, lastAttempted, rawByID, cfg, err := h.inventoryFromSnapshotTargetLast(snap, targetPaneID, true)
+		if err != nil && len(inv.Panes) == 0 {
+			return inv, lastAttempted, rawByID, cfg, Pane{}, err
+		}
+		p, ok := SessionPane(inv.Panes, lookupID)
+		if !ok || p.PID <= 0 || p.Shell() {
+			if err != nil {
+				return inv, lastAttempted, rawByID, cfg, Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
+			}
+			return inv, lastAttempted, rawByID, cfg, Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
+		}
+		return inv, lastAttempted, rawByID, cfg, p, nil
+	}
 	snap, err := h.snapshot()
 	if err != nil {
 		return Pane{}, err
@@ -1126,32 +1130,18 @@ func (h herdr) agentPaneChecked(id, expectedSessionID string, names map[string]b
 			break
 		}
 	}
-	inv, lastAttempted, rawByID, cfg, err := h.inventoryFromSnapshotTargetLast(snap, targetPaneID, true)
-	if err != nil && len(inv.Panes) == 0 {
+	inv, lastAttempted, rawByID, cfg, p, err := inspectTarget(snap, targetPaneID, id)
+	if err != nil {
 		return Pane{}, err
-	}
-	p, ok := SessionPane(inv.Panes, id)
-	if !ok || p.PID <= 0 || p.Shell() {
-		if err != nil {
-			return Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
-		}
-		return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
 	}
 	if lastAttempted != p.ID {
 		freshSnap, sErr := h.snapshot()
 		if sErr != nil {
 			return Pane{}, sErr
 		}
-		inv, _, rawByID, cfg, err = h.inventoryFromSnapshotTargetLast(freshSnap, p.ID, true)
-		if err != nil && len(inv.Panes) == 0 {
+		inv, _, rawByID, cfg, p, err = inspectTarget(freshSnap, p.ID, p.ID)
+		if err != nil {
 			return Pane{}, err
-		}
-		p, ok = SessionPane(inv.Panes, p.ID)
-		if !ok || p.PID <= 0 || p.Shell() {
-			if err != nil {
-				return Pane{}, fmt.Errorf("session %q: cannot verify Herdr foreground process: %w", cmp.Or(expectedSessionID, id), err)
-			}
-			return Pane{}, fmt.Errorf("session %q has no verified running Herdr pane", cmp.Or(expectedSessionID, id))
 		}
 	}
 	if hasPaneIdentifier() || hasEnabledHarnessAdapter(cfg) || anyPaneNeedsOpenFDs(inv.Panes, cfg.Harnesses) {
@@ -1353,18 +1343,18 @@ func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string,
 	if !directExit && !cfg.MuxCloseOnExit {
 		command = []string{"/bin/sh", "-c", `/bin/sh -c "$1" "$0"; exec "${SHELL:-/bin/sh}" -l`, marker, a.Command}
 	}
-	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil || wd == "" {
-			return herdrPane{}, fmt.Errorf("resolve working directory for remote Herdr launch %q: %w", a.Agent, wdErr)
-		}
-		a.Dir = wd
+	var err error
+	a.Dir, err = resolveRemoteLaunchDir(cfg, a.Agent, a.Endpoint, a.Dir, "remote Herdr launch")
+	if err != nil {
+		return herdrPane{}, err
 	}
 	node := herdrParams{"type": "pane", "command": command}
 	if a.Dir != "" {
 		node["cwd"] = a.Dir
 	}
-	params := herdrParams{"tab_label": a.Title, "root": node, "focus": focus}
+	// In Herdr 0.9.5 layout.apply can change the server's active tab
+	// without switching the attached TUI. Focus the confirmed pane instead.
+	params := herdrParams{"tab_label": a.Title, "root": node, "focus": false}
 	if replaceTab != "" {
 		params["tab_id"] = replaceTab
 	} else {
@@ -1393,7 +1383,25 @@ func (h herdr) launchWithConfig(cfg config.Config, workspace, replaceTab string,
 			return pane, fmt.Errorf("started Herdr pane %s in workspace %s, tab %s, but tagging failed: %w", pane.ID, pane.Workspace, pane.Tab, err)
 		}
 	}
+	if focus {
+		if err := h.focusLaunchedPane(pane, a.Agent); err != nil {
+			return pane, fmt.Errorf("started Herdr pane %s in workspace %s, tab %s, but could not switch to it: %w", pane.ID, pane.Workspace, pane.Tab, err)
+		}
+	}
 	return pane, nil
+}
+
+func (h herdr) focusLaunchedPane(pane herdrPane, agent string) error {
+	snap, err := h.snapshot()
+	if err != nil {
+		return err
+	}
+	for _, p := range snap.Panes {
+		if p.ID == pane.ID && p.Workspace == pane.Workspace && p.Tab == pane.Tab && (agent == "" || herdrSession(p.Tokens) == agent) {
+			return h.Focus(p.ID)
+		}
+	}
+	return errors.New("Herdr destination changed before focus")
 }
 
 func (h herdr) move(pane string, destination herdrParams, focus bool) (herdrPane, error) {
@@ -1657,109 +1665,88 @@ func herdrPaneOwnsSessionStatusForHarness(pane Pane, raw herdrPane, agent, targe
 	return false, false
 }
 
-func (h herdr) RestoreSplit(dst Location, a AgentPlacement) error {
+func (h herdr) withRestoreLock(dst Location, fn func(herdrSnapshot) error) error {
 	if dst.Instance != h.socket {
 		return fmt.Errorf("Herdr location belongs to another instance")
 	}
-	lockPath := locationHistoryPath(h.scope()) + ".placement.lock"
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err = axdir.Lock(lock, true); err != nil {
-		return err
-	}
-	snap, err := h.snapshot()
-	if err != nil {
-		return err
-	}
-	if a.Agent != "" {
-		_, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness, a.Endpoint, a.Dir)
+	return withEnsuredLock(locationHistoryPath(h.scope())+".placement.lock", func() error {
+		snap, err := h.snapshot()
 		if err != nil {
 			return err
 		}
-		if liveNow {
-			return ErrAlreadyLive
+		return fn(snap)
+	})
+}
+
+func (h herdr) RestoreSplit(dst Location, a AgentPlacement) error {
+	return h.withRestoreLock(dst, func(snap herdrSnapshot) error {
+		if a.Agent != "" {
+			_, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness, a.Endpoint, a.Dir)
+			if err != nil {
+				return err
+			}
+			if liveNow {
+				return ErrAlreadyLive
+			}
 		}
-	}
-	if _, exists := h.locations(snap).Windows[dst.Key()]; !exists {
-		return errors.New("confirmed target no longer exists")
-	}
-	a.NoRelocate = true
-	_, err = h.placeAgent(dst, a, false)
-	return err
+		if _, exists := h.locations(snap).Windows[dst.Key()]; !exists {
+			return errors.New("confirmed Location no longer exists")
+		}
+		a.NoRelocate = true
+		_, err := h.placeAgent(dst, a, false)
+		return err
+	})
 }
 
 func (h herdr) RestoreWindow(dst Location, a AgentPlacement, focus bool) error {
-	if dst.Instance != h.socket {
-		return fmt.Errorf("Herdr location belongs to another instance")
-	}
-	lockPath := locationHistoryPath(h.scope()) + ".placement.lock"
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err = axdir.Lock(lock, true); err != nil {
-		return err
-	}
-	snap, err := h.snapshot()
-	if err != nil {
-		return err
-	}
-	if a.Agent != "" {
-		pane, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness, a.Endpoint, a.Dir)
-		if err != nil {
+	return h.withRestoreLock(dst, func(snap herdrSnapshot) error {
+		if a.Agent != "" {
+			pane, liveNow, err := h.liveSessionPaneForRestore(snap, a.Agent, a.Harness, a.Endpoint, a.Dir)
+			if err != nil {
+				return err
+			}
+			if liveNow {
+				if focus {
+					return h.Focus(pane.ID)
+				}
+				return ErrAlreadyLive
+			}
+		}
+		if _, exists := h.locations(snap).Windows[dst.Key()]; exists {
+			_, err := h.placeAgent(dst, a, focus)
 			return err
 		}
-		if liveNow {
-			if focus {
-				return h.Focus(pane.ID)
-			}
-			return ErrAlreadyLive
-		}
-	}
-	if _, exists := h.locations(snap).Windows[dst.Key()]; exists {
-		_, err = h.placeAgent(dst, a, focus)
-		return err
-	}
-	workspace := ""
-	for _, w := range snap.Workspaces {
-		if w.ID == dst.SessionID {
-			workspace = w.ID
-			break
-		}
-	}
-	if workspace == "" {
+		workspace := ""
 		for _, w := range snap.Workspaces {
-			if w.Label != dst.Session {
+			if w.ID == dst.SessionID {
+				workspace = w.ID
+				break
+			}
+		}
+		if workspace == "" {
+			for _, w := range snap.Workspaces {
+				if w.Label != dst.Session {
+					continue
+				}
+				if workspace != "" {
+					return fmt.Errorf("Herdr workspace name %q is ambiguous", dst.Session)
+				}
+				workspace = w.ID
+			}
+		}
+		dst.SessionID, dst.WindowID = workspace, ""
+		for _, tab := range snap.Tabs {
+			if tab.Workspace != workspace || cmp.Or(tab.Label, strconv.Itoa(tab.Number)) != dst.Window {
 				continue
 			}
-			if workspace != "" {
-				return fmt.Errorf("Herdr workspace name %q is ambiguous", dst.Session)
+			if dst.WindowID != "" {
+				return fmt.Errorf("Herdr tab name %q is ambiguous", dst.Window)
 			}
-			workspace = w.ID
+			dst.WindowID = tab.ID
 		}
-	}
-	dst.SessionID, dst.WindowID = workspace, ""
-	for _, tab := range snap.Tabs {
-		if tab.Workspace != workspace || cmp.Or(tab.Label, strconv.Itoa(tab.Number)) != dst.Window {
-			continue
-		}
-		if dst.WindowID != "" {
-			return fmt.Errorf("Herdr tab name %q is ambiguous", dst.Window)
-		}
-		dst.WindowID = tab.ID
-	}
-	_, err = h.placeAgent(dst, a, focus)
-	return err
+		_, err := h.placeAgent(dst, a, focus)
+		return err
+	})
 }
 
 func (h herdr) placeAgent(dst Location, a AgentPlacement, focus bool) (Location, error) {
@@ -1843,48 +1830,45 @@ func verifyHerdrMovePane(snap herdrSnapshot, inv Inventory, paneID string, a Age
 	if !foundLive || livePane.Shell() {
 		return herdrPane{}, Pane{}, errors.New("cannot verify Herdr pane process before move")
 	}
-	harnessNames := cfg.HarnessNames()
-	if a.VerifyScreen != nil {
-		if livePane.SessionVerified {
-			if livePane.SessionID == a.Agent {
-				return src, livePane, nil
-			}
-			return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
-		}
-		if readScreen != nil && isCodexPaneForConfig(livePane, harnessNames, cfg.Harnesses) && wantPID > 0 && livePane.PID == wantPID {
-			text, sErr := readScreen(paneID)
-			if sErr == nil && a.VerifyScreen(text, livePane.Cwd) {
-				return src, livePane, nil
-			}
-		}
+	allowUnlabeled := postMove && paneID != a.Pane && expectedPID > 0 && livePane.PID == expectedPID
+	verifiedDirect, reject := verifyLocalMovePane(livePane, paneID, rawTag, wantPID, a, cfg, readScreen, allowUnlabeled)
+	switch reject {
+	case movePaneOtherSession:
+		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
+	case movePaneWrongDisplay:
 		return herdrPane{}, Pane{}, errors.New("Herdr pane no longer displays expected Session")
-	}
-	if a.Harness != "" && !livePane.SessionVerified && !PaneCmdMayOwnHarnessForConfig(livePane, a.Harness, harnessNames, cfg.Harnesses) {
+	case movePaneWrongHarness:
 		return herdrPane{}, Pane{}, errors.New("Herdr pane is no longer running expected harness")
-	}
-	if livePane.SessionID == a.Agent {
-		return src, livePane, nil
-	}
-	if livePane.SessionID != "" {
-		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
-	}
-	if isOpenCodePaneForConfig(livePane, harnessNames, cfg.Harnesses) || isFormatPaneForConfig(livePane, harnessNames, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
+	case movePaneNoActiveSession:
 		return herdrPane{}, Pane{}, errors.New("Herdr pane has no active Session")
+	case movePaneUnidentified:
+		return herdrPane{}, Pane{}, errors.New("Herdr pane does not identify expected Session")
 	}
-	if rawTag != "" && rawTag != a.Agent {
-		return herdrPane{}, Pane{}, errors.New("Herdr pane belongs to another Session")
-	}
-	if rawTag == "" {
-		if !(postMove && paneID != a.Pane && expectedPID > 0 && livePane.PID == expectedPID) && !PaneMatchesRegisteredEntry(livePane, live.Snapshot()[a.Agent], a.Harness, harnessNames, cfg.Harnesses) {
-			return herdrPane{}, Pane{}, errors.New("Herdr pane does not identify expected Session")
+	if !verifiedDirect {
+		if p, ok := SessionPane(inv.Panes, a.Agent); ok && p.ID != paneID {
+			return herdrPane{}, Pane{}, errors.New("Herdr Session moved to another pane")
 		}
-	} else if livePane.fgRejected || livePane.paneUnverified || livePane.paneUnverifiedPi {
-		return herdrPane{}, Pane{}, errors.New("Herdr pane has no active Session")
-	}
-	if p, ok := SessionPane(inv.Panes, a.Agent); ok && p.ID != paneID {
-		return herdrPane{}, Pane{}, errors.New("Herdr Session moved to another pane")
 	}
 	return src, livePane, nil
+}
+
+func (h herdr) snapshotMoveInventory(snap *herdrSnapshot, paneID string) (Inventory, config.Config, []config.Host, error) {
+	if paneID == "" {
+		return h.locations(*snap), config.Config{}, nil, nil
+	}
+	inv, _, _, cfg, hosts, targetRaw, targetErr, _ := h.inventoryFromSnapshotTargetLastDetail(*snap, paneID, true)
+	if targetErr != nil {
+		return Inventory{}, cfg, hosts, targetErr
+	}
+	if targetRaw.ID == paneID {
+		for i := range snap.Panes {
+			if snap.Panes[i].ID == paneID {
+				snap.Panes[i] = targetRaw
+				break
+			}
+		}
+	}
+	return inv, cfg, hosts, nil
 }
 
 func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit bool) (Location, error) {
@@ -1892,26 +1876,23 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	if err != nil {
 		return Location{}, err
 	}
-	var inv Inventory
-	var preCfg config.Config
-	var preHosts []config.Host
-	var preTargetRaw herdrPane
-	if a.Pane != "" {
-		var targetErr error
-		inv, _, _, preCfg, preHosts, preTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, a.Pane, true)
-		if targetErr != nil {
-			return Location{}, targetErr
+	inv, preCfg, preHosts, err := h.snapshotMoveInventory(&snap, a.Pane)
+	if err != nil {
+		return Location{}, err
+	}
+	if a.CreateOnly {
+		if h.socket != dst.Instance {
+			return Location{}, errClosedChanged
 		}
-		if preTargetRaw.ID == a.Pane {
-			for i := range snap.Panes {
-				if snap.Panes[i].ID == a.Pane {
-					snap.Panes[i] = preTargetRaw
-					break
-				}
+		if err := checkNewChild(inv.Windows, dst, a.Title); err != nil {
+			return Location{}, err
+		}
+		if a.Command == "" {
+			if dst.SessionID != "" {
+				return h.createTab(dst, a.Title)
 			}
+			return h.createLocation(dst, a.Title)
 		}
-	} else {
-		inv = h.locations(snap)
 	}
 	if dst.SessionID == "" {
 		if strings.TrimSpace(dst.Session) == "" || dst.WindowID != "" {
@@ -1925,7 +1906,12 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 		if strings.TrimSpace(a.Command) == "" {
 			return Location{}, errors.New("refusing to open an empty Herdr command")
 		}
-		workspace, replaceTab, err = h.resolveWorkspace(snap, dst.Session, a.Dir)
+		if a.CreateOnly {
+			made, createErr := h.createWorkspace(dst.Session, a.Dir)
+			workspace, replaceTab, err = made.Workspace.ID, made.Tab.ID, createErr
+		} else {
+			workspace, replaceTab, err = h.resolveWorkspace(snap, dst.Session, a.Dir)
+		}
 		if err != nil {
 			return Location{}, err
 		}
@@ -1988,25 +1974,13 @@ func (h herdr) placeAgentOpts(dst Location, a AgentPlacement, focus, directExit 
 	if err != nil {
 		return Location{}, err
 	}
-	var postCfg config.Config
-	var postHosts []config.Host
-	var postTargetRaw herdrPane
+	postPaneID := ""
 	if a.Pane != "" {
-		var targetErr error
-		inv, _, _, postCfg, postHosts, postTargetRaw, targetErr, _ = h.inventoryFromSnapshotTargetLastDetail(snap, pane.ID, true)
-		if targetErr != nil {
-			return Location{}, targetErr
-		}
-		if postTargetRaw.ID == pane.ID {
-			for i := range snap.Panes {
-				if snap.Panes[i].ID == pane.ID {
-					snap.Panes[i] = postTargetRaw
-					break
-				}
-			}
-		}
-	} else {
-		inv = h.locations(snap)
+		postPaneID = pane.ID
+	}
+	inv, postCfg, postHosts, err := h.snapshotMoveInventory(&snap, postPaneID)
+	if err != nil {
+		return Location{}, err
 	}
 	loc := Location{Instance: h.socket, SessionID: pane.Workspace, WindowID: pane.Tab}
 	record, ok := inv.Windows[loc.Key()]
@@ -2098,6 +2072,10 @@ func (h herdr) createLocation(parent Location, name string) (Location, error) {
 	if _, ok := h.locations(snap).Windows[parent.Key()]; !ok {
 		return Location{}, fmt.Errorf("Herdr workspace no longer exists")
 	}
+	return h.createTab(parent, name)
+}
+
+func (h herdr) createTab(parent Location, name string) (Location, error) {
 	var out herdrCreated
 	if err := h.call("tab.create", herdrParams{"workspace_id": parent.SessionID, "label": name, "focus": false}, &out); err != nil {
 		return Location{}, err

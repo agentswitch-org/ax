@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -149,10 +150,7 @@ func OpenSingleArchive(ctx context.Context, cfg config.Config, ref, fromTarget s
 		// Inherit endpoint/region/profile if a configured location matches the same bucket/host prefix.
 		if fromTarget != "" {
 			if cfgLoc, ok := cfg.BackupByName(fromTarget); ok {
-				loc.Region = cfgLoc.Region
-				loc.Endpoint = cfgLoc.Endpoint
-				loc.PathStyle = cfgLoc.PathStyle
-				loc.Profile = cfgLoc.Profile
+				loc.Region, loc.Endpoint, loc.PathStyle, loc.Profile = cfgLoc.Region, cfgLoc.Endpoint, cfgLoc.PathStyle, cfgLoc.Profile
 			}
 		}
 		st, err := OpenLocation(loc)
@@ -176,14 +174,8 @@ func OpenSingleArchive(ctx context.Context, cfg config.Config, ref, fromTarget s
 				return nil, nil, ObjectInfo{}, err
 			}
 			abs, _ := filepath.Abs(expanded)
-			return ar, f, ObjectInfo{
-				Name:    filepath.Base(expanded),
-				URI:     abs,
-				Size:    info.Size(),
-				ModTime: info.ModTime().UTC(),
-			}, nil
+			return ar, f, ObjectInfo{Name: filepath.Base(expanded), URI: abs, Size: info.Size(), ModTime: info.ModTime().UTC()}, nil
 		}
-
 	}
 	// Otherwise resolve ref as an object name or backup ID prefix inside fromTarget.
 	st, err := OpenStore(cfg, fromTarget)
@@ -237,6 +229,7 @@ func splitObjectURI(u *url.URL) (dirURI, name string) {
 	cleaned := strings.TrimRight(u.Path, "/")
 	idx := strings.LastIndex(cleaned, "/")
 	clone := *u
+	clone.RawPath = ""
 	if idx < 0 {
 		clone.Path = ""
 		return clone.String(), cleaned
@@ -245,26 +238,13 @@ func splitObjectURI(u *url.URL) (dirURI, name string) {
 	if idx == 0 {
 		clone.Path = "/"
 	}
-	clone.RawPath = ""
 	return clone.String(), cleaned[idx+1:]
 }
 
 func sortObjectsNewestFirst(objs []ObjectInfo) {
+	// Filenames begin with UTC YYYYMMDDTHHMMSSZ; descending name sorts newest first.
 	slices.SortFunc(objs, func(a, b ObjectInfo) int {
-		// Filenames begin with UTC YYYYMMDDTHHMMSSZ; descending name sorts newest first.
-		if a.Name != b.Name {
-			if a.Name > b.Name {
-				return -1
-			}
-			return 1
-		}
-		if !a.ModTime.Equal(b.ModTime) {
-			if a.ModTime.After(b.ModTime) {
-				return -1
-			}
-			return 1
-		}
-		return 0
+		return cmp.Or(cmp.Compare(b.Name, a.Name), b.ModTime.Compare(a.ModTime))
 	})
 }
 
@@ -295,10 +275,7 @@ func newRangeBlockReader(size int64, blockSize int64, fetch func(start, end int6
 			}
 			return data, err
 		},
-		closeFn:   closeFn,
-		tailStart: -1,
-		blocks:    map[int64][]byte{},
-		blockSize: blockSize,
+		closeFn: closeFn, tailStart: -1, blocks: map[int64][]byte{}, blockSize: blockSize,
 	}
 }
 
@@ -311,12 +288,15 @@ func (r *rangeBlockReader) ReadAt(p []byte, off int64) (int, error) {
 	if off >= r.size {
 		return 0, io.EOF
 	}
-	want := len(p)
-	if int64(want) > r.size-off {
-		want = int(r.size - off)
-	}
+	want := min(len(p), int(r.size-off))
 	if want == 0 {
 		return 0, nil
+	}
+	eofErr := func(n int) (int, error) {
+		if n < len(p) {
+			return n, io.EOF
+		}
+		return n, nil
 	}
 
 	// Serve tail reads from the prefetched 64 KiB tail window (covers ZIP EOCD + Central Directory).
@@ -328,17 +308,11 @@ func (r *rangeBlockReader) ReadAt(p []byte, off int64) (int, error) {
 			if err != nil {
 				return 0, err
 			}
-			r.tailStart = start
-			r.tailBuf = buf
+			r.tailStart, r.tailBuf = start, buf
 		}
-		rel := off - r.tailStart
-		if rel >= 0 && rel < int64(len(r.tailBuf)) {
-			n := copy(p[:want], r.tailBuf[rel:])
-			if n == want {
-				if n < len(p) {
-					return n, io.EOF
-				}
-				return n, nil
+		if rel := off - r.tailStart; rel >= 0 && rel < int64(len(r.tailBuf)) {
+			if n := copy(p[:want], r.tailBuf[rel:]); n == want {
+				return eofErr(n)
 			}
 		}
 	}
@@ -349,11 +323,7 @@ func (r *rangeBlockReader) ReadAt(p []byte, off int64) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		n := copy(p[:want], buf)
-		if n < len(p) {
-			return n, io.EOF
-		}
-		return n, nil
+		return eofErr(copy(p[:want], buf))
 	}
 
 	// Small reads: cache aligned blocks.
@@ -364,10 +334,8 @@ func (r *rangeBlockReader) ReadAt(p []byte, off int64) (int, error) {
 		buf, ok := r.blocks[blk]
 		if !ok {
 			start := blk * r.blockSize
-			end := min(r.size-1, start+r.blockSize-1)
 			var err error
-			buf, err = r.fetch(start, end)
-			if err != nil {
+			if buf, err = r.fetch(start, min(r.size-1, start+r.blockSize-1)); err != nil {
 				return total, err
 			}
 			if len(r.blocks) >= 32 {
@@ -385,10 +353,7 @@ func (r *rangeBlockReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 		total += n
 	}
-	if total < len(p) {
-		return total, io.EOF
-	}
-	return total, nil
+	return eofErr(total)
 }
 
 func (r *rangeBlockReader) Close() error {

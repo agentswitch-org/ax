@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,24 @@ import (
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/creack/pty"
 )
+
+type observerOutput func([]byte) (int, error)
+
+func (w observerOutput) Write(b []byte) (int, error) { return w(b) }
+
+func appendObserverTurns(t *testing.T, file string, messages ...string) {
+	t.Helper()
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for _, msg := range messages {
+		if _, err := fmt.Fprintf(f, `{"type":"message","message":{"role":"assistant","content":"\u001b[31m%s\u001b[0m"}}`+"\n", msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestTernOMPJournalFD(t *testing.T) {
 	binary, err := os.Stat("/bin/cat")
@@ -311,8 +330,38 @@ func TestTernOMPSavedSessionAndTurns(t *testing.T) {
 		}
 		t.Setenv(key, orig)
 	}
+	t.Run("read-only follow", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		appendObserverTurns(t, file, strings.Repeat("long message ", 1000))
+		source := ternObserverSource(pane, saved)
+		var seen strings.Builder
+		output := observerOutput(func(b []byte) (int, error) {
+			text := string(b)
+			switch {
+			case strings.Contains(text, "saved answer"):
+				appendObserverTurns(t, file, "same answer", "same answer", "last answer")
+			case strings.Contains(text, "last answer"):
+				t.Setenv("REPORT", file+".switched")
+				appendObserverTurns(t, file, "wrong source")
+			}
+			return seen.Write(b)
+		})
+		err := followTernJournal(ctx, m, pane, saved, source, output)
+		got := seen.String()
+		if !errors.Is(err, errObserverChanged) || !strings.Contains(got, "Read-only") || strings.Contains(got, "[user] question 67") ||
+			!strings.Contains(got, "[user] question 68") || !strings.Contains(got, "[truncated]") || len(got) > 10000 ||
+			strings.Count(got, "saved answer") != 1 || strings.Count(got, "[assistant] same answer") != 2 ||
+			!strings.Contains(got, "last answer") || strings.Contains(got, "private result") || strings.Contains(got, "wrong source") || strings.Contains(got, "\x1b") {
+			t.Fatalf("observer: %v, %q", err, got)
+		}
+	})
+	source := ternObserverSource(pane, saved)
 	must(os.Rename(file, file+".old"))
 	must(os.WriteFile(file, []byte(data.String()), 0600))
+	if source == "" || ternObserverSource(pane, saved) == source {
+		t.Fatal("replacement journal retained the observer identity")
+	}
 	fallback()
 	must(os.Rename(file+".old", file))
 	t.Run("standalone idle", func(t *testing.T) {

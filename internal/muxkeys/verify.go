@@ -95,7 +95,7 @@ func gestureKey(g Gesture) string { return resultKey(g.Binding) + "\x00" + g.Ste
 func (t Trial) Result(g Gesture) string {
 	creation := (t.target == "herdr-app" || t.target == "tern") && g.Binding.Action == "which-key creation menu" && (g.Steps == "s N" || g.Steps == "w c")
 	if !g.launcher && !creation {
-		if action, ok := mapping(t.target, t.prefix, g.Binding); !ok && !(t.target == "tern" && action != "") {
+		if action, ok := mapping(t.target, t.prefix, g.Binding); !ok && !((t.target == "tern" || t.target == "rex") && action != "") {
 			return "unsupported"
 		}
 	}
@@ -160,6 +160,7 @@ type targetConfig struct {
 		}
 	}
 	tern   ternConfig
+	rex    rexConfig
 	parsed History
 }
 
@@ -167,6 +168,9 @@ func loadTarget(target string) (targetConfig, error) {
 	var c targetConfig
 	var err error
 	switch target {
+	case "rex":
+		c.path, c.rex, err = loadRex()
+		return c, err
 	case "tern":
 		c.path, err = ternPath()
 	case "herdr":
@@ -220,6 +224,22 @@ func loadTarget(target string) (targetConfig, error) {
 	return c, err
 }
 
+// Resolve aliases once per keymap. Trials belong to the exact command Rex
+// launches, not the spelling of the path used to run `ax bindings status`.
+func (cfg rexConfig) trialCommand(exe string) string {
+	stored, err := os.Stat(cfg.Command)
+	if err != nil || !stored.Mode().IsRegular() {
+		return ""
+	}
+	if cfg.Command != exe {
+		current, err := os.Stat(exe)
+		if err != nil || !os.SameFile(stored, current) {
+			return ""
+		}
+	}
+	return cfg.Command
+}
+
 func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) (string, error) {
 	if g.launcher && prefix == "" {
 		prefix = "C-s"
@@ -227,6 +247,12 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 	b := g.Binding
 	var identity any
 	switch target {
+	case "rex":
+		key, action := rexBinding(prefix, g)
+		if key == "" || exe == "" || c.rex.Command != exe || !sameValue(c.rex.Keys[key], action) {
+			return "", nil
+		}
+		identity = []any{key, action, c.rex.Command, digest(rexLua)}
 	case "tern":
 		key, action := ternBinding(prefix, g)
 		if key == "" || c.tern.Keys[key] != action || c.tern.Command != shell.QuotePosix(exe) {
@@ -336,7 +362,7 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 		}
 	case "tmux", "zellij":
 		wantAction, ok := mapping(target, prefix, b)
-		if !ok && !g.launcher {
+		if !ok && !g.launcher && wantAction == "" {
 			return "", nil
 		}
 		if b.Table == "prefix" && prefix != "" {
@@ -347,7 +373,7 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 				return "", nil
 			}
 		}
-		wantKey, okK := ParseTmuxChord(b.Key)
+		wantKey, okK := parseBindingChord(b.Key)
 		if !okK {
 			return "", nil
 		}
@@ -356,7 +382,7 @@ func (c targetConfig) fingerprint(target, prefix string, g Gesture, exe string) 
 			if installed.Table != b.Table {
 				continue
 			}
-			gotKey, okGK := ParseTmuxChord(installed.Key)
+			gotKey, okGK := parseBindingChord(installed.Key)
 			if !okGK || gotKey != wantKey {
 				continue
 			}
@@ -405,6 +431,24 @@ func gestureRevision(action string) string {
 
 func trialState(target string, h History, exe string) (Trial, string, error) {
 	t := Trial{target: target, prefix: h.Prefix, Gestures: h.gestures(), results: map[string]verification{}, current: map[string]string{}}
+	if target == "rex" {
+		gestures := t.Gestures[:0]
+		for _, g := range t.Gestures {
+			switch g.Binding.Action {
+			case "session tree":
+				g.Steps, g.Behavior = "", "Open the Rex session switcher"
+			case "window tree":
+				g.Steps, g.Behavior = "", "Open Rex Go to Anything"
+			case "tmux command prompt":
+				if g.Steps != "new -s NAME Enter" {
+					continue
+				}
+				g.Steps, g.Behavior = "", "Open the Rex command palette"
+			}
+			gestures = append(gestures, g)
+		}
+		t.Gestures = gestures
+	}
 	if target == "tern" {
 		for i, g := range t.Gestures {
 			switch g.Binding.Action {
@@ -430,6 +474,9 @@ func trialState(target string, h History, exe string) (Trial, string, error) {
 	if t.results == nil {
 		return t, path, errors.New("empty binding trial file")
 	}
+	if target == "rex" {
+		exe = cfg.rex.trialCommand(exe)
+	}
 	for _, g := range t.Gestures {
 		f, err := cfg.fingerprint(target, h.Prefix, g, exe)
 		if err != nil {
@@ -453,6 +500,9 @@ func checkApplied(target string, h History, exe string) error {
 	cfg, err := loadTarget(target)
 	if err != nil {
 		return err
+	}
+	if target == "rex" {
+		exe = cfg.rex.trialCommand(exe)
 	}
 	for _, g := range h.installable(target) {
 		f, err := cfg.fingerprint(target, h.Prefix, g, exe)

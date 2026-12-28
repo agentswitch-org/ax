@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -38,6 +39,137 @@ func TestRememberedRecoveryWindow(t *testing.T) {
 	}
 	if choices := sidebar.rememberedWindows("agent"); len(choices) != 1 || choices[0].Location != first {
 		t.Fatalf("expected the selected historical window: %+v", choices)
+	}
+}
+
+func TestForegroundRecoveryUsesCallingMux(t *testing.T) {
+	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("REX_BLOCK", "block:10000000-0000-4000-8000-000000000001")
+	t.Setenv("TERN_PANE", "1")
+	t.Setenv("TERN_PANE_SOCKET", "/fixture/tern.sock")
+	for _, caller := range []string{"rex", "tern"} {
+		t.Run(caller, func(t *testing.T) {
+			t.Setenv("TERM_PROGRAM", caller)
+			if mux.DetectedName() != caller {
+				t.Skip("native caller detection unavailable")
+			}
+			other := "tern"
+			if caller == other {
+				other = "rex"
+			}
+			dst := mux.Location{Instance: other + "::server", SessionID: "work", WindowID: "old"}
+			s := session.Session{Details: session.Details{ID: "saved", Harness: "codex"}}
+			p := newTestPicker([]session.Session{s}, map[string]view.RowMeta{s.ID: {Locator: "prior"}})
+			p.Config.DefaultLocation = "all"
+			p.lastTargets = map[string]string{"composite:fixture": dst.Key()}
+			records := map[string]mux.LocationRecord{dst.Key(): {Location: dst, Agents: []string{s.ID, "peer/" + s.ID}}}
+			inv := &mux.Inventory{Scope: "composite:fixture", Windows: records, Panes: []mux.Pane{{Location: dst, Locator: "prior"}}}
+			p.applyLocationsWithRecords(inv, nil, records, nil)
+			p.locations.muxNames = []string{caller, other}
+			p.recompute()
+			if p.locations.selected.Location != dst || !p.handle(ev{t: evEnter}) || len(p.choice.Picked) != 1 || p.choice.Picked[0].ID != s.ID || len(p.choice.ResumeLocations) != 0 {
+				t.Fatalf("remembered Target redirected Enter: %+v", p.choice)
+			}
+			peer := s
+			peer.Host = "peer"
+			check := func(row session.Session, focus bool) {
+				t.Helper()
+				got, ok := p.resumeLocations([]session.Session{row}, focus)
+				if !ok || got[session.Key(row)] != dst {
+					t.Fatalf("lost selected or non-foreground destination: %v, %v", got, ok)
+				}
+			}
+			check(peer, true)
+			check(s, false)
+			p.locations.muxNames = []string{other}
+			check(s, true)
+			p.locations.muxNames = []string{caller, other}
+			p.chooseLocation(locationRow{Location: dst})
+			check(s, true)
+		})
+	}
+}
+
+func TestVerifiedSplitSkipsImplicitRecoveryAndDirectoryPrompt(t *testing.T) {
+	oldSplit := isVerifiedSplitFn
+	t.Cleanup(func() { isVerifiedSplitFn = oldSplit })
+
+	workDir := t.TempDir()
+	remembered := mux.Location{Instance: "srv", SessionID: "$0", Session: "work", WindowID: "@1", Window: "old"}
+	dirWin := mux.Location{Instance: "srv", SessionID: "$0", Session: "work", WindowID: "@2", Window: "split"}
+	sRemembered := session.Session{Details: session.Details{ID: "stopped-rem", Harness: "claude", Dir: workDir}}
+	sDirOnly := session.Session{Details: session.Details{ID: "stopped-dir", Harness: "claude", Dir: workDir}}
+	sLiveNative := session.Session{Details: session.Details{ID: "live-native", Harness: "claude", Dir: workDir}}
+
+	setup := func() *picker {
+		p := newTestPicker([]session.Session{sRemembered, sDirOnly, sLiveNative}, map[string]view.RowMeta{
+			sRemembered.ID: {},
+			sDirOnly.ID:    {},
+			sLiveNative.ID: {Runtime: state.Runtime{State: state.Live}, Locator: "work:1.0"},
+		})
+		p.Config.DefaultLocation = "all"
+		records := map[string]mux.LocationRecord{
+			remembered.Key(): {Location: remembered, Agents: []string{sRemembered.ID}, Latest: []string{sRemembered.ID}},
+			dirWin.Key():     {Location: dirWin, Dirs: []string{workDir}},
+		}
+		inv := &mux.Inventory{
+			Scope:   "tmux:fixture",
+			Windows: map[string]mux.LocationRecord{dirWin.Key(): {Location: dirWin, Dirs: []string{workDir}}},
+			Panes: []mux.Pane{
+				{Location: dirWin, ID: "%1", Cmd: "zsh", Cwd: workDir},
+				{Location: dirWin, ID: "%2", Cmd: "zsh", Cwd: workDir},
+				{Location: remembered, ID: "%3", Cmd: "claude", SessionID: sLiveNative.ID, Locator: "work:1.0"},
+			},
+			LiveSessions: map[string]mux.Pane{
+				sLiveNative.ID: {Location: remembered, ID: "%3", Cmd: "claude", SessionID: sLiveNative.ID, Locator: "work:1.0"},
+			},
+		}
+		p.applyLocationsWithRecords(inv, nil, records, nil)
+		p.recompute()
+		return p
+	}
+
+	// 1. In a verified split, normal default single foreground Enter/E skips
+	// both silent remembered-target restore and directory recovery prompts.
+	isVerifiedSplitFn = func(mux.Multiplexer) bool { return true }
+	p := setup()
+	for _, row := range []session.Session{sRemembered, sDirOnly, sLiveNative} {
+		got, ok := p.resumeLocations([]session.Session{row}, true)
+		if !ok || len(got) != 0 {
+			t.Fatalf("verified split normal default %s: got %v, ok=%v; want nil, true", row.ID, got, ok)
+		}
+	}
+	// Restored startup filter is also normal default, not an explicit Target choice.
+	p.locations.restoredFilter = true
+	p.locations.selectRow(locationRow{Location: remembered})
+	if got, ok := p.resumeLocations([]session.Session{sRemembered}, true); !ok || len(got) != 0 {
+		t.Fatalf("verified split restored filter: got %v, ok=%v; want nil, true", got, ok)
+	}
+
+	// 2. Explicitly selected Target in Locations is preserved even in a split.
+	p = setup()
+	p.locations.hideClosed = false
+	p.chooseLocation(locationRow{Location: remembered})
+	if got, ok := p.resumeLocations([]session.Session{sRemembered}, true); !ok || got[sRemembered.ID] != remembered {
+		t.Fatalf("explicit Target lost in split: got %v, ok=%v", got, ok)
+	}
+
+	// 3. Background batch (focus=false) and multi-select preserve remembered Target even in a split.
+	p = setup()
+	if got, ok := p.resumeLocations([]session.Session{sRemembered}, false); !ok || got[sRemembered.ID] != remembered {
+		t.Fatalf("background batch lost recovery in split: got %v, ok=%v", got, ok)
+	}
+	if got, ok := p.resumeLocations([]session.Session{sRemembered, sLiveNative}, true); !ok || got[sRemembered.ID] != remembered {
+		t.Fatalf("multi-select batch lost recovery in split: got %v, ok=%v", got, ok)
+	}
+
+	// 4. Unsplit keeps existing recovery unchanged (no feature loss).
+	isVerifiedSplitFn = func(mux.Multiplexer) bool { return false }
+	p = setup()
+	if got, ok := p.resumeLocations([]session.Session{sRemembered}, true); !ok || got[sRemembered.ID] != remembered {
+		t.Fatalf("unsplit lost remembered recovery: got %v, ok=%v", got, ok)
 	}
 }
 
@@ -117,12 +249,16 @@ func TestNewSessionOnSynthesizedParent(t *testing.T) {
 	child := mux.Location{SessionID: "fixture", Session: "fixture", WindowID: "3", Window: "desk"}
 	records := map[string]mux.LocationRecord{child.Key(): {Location: child}}
 	l := &p.locations
-	l.focused = true
-	l.live, l.records = records, records
+	*l = locationSidebar{scope: "tmux:fixture", focused: true, live: records, records: records}
 	l.rebuild()
 	parent := child
 	parent.WindowID, parent.Window = "", ""
-	l.selected = locationRow{Location: parent}
+	for _, row := range l.visible {
+		if row.Location == parent {
+			l.selectRow(row)
+			break
+		}
+	}
 	if !l.selectedLive() || p.liveWindowSelected() {
 		t.Fatal("live parent is selectable for creation but must not be focusable as a target")
 	}
@@ -138,7 +274,7 @@ func TestNewSessionOnSynthesizedParent(t *testing.T) {
 func TestContextualLocationCreation(t *testing.T) {
 	for _, tc := range []struct{ backend, parent, child string }{
 		{"tmux", "tmux session", "window"}, {"zellij", "Zellij session", "tab"},
-		{"herdr", "workspace", "tab"}, {"herdr-app", "space", "tab"},
+		{"herdr", "workspace", "tab"}, {"herdr-app", "space", "tab"}, {"rex", "Rex session", "window"},
 	} {
 		t.Run(tc.backend, func(t *testing.T) {
 			p := mousePicker(t, "stacked")
@@ -218,10 +354,10 @@ func TestFilteredLocationCreation(t *testing.T) {
 	}
 	defer out.Close()
 	p.sc.out, p.sc.events = out, make(chan ev, 1)
-	p.locations = locationSidebar{scope: "composite:fixture", focused: true, muxNames: []string{"herdr", "herdr-app", "tmux"}}
+	p.locations = locationSidebar{scope: "composite:fixture", focused: true, muxNames: []string{"herdr", "herdr-app", "rex", "tmux"}}
 	p.locations.rebuild()
 	for _, tc := range []struct{ backend, noun string }{
-		{"herdr", "workspace"}, {"herdr-app", "space"}, {"tmux", "tmux session"},
+		{"herdr", "workspace"}, {"herdr-app", "space"}, {"rex", "Rex session"}, {"tmux", "tmux session"},
 	} {
 		p.sc.events <- ev{t: evEsc}
 		p.handle(ev{t: evRune, r: 'X'})
@@ -278,7 +414,7 @@ func TestCompositeLocationControlsFollowSelectedOwner(t *testing.T) {
 	if frame := popup('M'); !strings.Contains(frame, "Reorder tab") || !strings.Contains(frame, "Left") || !strings.Contains(frame, "Right") {
 		t.Error("Herdr did not offer native left/right reorder")
 	}
-	if popup('S') != "" || !strings.Contains(p.flashText, "does not support swapping Targets") {
+	if popup('S') != "" || !strings.Contains(p.flashText, "does not support swapping Locations") {
 		t.Error("Herdr did not reject swap")
 	}
 	p.chooseLocation(locationRow{Location: window})
@@ -300,7 +436,12 @@ func TestLocationCloseKeysRequireConfirmation(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	for _, closed := range []bool{false, true} {
 		row := locationRow{Location: mux.Location{SessionID: "space", Session: "AgentSwitch", WindowID: "tab", Window: "5"}, closed: closed}
-		p.locations = locationSidebar{focused: true, selected: row, visible: []locationRow{row}}
+		records := map[string]mux.LocationRecord{row.Key(): {Location: row.Location}}
+		p.Inventory = &mux.Inventory{Scope: "fixture"}
+		if !closed {
+			p.Inventory.Windows = records
+		}
+		p.locations = locationSidebar{focused: true, scope: p.Inventory.Scope, records: records, selected: row, visible: []locationRow{row}}
 		for _, key := range "xX" {
 			var prompt string
 			p.confirmFn = func(msg string) bool { prompt = msg; return false }
@@ -352,8 +493,8 @@ func TestEnterNonSessionTarget(t *testing.T) {
 			p.locations.focused = true
 			p.chooseLocation(locationRow{Location: dst})
 			hints := view.StripANSI(p.hintLine())
-			if !strings.Contains(hints, "enter focus target  c new session") {
-				t.Fatal("missing non-Session Target actions:", hints)
+			if !strings.Contains(hints, "enter focus location  c new session") {
+				t.Fatal("missing non-Session Location actions:", hints)
 			}
 			switch scenario {
 			case "now hosting agent":
@@ -377,6 +518,61 @@ func TestEnterNonSessionTarget(t *testing.T) {
 				t.Fatal("focus failure should stay in Locations with a diagnostic")
 			}
 		})
+	}
+}
+
+func TestPickerLocationActionRejectsReusedIDs(t *testing.T) {
+	loc := historyLocation("space", "tab")
+	for _, key := range []ev{{t: evEnter}, {t: evRune, r: 't'}, {t: evRune, r: 'R'}} {
+		p, m := historyPicker(t, []mux.Location{loc})
+		m.inv.Panes = []mux.Pane{{ID: "p1", Location: loc, Cmd: "sh"}}
+		initial := m.inv
+		p.applyLocations(&initial, nil)
+		p.chooseLocation(locationRow{Location: loc})
+		m.inv.Scope = "herdr-app:replacement"
+		if key.t == evEnter {
+			if p.handle(key) || m.focused.IsTarget() {
+				t.Fatalf("focused replacement Target: %+v", m.focused)
+			}
+		} else {
+			runPopupEvs(t, p, key, ev{t: evRune, r: '!'}, ev{t: evEnter})
+		}
+		if !p.locations.focused || !strings.Contains(p.notice, "changed") {
+			t.Fatalf("key=%+v: no scope diagnostic: %q", key, p.notice)
+		}
+	}
+}
+
+func TestPickerFocusRejectsInactiveAndSSHOwners(t *testing.T) {
+	for _, owner := range []string{"tmux", "peer"} {
+		loc := historyLocation("space", "tab")
+		loc.Instance = owner + "::server"
+		p, m := historyPicker(t, []mux.Location{loc})
+		p.Config.Mux = "herdr-app"
+		p.Config.Hosts = []config.Host{{Name: "peer", Transport: "ssh peer"}}
+		m.inv.Panes = []mux.Pane{{ID: "p1", Location: loc, Cmd: "sh"}}
+		p.applyLocations(&m.inv, nil)
+		p.chooseLocation(locationRow{Location: loc})
+		if p.locationEnterAction() != enterFocus || p.handle(ev{t: evEnter}) || m.focused.IsTarget() ||
+			!p.locations.focused || !strings.Contains(p.notice, map[string]string{"tmux": "inactive", "peer": "read-only"}[owner]) {
+			t.Fatalf("owner=%s: focused=%+v notice=%q", owner, m.focused, p.notice)
+		}
+	}
+}
+
+func TestPickerClosedLocationRenameStaysInHistory(t *testing.T) {
+	loc, other := historyLocation("work", "old"), historyLocation("other", "old")
+	p, m := historyPicker(t, nil, mux.LocationRecord{Location: loc, Agents: []string{"1"}}, mux.LocationRecord{Location: other})
+	p.chooseLocation(locationRow{Location: loc, closed: true})
+	runPopupEvs(t, p, ev{t: evRune, r: 'R'}, ev{t: evRune, r: '!'}, ev{t: evEnter})
+	parent := historyLocation("work", "")
+	p.chooseLocation(locationRow{Location: parent, closed: true})
+	runPopupEvs(t, p, ev{t: evRune, r: 'R'}, ev{t: evRune, r: '?'}, ev{t: evEnter})
+	records, err := mux.EditLocationHistory(m.inv.Scope, nil)
+	got := records[loc.Key()]
+	if err != nil || got.Session != "work?" || got.Window != "old!" || !slices.Equal(got.Agents, []string{"1"}) ||
+		records[other.Key()].Location != other || p.locations.selected.Session != "work?" || len(m.inv.Windows) != 0 {
+		t.Fatalf("rename crossed history: %+v err=%v notice=%q", records, err, p.notice)
 	}
 }
 
@@ -459,6 +655,66 @@ func TestLocationEnterRevealsFilteredSessions(t *testing.T) {
 	p.recompute()
 	if p.handle(ev{t: evEnter}) || p.committed != mFilter || p.query != "session" || p.summary.Sessions != 2 {
 		t.Fatal("Enter discarded a matching filter")
+	}
+}
+
+func TestLocationEnterRevealsTargetOverAXQL(t *testing.T) {
+	a, b := historyLocation("work", "a"), historyLocation("work", "b")
+	p := newAXQLFixture(t, []session.Session{
+		{Details: session.Details{ID: "one", Harness: "codex"}},
+		{Details: session.Details{ID: "two", Harness: "codex"}},
+	}, map[string]view.RowMeta{
+		"one": {Runtime: state.Runtime{State: state.Live}},
+		"two": {Runtime: state.Runtime{State: state.Live}},
+	}).picker
+	inv := mux.Inventory{Scope: "tmux:fixture",
+		Windows:      map[string]mux.LocationRecord{a.Key(): {Location: a}, b.Key(): {Location: b}},
+		LiveSessions: map[string]mux.Pane{"one": {Location: a}, "two": {Location: b}},
+	}
+	p.applyLocationsWithRecords(&inv, nil, inv.Windows, nil)
+	p.chooseLocation(locationRow{Location: a})
+	const query = "SELECT id FROM sessions WHERE id = 'two'"
+	p.axqlLastQuery, p.axqlLastSaved = query, "elsewhere"
+	driveAXQLEvs(t, p, ev{t: evRune, r: ';'}, ev{t: evCtrl, r: 'r'}, ev{t: evRune, r: 'a'})
+	locationKeys(p, "VH")
+	if !p.locations.focused || p.locations.selected.Location != a || !p.axqlFilter.active || !slices.Equal(testMatchIDs(p), []string{"two"}) {
+		t.Fatalf("expected Target A highlighted with only B's Session visible: %+v %v", p.locations.selected, testMatchIDs(p))
+	}
+	if p.handle(ev{t: evEsc}) || p.locations.focused || !p.axqlFilter.active || !p.marks["two"] {
+		t.Fatal("cancelling Location focus changed the query or marks")
+	}
+	locationKeys(p, "H")
+	if p.handle(ev{t: evEnter}) || p.locations.focused || p.axqlFilter.active || !slices.Equal(testMatchIDs(p), []string{"one"}) {
+		t.Fatalf("Location Enter left AXQL=%v, Sessions=%v", p.axqlFilter.active, testMatchIDs(p))
+	}
+	if p.locations.selected.Location != a || len(p.marks) != 0 || p.axqlLastQuery != query || p.axqlLastSaved != "elsewhere" {
+		t.Fatalf("lost Target or draft, or kept a hidden mark: %+v %q %q %v", p.locations.selected, p.axqlLastQuery, p.axqlLastSaved, p.marks)
+	}
+}
+
+func TestLocationEnterAXQLFocusAndHistory(t *testing.T) {
+	p := mousePicker(t, "stacked")
+	a := historyLocation("work", "a")
+	inv := mux.Inventory{Scope: "tmux:fixture",
+		Windows:      map[string]mux.LocationRecord{a.Key(): {Location: a, Agents: []string{"1", "2"}}},
+		LiveSessions: map[string]mux.Pane{"1": {Location: a}},
+	}
+	p.applyLocationsWithRecords(&inv, nil, inv.Windows, nil)
+	for _, row := range []locationRow{{}, {liveOnly: true}, {Location: a}} {
+		p.chooseLocation(row)
+		p.applyAXQLFilter("SELECT id FROM sessions WHERE id IN ('1', '3')", "", "", []string{"1", "3"})
+		p.marks["1"], p.marks["3"] = true, true
+		locationKeys(p, "H")
+		if p.handle(ev{t: evEnter}) || p.locations.focused || !p.marks["1"] {
+			t.Fatalf("%s: expected Sessions focus and visible mark", row.label())
+		}
+		if !row.IsTarget() {
+			if !p.axqlFilter.active || !p.marks["3"] || !slices.Equal(testMatchIDs(p), []string{"1", "3"}) {
+				t.Fatalf("%s: aggregate changed AXQL membership or marks", row.label())
+			}
+		} else if p.axqlFilter.active || p.marks["3"] || !slices.Equal(testMatchIDs(p), []string{"1", "2"}) {
+			t.Fatalf("expected live and historical members, got %v with marks %v", testMatchIDs(p), p.marks)
+		}
 	}
 }
 
@@ -696,6 +952,39 @@ func TestLocationsGroupCyclesOnMultiMux(t *testing.T) {
 	}
 }
 
+func TestLocationsClientGroupHostNamedMux(t *testing.T) {
+	local := mux.Location{Instance: "unqualified", SessionID: "s", Session: "local work", WindowID: "w", Window: "local tab"}
+	peer := mux.Location{Instance: "mux::tmux", SessionID: "p", Session: "remote work", WindowID: "t", Window: "peer tab"}
+	l := locationSidebar{
+		groupBy:  "mux",
+		muxNames: []string{"rex", "tmux"},
+		records: map[string]mux.LocationRecord{
+			local.Key(): {Location: local, Agents: []string{"one"}},
+		},
+		remoteRecords: map[string]RemoteLocation{
+			peer.Key(): {Host: "mux", LocationRecord: mux.LocationRecord{Location: peer}},
+		},
+		remoteLive: map[string]mux.Location{"mux/two": peer},
+	}
+	l.rebuild()
+	var titles []string
+	for i, row := range l.visible {
+		if row.sectionHeader == "" {
+			continue
+		}
+		text, _ := l.rowParts(i, 36, true)
+		titles = append(titles, view.StripANSI(text))
+		l.selectRow(row)
+		remote := row.label() == "mux"
+		if l.matches("one") == remote || l.matches("mux/two") != remote {
+			t.Fatalf("%q selected the wrong Sessions: %v", row.label(), l.agents)
+		}
+	}
+	if !slices.Contains(titles, "▾ mux") || !slices.Contains(titles, "▾ Unknown Client") {
+		t.Fatalf("expected distinct host and fallback headings, got %q", titles)
+	}
+}
+
 func TestDefaultLocationOnlyAppliesOnStartup(t *testing.T) {
 	for _, tc := range []struct {
 		name, setting    string
@@ -806,7 +1095,7 @@ func TestHerdrWorkspaceRowsAndRememberedTab(t *testing.T) {
 	if len(p.matches) != 1 || session.Key(p.Sessions[p.matches[0]]) != "1" {
 		t.Fatal("tab did not filter to the placed session")
 	}
-	targets, ok := p.resumeLocations([]session.Session{p.Sessions[p.matches[0]]})
+	targets, ok := p.resumeLocations([]session.Session{p.Sessions[p.matches[0]]}, true)
 	if !ok || targets["1"] != tab {
 		t.Fatalf("resume target = %+v, %v", targets, ok)
 	}
@@ -854,7 +1143,7 @@ func TestLocationChoiceMarksCurrentWaitingWindow(t *testing.T) {
 	p.recompute()
 	p.sc.events <- ev{t: evEnter}
 	rows := []locationRow{{Location: current}, {Location: other}}
-	if chosen, ok := p.chooseLocationFrom("Move to target", rows, false); !ok || chosen.Location != current {
+	if chosen, ok := p.chooseLocationFrom("Move to Location", rows, false); !ok || chosen.Location != current {
 		t.Fatal("marked destination was not selectable")
 	}
 	frame := view.StripANSI(strings.Join(p.sc.lastFrame, "\n"))
@@ -1074,7 +1363,7 @@ func TestMuxHeaderCountsLiveOwnersWhileBrowsingHistory(t *testing.T) {
 	}
 	l.muxNames = nil
 	p.hostMux = "herdr"
-	if header := view.StripANSI(p.navbar()); strings.Contains(header, "tmux +") || !strings.Contains(header, "Mux: tmux") {
+	if header := view.StripANSI(p.navbar()); strings.Contains(header, "tmux +") || !strings.Contains(header, "Client: tmux") {
 		t.Errorf("only tmux is active: %q", header)
 	}
 	p.sc.events <- ev{t: evEsc}
@@ -1123,10 +1412,10 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 		t.Errorf("frame still shows redundant spelled-out mux list:\n%s", frame)
 	}
 
-	// Focus Locations: X mux:all hint is visible right in the Locations hint bar.
+	// Focus Locations: X Client:all hint is visible right in the Locations hint bar.
 	p.locations.focused = true
-	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "X mux:all") {
-		t.Fatalf("Locations hint missing X mux:all: %q", hint)
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "X Client:all") {
+		t.Fatalf("Locations hint missing X Client:all: %q", hint)
 	}
 
 	// Press X in Locations: cycles all -> herdr-app.
@@ -1143,8 +1432,8 @@ func TestCycleMuxFilterInLocationsAndSessions(t *testing.T) {
 			t.Fatalf("unexpected non-herdr-app location visible: %+v", r)
 		}
 	}
-	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "X mux:herdr-app") {
-		t.Fatalf("Locations hint missing X mux:herdr-app: %q", hint)
+	if hint := view.StripANSI(p.hintLine()); !strings.Contains(hint, "X Client:herdr-app") {
+		t.Fatalf("Locations hint missing X Client:herdr-app: %q", hint)
 	}
 
 	// Unfocus Locations (Sessions focus) and press X: cycles herdr-app -> tmux.

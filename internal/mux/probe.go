@@ -44,6 +44,10 @@ func (p *probeCache) get(fn func() (bool, string)) (bool, string) {
 // multiplexers (putting the detected host mux first as the default target)
 // plus any discovered external ax-mux-* plugins.
 func ExpandAutoMuxes(names []string) []string {
+	return expandAutoMuxesForConfig(names, nil)
+}
+
+func expandAutoMuxesForConfig(names []string, cfg *config.Config) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(n string) {
@@ -63,27 +67,32 @@ func ExpandAutoMuxes(names []string) []string {
 			if host := DetectedName(); host != "" && host != "none" {
 				add(host)
 			}
-			for _, b := range []string{"tmux", "herdr", "herdr-app", "zellij", "tern"} {
+			for _, b := range []string{"tmux", "herdr", "herdr-app", "zellij", "tern", "rex"} {
 				add(b)
 			}
-			for _, name := range configuredMuxAdapterNames() {
+			for _, name := range enabledMuxAdapterNames(cfg) {
 				add(name)
 			}
 		default:
-			add(EffectiveName(raw))
+			add(effectiveNameForConfig(raw, runtime.GOOS, cfg))
 		}
 	}
 	return out
 }
 
-func configuredMuxAdapterNames() []string {
-	extAdaptersMu.RLock()
-	set := extAdaptersSet
-	list := extAdaptersList
-	extAdaptersMu.RUnlock()
-	if !set {
-		if cfg, err := config.Load(); err == nil {
-			list = cfg.Adapters
+func enabledMuxAdapterNames(cfg *config.Config) []string {
+	var list []config.Adapter
+	if cfg != nil {
+		list = cfg.Adapters
+	} else {
+		extAdaptersMu.RLock()
+		set := extAdaptersSet
+		list = extAdaptersList
+		extAdaptersMu.RUnlock()
+		if !set {
+			if loaded, err := config.Load(); err == nil {
+				list = loaded.Adapters
+			}
 		}
 	}
 	var out []string
@@ -136,6 +145,8 @@ func BackendName(m Multiplexer, cfg config.Config) string {
 		return "zellij"
 	case ternMux, *probedTern:
 		return "tern"
+	case rexMux:
+		return "rex"
 	case *externalMux:
 		return backend.adapter.Name
 	case none:
@@ -155,24 +166,27 @@ func ProbeForInventory(m Multiplexer, cfg config.Config) Multiplexer {
 		return m
 	}
 	switch m.(type) {
+	case rexMux:
+		// An unavailable caller is not permission to select another mux.
+		return m
 	case tmux, zellij, herdr, desktop, ternMux:
 	default:
 		return m
 	}
-	if len(cfg.Muxes) > 0 || strings.TrimSpace(cfg.Mux) != "" {
-		if p := probeBackend(EffectiveMuxName(cfg)); p.Active() {
+	if name := strings.TrimSpace(cfg.Mux); len(cfg.Muxes) > 0 || name != "" && name != "auto" {
+		if p := probeBackendForConfig(EffectiveMuxName(cfg), &cfg); p.Active() {
 			return p
 		}
 		return m
 	}
-	comp := NewComposite(ExpandAutoMuxes([]string{"all"}))
+	comp := newCompositeForConfig(expandAutoMuxesForConfig([]string{"all"}, &cfg), &cfg)
 	if c, ok := comp.(*compositeMux); ok {
 		active := c.ActiveMembers()
 		switch len(active) {
 		case 0:
 			return m
 		case 1:
-			return probeBackend(active[0])
+			return probeBackendForConfig(active[0], &cfg)
 		default:
 			return c
 		}
@@ -198,7 +212,7 @@ func EnsureForLaunch(m Multiplexer, cfg config.Config) Multiplexer {
 	if probed != nil && probed.Active() {
 		return probed
 	}
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || BackendName(probed, cfg) == "rex" {
 		return probed
 	}
 	tmuxAllowed := false
@@ -243,8 +257,18 @@ func isNoTmuxServerErr(err error) bool {
 		(strings.Contains(msg, "error connecting to ") && strings.Contains(msg, "No such file or directory"))
 }
 
-func (b *bootstrapTmux) Inventory() (Inventory, error) {
-	inv, err := b.tmux.Inventory()
+func (b *bootstrapTmux) Inventory() (Inventory, error) { return managedInventory(b) }
+
+func (b *bootstrapTmux) nativeInventory() (Inventory, error) {
+	inv, err := b.tmux.nativeInventory()
+	if err != nil && isNoTmuxServerErr(err) {
+		return Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}, nil
+	}
+	return inv, err
+}
+
+func (b *bootstrapTmux) nativeInventoryWithConfig(cfg config.Config) (Inventory, error) {
+	inv, err := b.tmux.nativeInventoryWithConfig(cfg)
 	if err != nil && isNoTmuxServerErr(err) {
 		return Inventory{Scope: locationScope("tmux"), Windows: map[string]LocationRecord{}}, nil
 	}
@@ -263,6 +287,10 @@ func (b *bootstrapTmux) Panes() []Pane {
 // running local servers are discovered
 // even when ax was launched from a different terminal or outside the mux.
 func probeBackend(name string) Multiplexer {
+	return probeBackendForConfig(name, nil)
+}
+
+func probeBackendForConfig(name string, cfg *config.Config) Multiplexer {
 	switch name {
 	case "tmux":
 		return &probedTmux{}
@@ -279,7 +307,7 @@ func probeBackend(name string) Multiplexer {
 		}
 		return &probedTern{}
 	default:
-		return New(name)
+		return newMux(name, cfg)
 	}
 }
 
@@ -298,12 +326,13 @@ func (p *probedTmux) Active() bool {
 		return true
 	}
 	ok, _ := p.cache.get(func() (bool, string) {
-		if _, err := exec.LookPath("tmux"); err != nil {
+		bin, err := tmuxExecutable()
+		if err != nil {
 			return false, ""
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 		defer cancel()
-		err := exec.CommandContext(ctx, "tmux", "list-sessions", "-F", "#{session_id}").Run()
+		err = exec.CommandContext(ctx, bin, "-N", "list-sessions", "-F", "#{session_id}").Run()
 		return err == nil, ""
 	})
 	return ok
@@ -357,10 +386,11 @@ func (p *probedHerdr) Active() bool {
 	return h.socket != "" && (h.Active() || probeUnixSocket(h.socket))
 }
 
-func (p *probedHerdr) HasWindows() bool              { return true }
-func (p *probedHerdr) Panes() []Pane                 { return p.resolve().Panes() }
-func (p *probedHerdr) Inventory() (Inventory, error) { return p.resolve().Inventory() }
-func (p *probedHerdr) Focus(window string) error     { return p.resolve().Focus(window) }
+func (p *probedHerdr) HasWindows() bool                    { return true }
+func (p *probedHerdr) Panes() []Pane                       { return p.resolve().Panes() }
+func (p *probedHerdr) Inventory() (Inventory, error)       { return p.resolve().Inventory() }
+func (p *probedHerdr) nativeInventory() (Inventory, error) { return p.resolve().nativeInventory() }
+func (p *probedHerdr) Focus(window string) error           { return p.resolve().Focus(window) }
 func (p *probedHerdr) Send(id, text string, enter bool) error {
 	return p.resolve().Send(id, text, enter)
 }
@@ -516,19 +546,7 @@ var zellijListProbe = func(ctx context.Context) (string, error) {
 }
 
 func parseLiveZellijSessions(raw string) []string {
-	var sessions []string
-	for _, line := range strings.Split(raw, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		i := strings.LastIndex(line, " [Created ")
-		if i <= 0 {
-			continue
-		}
-		if !strings.Contains(line[i:], "EXITED") {
-			sessions = append(sessions, line[:i])
-		}
-	}
+	sessions, _ := parseZellijSessions(raw, false)
 	return sessions
 }
 

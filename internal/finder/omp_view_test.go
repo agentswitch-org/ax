@@ -41,7 +41,13 @@ func TestJournalViewFollowsTargetWithoutBinding(t *testing.T) {
 		native := rows[1].ID
 		u := HostUpdate{Config: cfg, Sessions: rows, Inventory: inv, locationRevision: p.locations.revision,
 			OMPViews: service.OMPViews{id: {NativeID: native, Working: working}}}
-		u.buildRows(loc)
+		c := service.Catalog{Sessions: rows, Inventory: inv, Locators: loc, OMPViews: u.OMPViews}
+		for range 2 {
+			u.buildRows(c, false)
+			if len(u.Sessions) != 1 || u.Sessions[0].ID != id || !u.Sessions[0].ObservedOnly || len(c.Sessions) != 2 || c.Sessions[0].ObservedOnly || c.Sessions[1].ID != native {
+				t.Fatalf("projecting a saved row changed native discovery: %+v, %+v", u.Sessions, c.Sessions)
+			}
+		}
 		u = u.WithRestorePlan(RestoreSummary{Items: []RestoreItem{{SessionID: id}, {SessionID: "stopped"}}})
 		if len(u.RestorePlan.Items) != 1 || u.RestorePlan.Items[0].SessionID != "stopped" || loc[id] != "" || loc[native] != pane.Locator || len(inv.Windows[target.Key()].Panes) != 0 {
 			t.Fatalf("display match changed restore evidence: %+v %+v %+v", u.RestorePlan, loc, inv.Windows)
@@ -57,6 +63,11 @@ func TestJournalViewFollowsTargetWithoutBinding(t *testing.T) {
 			}
 			p.applyHostUpdate(HostUpdate{Config: cfg})
 		}
+		peer := session.Session{Host: "peer", Details: saved.Details}
+		p.applyHostUpdate(HostUpdate{Config: cfg, Sessions: []session.Session{peer}})
+		if p.OMPViews[id].NativeID != native || p.Meta[session.Key(peer)].State == state.Live || len(p.Sessions) != 2 || !slices.Equal(testMatchIDs(p), []string{id}) {
+			t.Fatalf("peer refresh lost or exported the observed identity: %+v %+v", p.OMPViews, p.Sessions)
+		}
 	}
 	observe(before, true)
 	observe(after, false)
@@ -68,6 +79,9 @@ func TestJournalViewFollowsTargetWithoutBinding(t *testing.T) {
 	// The transport still exists but can no longer prove the writer.
 	if !p.refreshLocations() || len(p.matches) != 1 || !adopt.IsNativeID(p.Sessions[p.matches[0]].ID) || p.Meta[id].State == state.Live || len(p.OMPViews) != 0 {
 		t.Fatalf("lost owner kept projection: %+v %+v", p.Sessions, p.Meta)
+	}
+	if row, ok := sessionByKey(id, p.Sessions); !ok || row.ObservedOnly {
+		t.Fatalf("stale journal pin after refresh: %+v", row)
 	}
 	mx.inv.Panes[0].Cmd = "zsh"
 	mx.inv.Panes = append(mx.inv.Panes, mux.Pane{ID: "9", Agent: "omp", Location: before, Locator: "9", Dead: true})

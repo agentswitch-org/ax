@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -59,8 +60,7 @@ type Spec struct {
 // Calls are serialized over a single pipe pair with per-call context deadlines,
 // stderr forwarded to axlog, and automatic recovery if the helper exits.
 type Client struct {
-	spec Spec
-
+	spec       Spec
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
@@ -69,22 +69,23 @@ type Client struct {
 	lastFailed time.Time
 	described  bool
 	desc       DescribeResponse
+	retired    bool
+}
+
+func (spec Spec) clone() Spec {
+	spec.Exec = slices.Clone(spec.Exec)
+	spec.Env = maps.Clone(spec.Env)
+	return spec
 }
 
 func NewClient(spec Spec) *Client {
 	if spec.Timeout <= 0 {
 		spec.Timeout = defaultCallTimeout
 	}
-	return &Client{spec: spec}
+	return &Client{spec: spec.clone()}
 }
 
-func (c *Client) Spec() Spec { return c.spec }
-
-func (c *Client) HasCapability(cap Capability) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.described && slices.Contains(c.desc.Capabilities, cap)
-}
+func (c *Client) Spec() Spec { return c.spec.clone() }
 
 func (c *Client) Describe(ctx context.Context) (DescribeResponse, error) {
 	c.mu.Lock()
@@ -103,18 +104,14 @@ func (c *Client) Describe(ctx context.Context) (DescribeResponse, error) {
 		return DescribeResponse{}, fmt.Errorf("adapter %q protocol version %d unsupported (want %d)", c.spec.Name, resp.ProtocolVersion, ProtocolVersion)
 	}
 	c.mu.Lock()
-	c.described = true
-	c.desc = resp
+	c.described, c.desc = true, resp
 	c.mu.Unlock()
 	return resp, nil
 }
 
 func (c *Client) Probe(ctx context.Context) (ProbeResponse, error) {
 	var resp ProbeResponse
-	if err := c.Call(ctx, MethodProbe, map[string]any{}, &resp); err != nil {
-		return ProbeResponse{}, err
-	}
-	return resp, nil
+	return resp, c.Call(ctx, MethodProbe, map[string]any{}, &resp)
 }
 
 func (c *Client) Call(ctx context.Context, method string, params, out any) error {
@@ -127,19 +124,21 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 		defer cancel()
 	}
 
+	// A mux may hold a client past eviction. Rejoin the pool rather than
+	// starting a helper that CloseAll can no longer reach.
 	c.mu.Lock()
+	for c.retired {
+		c.mu.Unlock()
+		c = GetClient(c.spec)
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
 
 	if err := c.ensureStartedLocked(); err != nil {
 		return err
 	}
 	id := c.nextID.Add(1)
-	payload, err := json.Marshal(rpcRequest{
-		JSONRPC: "2.0",
-		ID:      id,
-		Method:  method,
-		Params:  params,
-	})
+	payload, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
 	if err != nil {
 		return err
 	}
@@ -150,8 +149,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 		err  error
 	}
 	done := make(chan callResult, 1)
-	stdin := c.stdin
-	stdout := c.stdout
+	stdin, stdout := c.stdin, c.stdout
 	go func() {
 		if _, err := stdin.Write(payload); err != nil {
 			done <- callResult{err: err}
@@ -163,8 +161,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 				done <- callResult{err: err}
 				return
 			}
-			line = strings.TrimSpace(line)
-			if line == "" {
+			if line = strings.TrimSpace(line); line == "" {
 				continue
 			}
 			var resp rpcResponse
@@ -172,11 +169,10 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 				done <- callResult{err: fmt.Errorf("invalid adapter JSON: %w", err)}
 				return
 			}
-			if resp.ID != id {
-				continue
+			if resp.ID == id {
+				done <- callResult{resp: resp}
+				return
 			}
-			done <- callResult{resp: resp}
-			return
 		}
 	}()
 
@@ -250,9 +246,7 @@ func (c *Client) ensureStartedLocked() error {
 			axlog.Printf("adapter[%s]: %s", name, sc.Text())
 		}
 	}()
-	c.cmd = cmd
-	c.stdin = stdin
-	c.stdout = bufio.NewReaderSize(stdout, 64*1024)
+	c.cmd, c.stdin, c.stdout = cmd, stdin, bufio.NewReaderSize(stdout, 64*1024)
 	return nil
 }
 
@@ -288,43 +282,59 @@ func readBoundedLine(r *bufio.Reader, limit int) (string, error) {
 	}
 }
 
-// Pool caches active Client instances keyed by adapter name + exec signature so
-// picker refreshes reuse warm subprocesses without spawning per tick.
+// Bound warm helpers across config reloads. A small most-recent-first list
+// lets us compare specs directly without serializing argv or environment keys.
+const maxPooledClients = 16
+
 var pool struct {
 	mu      sync.Mutex
-	clients map[string]*Client
+	clients []*Client
 }
 
-// GetClient returns a cached Client for spec, recreating it if spec.Exec changed.
+// GetClient reuses only an identical spec, never evicting by name.
 func GetClient(spec Spec) *Client {
-	key := spec.Name + "\x00" + strings.Join(spec.Exec, "\x00")
+	if spec.Timeout <= 0 {
+		spec.Timeout = defaultCallTimeout
+	}
 	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	if pool.clients == nil {
-		pool.clients = map[string]*Client{}
-	}
-	if c, ok := pool.clients[key]; ok {
-		return c
-	}
-	// Close any older client registered under the same name with different exec.
-	prefix := spec.Name + "\x00"
-	for oldKey, oldClient := range pool.clients {
-		if strings.HasPrefix(oldKey, prefix) {
-			_ = oldClient.Close()
-			delete(pool.clients, oldKey)
+	for i, c := range pool.clients {
+		if c.spec.Name == spec.Name && c.spec.Timeout == spec.Timeout &&
+			slices.Equal(c.spec.Exec, spec.Exec) && maps.Equal(c.spec.Env, spec.Env) {
+			copy(pool.clients[1:i+1], pool.clients[:i])
+			pool.clients[0] = c
+			pool.mu.Unlock()
+			return c
 		}
 	}
 	c := NewClient(spec)
-	pool.clients[key] = c
+	var old *Client
+	if len(pool.clients) == maxPooledClients {
+		old = pool.clients[maxPooledClients-1]
+		pool.clients = pool.clients[:maxPooledClients-1]
+	}
+	pool.clients = slices.Insert(pool.clients, 0, c)
+	pool.mu.Unlock()
+	if old != nil {
+		old.retire()
+	}
 	return c
+}
+
+// Wait for any in-flight RPC without holding the pool lock.
+func (c *Client) retire() {
+	c.mu.Lock()
+	c.retired = true
+	c.killLocked()
+	c.mu.Unlock()
 }
 
 // CloseAll terminates all pooled external adapter helper processes.
 func CloseAll() {
 	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	for k, c := range pool.clients {
-		_ = c.Close()
-		delete(pool.clients, k)
+	clients := pool.clients
+	pool.clients = nil
+	pool.mu.Unlock()
+	for _, c := range clients {
+		c.retire()
 	}
 }

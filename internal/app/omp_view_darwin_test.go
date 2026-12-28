@@ -19,6 +19,9 @@ import (
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/muxkeys"
+	"github.com/agentswitch-org/ax/internal/rexcli"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/agentswitch-org/ax/internal/wire"
@@ -32,6 +35,11 @@ func TestRestoredTernPickerAndList(t *testing.T) {
 	case "writer":
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		return
+	case "rex-picker":
+		m := mux.NewForConfig(loadConfig())
+		defer muxkeys.RestoreRexOrigin()
+		App{mux: m, find: finder.New(m, false)}.Pick()
+		return
 	case "picker":
 		m := mux.New("tern")
 		App{mux: m, find: finder.New(m, false)}.Pick()
@@ -42,6 +50,12 @@ func TestRestoredTernPickerAndList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	var rex string
+	if os.Getenv("AX_TEST_REX") == "1" {
+		var err error
+		rex, err = rexcli.LookPath()
+		must(err)
 	}
 	root, err := os.MkdirTemp("/private/tmp", "ax-picker-")
 	must(err)
@@ -69,9 +83,10 @@ case "$1" in
   ls) printf '{"sessions":[{"id":1,"name":"Project","tabs":[{"id":2,"name":"Review","blocks":[{"id":3,"live":true,"cwd":"%s"}]}]}],"detached":[]}\n' "$HOME";;
   process) printf '{"pane":3,"group":%s,"foreground":{"pid":%s}}\n' "$FG" "$FG";;
   inspect) working=true; [ ! -f "$HOME/idle" ] || working=false
-    printf '{"panes":[{"pane":3,"working":%s,"omp_session_file":"%s"}]}\n' "$working" "$REPORT";;
-  focus) [ "$5" = 3 ]; echo 3 > "$HOME/focused"; echo '{"block":3}';;
-  *) exit 1;;
+    [ ! -f "$HOME/switched" ] || REPORT="$REPORT.switched"
+    printf '{"clients":[],"panes":[{"pane":3,"working":%s,"omp_session_file":"%s"}]}\n' "$working" "$REPORT";;
+  focus) [ "$5" = 3 ]; echo 3 >> "$HOME/focused"; echo '{"block":3}';;
+  *) echo "$1" >> "$HOME/unexpected"; exit 1;;
 esac
 `), 0700))
 	const id = "30000000-0000-4000-8000-000000000021"
@@ -111,7 +126,7 @@ esac
 			t.Fatalf("duplicate or missing Session: %s", out)
 		}
 		s := rep.Sessions[0]
-		if s.ID != id || s.Name != "Saved worker" || s.Model != "fixture-model" || s.State != state.Live || s.Activity != activity || !s.Last.Equal(at) || !adopt.IsNativeID(s.ViewPaneID) {
+		if s.ID != id || s.Name != "Saved worker" || s.Model != "fixture-model" || s.State != state.Live || s.Activity != activity || !s.Last.Equal(at) || !adopt.IsNativeID(s.ViewPaneID) || !s.ObservedOnly || len(s.LocationKeys) != 0 {
 			t.Fatalf("wrong Session evidence: %s", out)
 		}
 		if !slices.ContainsFunc(rep.Locations, func(l wire.Location) bool { return l.WindowID == "2" && slices.Equal(l.Agents, []string{id}) }) {
@@ -119,6 +134,16 @@ esac
 		}
 	}
 	check(state.Working)
+	t.Run("attach", func(t *testing.T) {
+		expectExit(t, 1)
+		out := captureStderr(t, func() { a.Attach([]string{id}) })
+		if !strings.Contains(out, "original terminal") || !strings.Contains(out, "ax list --all --json") {
+			t.Fatalf("missing observed-only recovery: %s", out)
+		}
+		if _, err := os.Stat(filepath.Join(root, "focused")); !os.IsNotExist(err) {
+			t.Fatal("attach treated an observation as a focus route")
+		}
+	})
 	v := a.loadPickView()
 	if len(v.Sessions) != 1 || v.Sessions[0].ID != id || v.Sessions[0].LivePane != "" || v.Sessions[0].File != file || v.OriginKey() != id || v.Meta[id].LocationPath != "Project / Review" || v.Meta[id].Activity != state.Working {
 		t.Fatalf("picker: %+v %+v", v.Sessions, v.Meta)
@@ -168,8 +193,14 @@ esac
 	_, err = os.Stat(filepath.Join(root, "focused"))
 	must(err)
 	check(state.Idle)
+	if rex != "" {
+		t.Run("RexObserver", func(t *testing.T) {
+			testRexObserver(t, rex, exe, run, root, id, f)
+		})
+	}
 	t.Setenv("REPORT", file+".replaced")
-	if err := a.focusObservedOMP(v.Config, v.Sessions[0], v.OMPViews[id].NativeID); err == nil {
+	batch := service.OpenBatch{Config: v.Config, Mux: a.mux, Sessions: v.Sessions, Observed: v.OMPViews, Focus: true}
+	if _, err := batch.Visit(t.Context(), v.Sessions[0]); err == nil {
 		t.Fatal("stale journal authorized a visit")
 	}
 	v = a.loadPickView()

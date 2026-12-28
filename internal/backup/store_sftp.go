@@ -62,12 +62,8 @@ type sftpTransport interface {
 // so users automatically inherit ~/.ssh/config, ProxyJump, ssh-agent, and keys
 // while getting zero-shell-injection random-access SSH_FXP_READ for .axbak ZIPs.
 type sftpStore struct {
-	location string
-	host     string
-	user     string
-	port     string
-	dir      string
-	dial     func(ctx context.Context) (sftpTransport, error)
+	location, host, user, port, dir string
+	dial                            func(ctx context.Context) (sftpTransport, error)
 }
 
 func newSFTPStore(u *url.URL) (*sftpStore, error) {
@@ -91,24 +87,13 @@ func newSFTPStore(u *url.URL) (*sftpStore, error) {
 			return nil, fmt.Errorf("invalid sftp port %q", port)
 		}
 	}
-	dir := path.Clean(u.Path)
-	st := &sftpStore{
-		location: u.String(),
-		host:     host,
-		user:     user,
-		port:     port,
-		dir:      dir,
-	}
+	st := &sftpStore{location: u.String(), host: host, user: user, port: port, dir: path.Clean(u.Path)}
 	st.dial = st.dialSSH
 	return st, nil
 }
 
 func newSFTPStoreWithDialer(location, dir string, dial func(ctx context.Context) (sftpTransport, error)) *sftpStore {
-	return &sftpStore{
-		location: location,
-		dir:      path.Clean(dir),
-		dial:     dial,
-	}
+	return &sftpStore{location: location, dir: path.Clean(dir), dial: dial}
 }
 
 type sshSubprocTransport struct {
@@ -187,13 +172,19 @@ func (s *sftpStore) List(ctx context.Context) ([]ObjectInfo, error) {
 	}
 	defer c.Close()
 
-	var out []ObjectInfo
 	entries, err := c.readDir(s.dir)
 	if err != nil {
 		if errors.Is(err, errSFTPNoSuchFile) {
 			return nil, nil
 		}
 		return nil, err
+	}
+	baseURI := strings.TrimRight(s.location, "/") + "/"
+	var out []ObjectInfo
+	add := func(rel string, e sftpEntry) {
+		if !e.isDir && strings.HasSuffix(strings.ToLower(e.name), ArchiveExt) {
+			out = append(out, ObjectInfo{Name: rel, URI: baseURI + rel, Size: e.size, ModTime: e.modTime})
+		}
 	}
 	for _, e := range entries {
 		if e.name == "." || e.name == ".." {
@@ -202,31 +193,17 @@ func (s *sftpStore) List(ctx context.Context) ([]ObjectInfo, error) {
 		if e.isDir {
 			sub, err := c.readDir(s.dir + "/" + e.name)
 			if err != nil {
-				continue
-			}
-			for _, se := range sub {
-				if se.isDir || !strings.HasSuffix(strings.ToLower(se.name), ArchiveExt) {
+				if errors.Is(err, errSFTPNoSuchFile) {
 					continue
 				}
-				rel := e.name + "/" + se.name
-				out = append(out, ObjectInfo{
-					Name:    rel,
-					URI:     strings.TrimRight(s.location, "/") + "/" + rel,
-					Size:    se.size,
-					ModTime: se.modTime,
-				})
+				return nil, err
+			}
+			for _, se := range sub {
+				add(e.name+"/"+se.name, se)
 			}
 			continue
 		}
-		if !strings.HasSuffix(strings.ToLower(e.name), ArchiveExt) {
-			continue
-		}
-		out = append(out, ObjectInfo{
-			Name:    e.name,
-			URI:     strings.TrimRight(s.location, "/") + "/" + e.name,
-			Size:    e.size,
-			ModTime: e.modTime,
-		})
+		add(e.name, e)
 	}
 	sortObjectsNewestFirst(out)
 	return out, nil
@@ -238,7 +215,6 @@ func (s *sftpStore) Stat(ctx context.Context, name string) (ObjectInfo, error) {
 		return ObjectInfo{}, err
 	}
 	defer c.Close()
-
 	rp, err := s.remotePath(name)
 	if err != nil {
 		return ObjectInfo{}, err
@@ -247,12 +223,7 @@ func (s *sftpStore) Stat(ctx context.Context, name string) (ObjectInfo, error) {
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	return ObjectInfo{
-		Name:    name,
-		URI:     strings.TrimRight(s.location, "/") + "/" + name,
-		Size:    attrs.size,
-		ModTime: attrs.modTime,
-	}, nil
+	return ObjectInfo{Name: name, URI: strings.TrimRight(s.location, "/") + "/" + name, Size: attrs.size, ModTime: attrs.modTime}, nil
 }
 
 func (s *sftpStore) OpenReaderAt(ctx context.Context, name string) (ReaderAtCloser, int64, error) {
@@ -260,22 +231,25 @@ func (s *sftpStore) OpenReaderAt(ctx context.Context, name string) (ReaderAtClos
 	if err != nil {
 		return nil, 0, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = c.Close()
+		}
+	}()
 	rp, err := s.remotePath(name)
 	if err != nil {
-		_ = c.Close()
 		return nil, 0, err
 	}
 	attrs, err := c.stat(rp)
 	if err != nil {
-		_ = c.Close()
 		return nil, 0, err
 	}
 	handle, err := c.open(rp, sftpFlagRead)
 	if err != nil {
-		_ = c.Close()
 		return nil, 0, err
 	}
-
+	ok = true
 	var mu sync.Mutex
 	ra := newRangeBlockReader(attrs.size, 64<<10, func(start, end int64) ([]byte, error) {
 		mu.Lock()
@@ -295,7 +269,6 @@ func (s *sftpStore) Put(ctx context.Context, name string, r io.Reader) (int64, e
 		return 0, err
 	}
 	defer c.Close()
-
 	rp, err := s.remotePath(name)
 	if err != nil {
 		return 0, err
@@ -303,21 +276,26 @@ func (s *sftpStore) Put(ctx context.Context, name string, r io.Reader) (int64, e
 	if err := c.mkdirAll(path.Dir(rp)); err != nil {
 		return 0, err
 	}
-
 	tmpPath := path.Join(path.Dir(rp), ".axbak-tmp-"+NewBackupID())
 	handle, err := c.open(tmpPath, sftpFlagWrite|sftpFlagCreate|sftpFlagTrunc)
 	if err != nil {
 		return 0, fmt.Errorf("sftp open %s: %w", tmpPath, err)
 	}
-
+	handleOpen, cleanupTmp := true, true
+	defer func() {
+		if handleOpen {
+			_ = c.closeHandle(handle)
+		}
+		if cleanupTmp {
+			_ = c.remove(tmpPath)
+		}
+	}()
 	buf := make([]byte, 32<<10)
 	var offset uint64
 	for {
 		n, readErr := r.Read(buf)
 		if n > 0 {
 			if err := c.write(handle, offset, buf[:n]); err != nil {
-				_ = c.closeHandle(handle)
-				_ = c.remove(tmpPath)
 				return int64(offset), err
 			}
 			offset += uint64(n)
@@ -326,19 +304,17 @@ func (s *sftpStore) Put(ctx context.Context, name string, r io.Reader) (int64, e
 			break
 		}
 		if readErr != nil {
-			_ = c.closeHandle(handle)
-			_ = c.remove(tmpPath)
 			return int64(offset), readErr
 		}
 	}
+	handleOpen = false
 	if err := c.closeHandle(handle); err != nil {
-		_ = c.remove(tmpPath)
 		return int64(offset), err
 	}
 	if err := c.rename(tmpPath, rp); err != nil {
-		_ = c.remove(tmpPath)
 		return int64(offset), fmt.Errorf("sftp rename %s -> %s: %w", tmpPath, rp, err)
 	}
+	cleanupTmp = false
 	return int64(offset), nil
 }
 
@@ -366,16 +342,15 @@ func (c *sftpClient) id() uint32 {
 }
 
 func (c *sftpClient) sendPacket(pktType byte, payload []byte) error {
-	hdr := make([]byte, 5)
+	var hdr [5]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(1+len(payload)))
 	hdr[4] = pktType
-	if _, err := c.tr.Write(hdr); err != nil {
+	if _, err := c.tr.Write(hdr[:]); err != nil {
 		return err
 	}
 	if len(payload) > 0 {
-		if _, err := c.tr.Write(payload); err != nil {
-			return err
-		}
+		_, err := c.tr.Write(payload)
+		return err
 	}
 	return nil
 }
@@ -399,6 +374,67 @@ func (c *sftpClient) recvPacket() (byte, []byte, error) {
 	return body[0], body[1:], nil
 }
 
+func (c *sftpClient) call(pktType byte, payload []byte) (byte, []byte, error) {
+	buf := append(appendU32(make([]byte, 0, 4+len(payload)), c.id()), payload...)
+	if err := c.sendPacket(pktType, buf); err != nil {
+		return 0, nil, err
+	}
+	return c.recvPacket()
+}
+
+func (c *sftpClient) callStatus(pktType byte, op string, payload []byte) error {
+	typ, body, err := c.call(pktType, payload)
+	if err != nil {
+		return err
+	}
+	if typ != sftpStatus {
+		if op != "" {
+			return fmt.Errorf("sftp %s: unexpected packet %d", op, typ)
+		}
+		return fmt.Errorf("expected SFTP status, got %d", typ)
+	}
+	return sftpStatusErr(body)
+}
+
+func (c *sftpClient) callPayload(pktType, wantType byte, op string, payload []byte, eofErr error) ([]byte, error) {
+	typ, body, err := c.call(pktType, payload)
+	if err != nil {
+		// A dropped transport is a truncated response, even between packets.
+		// Only a decoded SSH_FX_EOF may signal a completed listing.
+		if errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	if typ == sftpStatus {
+		if eofErr != nil {
+			code, msg, err := parseSFTPStatus(body)
+			if err != nil {
+				return nil, err
+			}
+			if code == sftpFXEOF {
+				return nil, eofErr
+			}
+			return nil, fmt.Errorf("sftp %s status %d: %s", op, code, msg)
+		}
+		return nil, sftpStatusErr(body)
+	}
+	if typ != wantType {
+		return nil, fmt.Errorf("sftp %s: unexpected packet %d", op, typ)
+	}
+	_, rest, err := readU32(body)
+	return rest, err
+}
+
+func (c *sftpClient) openHandle(pktType byte, op string, payload []byte) (string, error) {
+	rest, err := c.callPayload(pktType, sftpHandle, op, payload, nil)
+	if err != nil {
+		return "", err
+	}
+	h, _, err := readStr(rest)
+	return h, err
+}
+
 func (c *sftpClient) handshake() error {
 	var p [4]byte
 	binary.BigEndian.PutUint32(p[:], 3)
@@ -420,14 +456,8 @@ func (c *sftpClient) handshake() error {
 
 func appendU32(b []byte, v uint32) []byte { return binary.BigEndian.AppendUint32(b, v) }
 func appendU64(b []byte, v uint64) []byte { return binary.BigEndian.AppendUint64(b, v) }
-func appendStr(b []byte, s string) []byte {
-	b = appendU32(b, uint32(len(s)))
-	return append(b, s...)
-}
-func appendBytes(b, data []byte) []byte {
-	b = appendU32(b, uint32(len(data)))
-	return append(b, data...)
-}
+func appendStr(b []byte, s string) []byte { return append(appendU32(b, uint32(len(s))), s...) }
+func appendBytes(b, data []byte) []byte   { return append(appendU32(b, uint32(len(data))), data...) }
 
 func readU32(b []byte) (uint32, []byte, error) {
 	if len(b) < 4 {
@@ -447,8 +477,15 @@ func readStr(b []byte) (string, []byte, error) {
 	return string(rest[:n]), rest[n:], nil
 }
 
+func takeBytes(b []byte, n int) ([]byte, []byte, error) {
+	if len(b) < n {
+		return nil, nil, io.ErrUnexpectedEOF
+	}
+	return b[:n], b[n:], nil
+}
+
 func parseSFTPStatus(body []byte) (uint32, string, error) {
-	_, rest, err := readU32(body) // req id
+	_, rest, err := readU32(body)
 	if err != nil {
 		return 0, "", err
 	}
@@ -480,48 +517,41 @@ func parseSFTPAttrs(b []byte) (sftpEntry, []byte, error) {
 		return sftpEntry{}, nil, err
 	}
 	var e sftpEntry
+	var raw []byte
 	if flags&sftpAttrSize != 0 {
-		if len(rest) < 8 {
-			return e, nil, io.ErrUnexpectedEOF
+		if raw, rest, err = takeBytes(rest, 8); err != nil {
+			return e, nil, err
 		}
-		e.size = int64(binary.BigEndian.Uint64(rest[:8]))
-		rest = rest[8:]
+		e.size = int64(binary.BigEndian.Uint64(raw))
 	}
 	if flags&sftpAttrUIDGID != 0 {
-		if len(rest) < 8 {
-			return e, nil, io.ErrUnexpectedEOF
+		if _, rest, err = takeBytes(rest, 8); err != nil {
+			return e, nil, err
 		}
-		rest = rest[8:]
 	}
 	if flags&sftpAttrPermissions != 0 {
 		var perm uint32
-		perm, rest, err = readU32(rest)
-		if err != nil {
+		if perm, rest, err = readU32(rest); err != nil {
 			return e, nil, err
 		}
 		e.isDir = (perm & 0o170000) == 0o040000
 	}
 	if flags&sftpAttrACModTime != 0 {
-		if len(rest) < 8 {
-			return e, nil, io.ErrUnexpectedEOF
+		if raw, rest, err = takeBytes(rest, 8); err != nil {
+			return e, nil, err
 		}
-		mtime := binary.BigEndian.Uint32(rest[4:8])
-		e.modTime = time.Unix(int64(mtime), 0).UTC()
-		rest = rest[8:]
+		e.modTime = time.Unix(int64(binary.BigEndian.Uint32(raw[4:8])), 0).UTC()
 	}
 	if flags&sftpAttrExtended != 0 {
 		var count uint32
-		count, rest, err = readU32(rest)
-		if err != nil {
+		if count, rest, err = readU32(rest); err != nil {
 			return e, nil, err
 		}
 		for range count {
-			_, rest, err = readStr(rest)
-			if err != nil {
+			if _, rest, err = readStr(rest); err != nil {
 				return e, nil, err
 			}
-			_, rest, err = readStr(rest)
-			if err != nil {
+			if _, rest, err = readStr(rest); err != nil {
 				return e, nil, err
 			}
 		}
@@ -530,67 +560,15 @@ func parseSFTPAttrs(b []byte) (sftpEntry, []byte, error) {
 }
 
 func (c *sftpClient) open(p string, pflags uint32) (string, error) {
-	var buf []byte
-	buf = appendU32(buf, c.id())
-	buf = appendStr(buf, p)
-	buf = appendU32(buf, pflags)
-	buf = appendU32(buf, 0) // empty ATTRS
-	if err := c.sendPacket(sftpOpen, buf); err != nil {
-		return "", err
-	}
-	typ, body, err := c.recvPacket()
-	if err != nil {
-		return "", err
-	}
-	if typ == sftpStatus {
-		return "", sftpStatusErr(body)
-	}
-	if typ != sftpHandle {
-		return "", fmt.Errorf("sftp open: unexpected packet %d", typ)
-	}
-	_, rest, err := readU32(body)
-	if err != nil {
-		return "", err
-	}
-	h, _, err := readStr(rest)
-	return h, err
+	return c.openHandle(sftpOpen, "open", appendU32(appendU32(appendStr(nil, p), pflags), 0))
 }
 
 func (c *sftpClient) closeHandle(h string) error {
-	var buf []byte
-	buf = appendU32(buf, c.id())
-	buf = appendStr(buf, h)
-	if err := c.sendPacket(sftpClose, buf); err != nil {
-		return err
-	}
-	typ, body, err := c.recvPacket()
-	if err != nil {
-		return err
-	}
-	if typ != sftpStatus {
-		return fmt.Errorf("expected SFTP status, got %d", typ)
-	}
-	return sftpStatusErr(body)
+	return c.callStatus(sftpClose, "", appendStr(nil, h))
 }
 
 func (c *sftpClient) stat(p string) (sftpEntry, error) {
-	var buf []byte
-	buf = appendU32(buf, c.id())
-	buf = appendStr(buf, p)
-	if err := c.sendPacket(sftpStat, buf); err != nil {
-		return sftpEntry{}, err
-	}
-	typ, body, err := c.recvPacket()
-	if err != nil {
-		return sftpEntry{}, err
-	}
-	if typ == sftpStatus {
-		return sftpEntry{}, sftpStatusErr(body)
-	}
-	if typ != sftpAttrs {
-		return sftpEntry{}, fmt.Errorf("sftp stat: unexpected packet %d", typ)
-	}
-	_, rest, err := readU32(body)
+	rest, err := c.callPayload(sftpStat, sftpAttrs, "stat", appendStr(nil, p), nil)
 	if err != nil {
 		return sftpEntry{}, err
 	}
@@ -599,27 +577,7 @@ func (c *sftpClient) stat(p string) (sftpEntry, error) {
 }
 
 func (c *sftpClient) readDir(dir string) ([]sftpEntry, error) {
-	var buf []byte
-	buf = appendU32(buf, c.id())
-	buf = appendStr(buf, dir)
-	if err := c.sendPacket(sftpOpendir, buf); err != nil {
-		return nil, err
-	}
-	typ, body, err := c.recvPacket()
-	if err != nil {
-		return nil, err
-	}
-	if typ == sftpStatus {
-		return nil, sftpStatusErr(body)
-	}
-	if typ != sftpHandle {
-		return nil, fmt.Errorf("sftp opendir: unexpected packet %d", typ)
-	}
-	_, rest, err := readU32(body)
-	if err != nil {
-		return nil, err
-	}
-	handle, _, err := readStr(rest)
+	handle, err := c.openHandle(sftpOpendir, "opendir", appendStr(nil, dir))
 	if err != nil {
 		return nil, err
 	}
@@ -627,30 +585,10 @@ func (c *sftpClient) readDir(dir string) ([]sftpEntry, error) {
 
 	var out []sftpEntry
 	for {
-		var rbuf []byte
-		rbuf = appendU32(rbuf, c.id())
-		rbuf = appendStr(rbuf, handle)
-		if err := c.sendPacket(sftpReaddir, rbuf); err != nil {
-			return nil, err
+		rest, err := c.callPayload(sftpReaddir, sftpName, "readdir", appendStr(nil, handle), io.EOF)
+		if err == io.EOF {
+			return out, nil
 		}
-		typ, body, err := c.recvPacket()
-		if err != nil {
-			return nil, err
-		}
-		if typ == sftpStatus {
-			code, msg, err := parseSFTPStatus(body)
-			if err != nil {
-				return nil, err
-			}
-			if code == sftpFXEOF {
-				break
-			}
-			return nil, fmt.Errorf("sftp readdir status %d: %s", code, msg)
-		}
-		if typ != sftpName {
-			return nil, fmt.Errorf("sftp readdir: unexpected packet %d", typ)
-		}
-		_, rest, err := readU32(body)
 		if err != nil {
 			return nil, err
 		}
@@ -660,58 +598,27 @@ func (c *sftpClient) readDir(dir string) ([]sftpEntry, error) {
 		}
 		for range count {
 			var name string
-			name, rest, err = readStr(rest)
-			if err != nil {
+			if name, rest, err = readStr(rest); err != nil {
 				return nil, err
 			}
-			_, rest, err = readStr(rest) // longname
-			if err != nil {
+			if _, rest, err = readStr(rest); err != nil { // longname
 				return nil, err
 			}
 			var e sftpEntry
-			e, rest, err = parseSFTPAttrs(rest)
-			if err != nil {
+			if e, rest, err = parseSFTPAttrs(rest); err != nil {
 				return nil, err
 			}
 			e.name = name
 			out = append(out, e)
 		}
 	}
-	return out, nil
 }
 
 func (c *sftpClient) readRange(handle string, offset, length int64) ([]byte, error) {
 	out := make([]byte, 0, length)
-	cur := offset
-	rem := length
-	for rem > 0 {
+	for cur, rem := offset, length; rem > 0; {
 		chunk := min(rem, int64(32<<10))
-		var buf []byte
-		buf = appendU32(buf, c.id())
-		buf = appendStr(buf, handle)
-		buf = appendU64(buf, uint64(cur))
-		buf = appendU32(buf, uint32(chunk))
-		if err := c.sendPacket(sftpRead, buf); err != nil {
-			return nil, err
-		}
-		typ, body, err := c.recvPacket()
-		if err != nil {
-			return nil, err
-		}
-		if typ == sftpStatus {
-			code, msg, err := parseSFTPStatus(body)
-			if err != nil {
-				return nil, err
-			}
-			if code == sftpFXEOF {
-				return nil, io.ErrUnexpectedEOF
-			}
-			return nil, fmt.Errorf("sftp read status %d: %s", code, msg)
-		}
-		if typ != sftpData {
-			return nil, fmt.Errorf("sftp read: unexpected packet %d", typ)
-		}
-		_, rest, err := readU32(body)
+		rest, err := c.callPayload(sftpRead, sftpData, "read", appendU32(appendU64(appendStr(nil, handle), uint64(cur)), uint32(chunk)), io.ErrUnexpectedEOF)
 		if err != nil {
 			return nil, err
 		}
@@ -730,34 +637,18 @@ func (c *sftpClient) readRange(handle string, offset, length int64) ([]byte, err
 }
 
 func (c *sftpClient) write(handle string, offset uint64, data []byte) error {
-	var buf []byte
-	buf = appendU32(buf, c.id())
-	buf = appendStr(buf, handle)
-	buf = appendU64(buf, offset)
-	buf = appendBytes(buf, data)
-	if err := c.sendPacket(sftpWrite, buf); err != nil {
-		return err
-	}
-	typ, body, err := c.recvPacket()
-	if err != nil {
-		return err
-	}
-	if typ != sftpStatus {
-		return fmt.Errorf("sftp write: unexpected packet %d", typ)
-	}
-	return sftpStatusErr(body)
+	return c.callStatus(sftpWrite, "write", appendBytes(appendU64(appendStr(nil, handle), offset), data))
 }
 
 func (c *sftpClient) mkdirAll(dir string) error {
 	if dir == "" || dir == "." || dir == "/" {
 		return nil
 	}
-	parts := strings.Split(dir, "/")
 	cur := ""
 	if strings.HasPrefix(dir, "/") {
 		cur = "/"
 	}
-	for _, p := range parts {
+	for _, p := range strings.Split(dir, "/") {
 		if p == "" {
 			continue
 		}
@@ -766,21 +657,7 @@ func (c *sftpClient) mkdirAll(dir string) error {
 		} else {
 			cur += "/" + p
 		}
-		var buf []byte
-		buf = appendU32(buf, c.id())
-		buf = appendStr(buf, cur)
-		buf = appendU32(buf, 0) // empty ATTRS
-		if err := c.sendPacket(sftpMkdir, buf); err != nil {
-			return err
-		}
-		typ, body, err := c.recvPacket()
-		if err != nil {
-			return err
-		}
-		if typ != sftpStatus {
-			return fmt.Errorf("sftp mkdir: unexpected packet %d", typ)
-		}
-		if err := sftpStatusErr(body); err != nil {
+		if err := c.callStatus(sftpMkdir, "mkdir", appendU32(appendStr(nil, cur), 0)); err != nil {
 			if attr, statErr := c.stat(cur); statErr != nil || !attr.isDir {
 				return err
 			}
@@ -790,36 +667,9 @@ func (c *sftpClient) mkdirAll(dir string) error {
 }
 
 func (c *sftpClient) remove(p string) error {
-	var buf []byte
-	buf = appendU32(buf, c.id())
-	buf = appendStr(buf, p)
-	if err := c.sendPacket(sftpRemove, buf); err != nil {
-		return err
-	}
-	typ, body, err := c.recvPacket()
-	if err != nil {
-		return err
-	}
-	if typ != sftpStatus {
-		return fmt.Errorf("expected SFTP status, got %d", typ)
-	}
-	return sftpStatusErr(body)
+	return c.callStatus(sftpRemove, "", appendStr(nil, p))
 }
 
 func (c *sftpClient) rename(oldPath, newPath string) error {
-	var buf []byte
-	buf = appendU32(buf, c.id())
-	buf = appendStr(buf, oldPath)
-	buf = appendStr(buf, newPath)
-	if err := c.sendPacket(sftpRename, buf); err != nil {
-		return err
-	}
-	typ, body, err := c.recvPacket()
-	if err != nil {
-		return err
-	}
-	if typ != sftpStatus {
-		return fmt.Errorf("expected SFTP status, got %d", typ)
-	}
-	return sftpStatusErr(body)
+	return c.callStatus(sftpRename, "", appendStr(appendStr(nil, oldPath), newPath))
 }

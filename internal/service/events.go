@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/state"
@@ -32,10 +33,37 @@ type Event struct {
 	Snapshot  *Snapshot    `json:"snapshot,omitempty"`
 }
 
+// Each generation owns its poll, queued refresh and journal watches. Detach it
+// before waiting so a reconnect never has to wait for the old index to finish.
+type eventPoller struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	work    sync.WaitGroup
+	refresh chan struct{}
+}
+
+// Explicit teardown must join a concurrent context callback, even if that
+// callback already removed the subscriber and is waiting on the last read.
+func unsubscribeOnCancel(ctx context.Context, remove func()) func() {
+	done := make(chan struct{})
+	unsubscribe := func() {
+		defer close(done)
+		remove()
+	}
+	stop := context.AfterFunc(ctx, unsubscribe)
+	return func() {
+		if stop() {
+			unsubscribe()
+		} else {
+			<-done
+		}
+	}
+}
+
 // Subscribe registers a live event listener. The subscriber receives an initial
 // EventSnapshot immediately, followed by incremental session/location diff
 // events whenever state changes. Background polling runs only while at least
-// one subscriber is active.
+// one subscriber is active. The last unsubscribe waits for polling to stop.
 func (s *Service) Subscribe(ctx context.Context) (<-chan Event, func()) {
 	ch := make(chan Event, 32)
 	s.hubMu.Lock()
@@ -47,45 +75,29 @@ func (s *Service) Subscribe(ctx context.Context) (<-chan Event, func()) {
 		ch <- Event{Type: EventSnapshot, Time: snapCopy.GeneratedAt, Snapshot: &snapCopy}
 	}
 	s.subs[ch] = struct{}{}
-	needPoller := s.stopPol == nil
-	if needPoller {
+	if s.poller == nil {
 		pollCtx, cancel := context.WithCancel(context.Background())
-		s.stopPol = cancel
-		go s.pollLoop(pollCtx)
+		p := &eventPoller{ctx: pollCtx, cancel: cancel, refresh: make(chan struct{}, 1)}
+		s.poller = p
+		p.work.Go(func() { s.pollLoop(p) })
 	}
 	s.hubMu.Unlock()
 
-	if cached == nil {
-		// Trigger a single coalesced poll so the poller itself emits the initial
-		// snapshot strictly in order before any subsequent deltas.
-		s.NotifyRefresh()
-	}
-
-	var stopOnce bool
-	unsubscribe := func() {
+	return ch, unsubscribeOnCancel(ctx, func() {
 		s.hubMu.Lock()
-		if stopOnce {
+		delete(s.subs, ch)
+		if len(s.subs) != 0 {
 			s.hubMu.Unlock()
 			return
 		}
-		stopOnce = true
-		delete(s.subs, ch)
-		if len(s.subs) == 0 && s.stopPol != nil {
-			s.stopPol()
-			s.stopPol = nil
-			s.last = nil
-			s.turnWatches = nil
-			s.pollGen++
-		}
+		p := s.poller
+		s.poller = nil
+		s.last = nil
+		s.turnWatches = nil
+		p.cancel()
 		s.hubMu.Unlock()
-	}
-
-	go func() {
-		<-ctx.Done()
-		unsubscribe()
-	}()
-
-	return ch, unsubscribe
+		p.work.Wait()
+	})
 }
 
 type turnWatch struct {
@@ -119,10 +131,17 @@ func (s *Service) watchTurns(id, path string) {
 	}
 	w := &turnWatch{path: path, expires: expires}
 	s.turnWatches[id] = w
-	go func() {
+	p := s.poller
+	p.work.Go(func() {
 		ticker := time.NewTicker(450 * time.Millisecond)
 		defer ticker.Stop()
-		for now := range ticker.C {
+		for {
+			var now time.Time
+			select {
+			case <-p.ctx.Done():
+				return
+			case now = <-ticker.C:
+			}
 			next, err := os.Stat(path)
 			s.hubMu.Lock()
 			if s.turnWatches[id] != w {
@@ -140,7 +159,7 @@ func (s *Service) watchTurns(id, path string) {
 			s.hubMu.Unlock()
 			return
 		}
-	}()
+	})
 }
 
 // A hint never advances the inventory watermark or displaces a queued delta.
@@ -159,98 +178,55 @@ func (s *Service) notifyTurnsLocked(id string) {
 // mutating action (e.g. send, permissions toggle, archive, kill).
 func (s *Service) NotifyRefresh() {
 	s.hubMu.Lock()
-	active := len(s.subs) > 0
-	if !active {
-		s.hubMu.Unlock()
-		return
+	defer s.hubMu.Unlock()
+	if p := s.poller; p != nil {
+		select {
+		case p.refresh <- struct{}{}:
+		default:
+		}
 	}
-	if s.pollRunning {
-		s.pollDirty = true
-		s.hubMu.Unlock()
-		return
-	}
-	s.pollRunning = true
-	s.hubMu.Unlock()
-	go s.runCoalescedPoll(context.Background())
 }
 
-func (s *Service) pollLoop(ctx context.Context) {
+func (s *Service) pollLoop(p *eventPoller) {
 	ticker := time.NewTicker(s.pollEvery)
 	defer ticker.Stop()
-	for {
+	for p.ctx.Err() == nil {
+		// Initial, periodic and explicitly requested reads are serialized.
+		// A hint during a read queues one more pass, never another worker.
+		var pending <-chan time.Time
+		revision := s.snapshotRevision.Load()
+		snap, err := s.Snapshot(p.ctx, ListOptions{IncludeArchived: true, ClientHistory: true})
+		if err == nil {
+			s.publishSnapshot(p, &snap, revision)
+			if s.pollEvery > 450*time.Millisecond && hasPendingYolo(snap) {
+				pending = time.After(450 * time.Millisecond)
+			}
+		}
 		select {
-		case <-ctx.Done():
+		case <-p.ctx.Done():
 			return
 		case <-ticker.C:
-			s.triggerPoll(ctx)
+		case <-p.refresh:
+		case <-pending:
 		}
 	}
 }
 
-func (s *Service) triggerPoll(ctx context.Context) {
+func (s *Service) publishSnapshot(p *eventPoller, snap *Snapshot, revision uint64) {
 	s.hubMu.Lock()
-	if len(s.subs) == 0 {
-		s.hubMu.Unlock()
-		return
-	}
-	if s.pollRunning {
-		s.pollDirty = true
-		s.hubMu.Unlock()
-		return
-	}
-	s.pollRunning = true
-	s.hubMu.Unlock()
-	s.runCoalescedPoll(ctx)
-}
-
-func (s *Service) runCoalescedPoll(ctx context.Context) {
-	for {
-		s.pollOnce(ctx)
-		s.hubMu.Lock()
-		if !s.pollDirty || len(s.subs) == 0 || ctx.Err() != nil {
-			s.pollDirty = false
-			s.pollRunning = false
-			s.hubMu.Unlock()
-			return
-		}
-		s.pollDirty = false
-		s.hubMu.Unlock()
-	}
-}
-
-func (s *Service) pollOnce(ctx context.Context) {
-	s.hubMu.Lock()
-	gen := s.pollGen
-	active := len(s.subs) > 0
-	s.hubMu.Unlock()
-	if !active {
-		return
-	}
-	snap, err := s.Snapshot(ctx, ListOptions{IncludeArchived: true})
-	if err != nil {
-		return
-	}
-	s.hubMu.Lock()
-	if len(s.subs) == 0 || s.pollGen != gen {
+	if s.poller != p || revision != s.snapshotRevision.Load() {
 		s.hubMu.Unlock()
 		return
 	}
 	prev := s.last
-	copySnap := snap
-	s.last = &copySnap
+	s.last = snap
 	subs := make([]chan Event, 0, len(s.subs))
 	for ch := range s.subs {
 		subs = append(subs, ch)
 	}
 	s.hubMu.Unlock()
 
-	if len(subs) == 0 {
-		return
-	}
-	if hasPendingYolo(snap) && s.pollEvery > 450*time.Millisecond {
-		time.AfterFunc(450*time.Millisecond, s.NotifyRefresh)
-	}
-	events := diffSnapshots(prev, &snap)
+	events := diffSnapshots(prev, snap)
 	if len(events) == 0 {
 		return
 	}
@@ -274,7 +250,7 @@ func (s *Service) pollOnce(ctx context.Context) {
 				}
 			}
 		sendResync:
-			resync := snap
+			resync := *snap
 			select {
 			case ch <- Event{Type: EventSnapshot, Time: snap.GeneratedAt, Snapshot: &resync}:
 			default:
@@ -297,6 +273,10 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 		prevByID[sv.Key] = sv
 	}
 	currByID := make(map[string]SessionView, len(curr.Sessions))
+	emitSession := func(evType string, sv SessionView) {
+		svCopy := sv
+		events = append(events, Event{Type: evType, Time: curr.GeneratedAt, SessionID: sv.Key, Session: &svCopy})
+	}
 	for _, sv := range curr.Sessions {
 		if sv.NonAgent {
 			continue
@@ -304,13 +284,7 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 		currByID[sv.Key] = sv
 		old, existed := prevByID[sv.Key]
 		if !existed {
-			svCopy := sv
-			events = append(events, Event{
-				Type:      EventSessionUpdated,
-				Time:      curr.GeneratedAt,
-				SessionID: sv.Key,
-				Session:   &svCopy,
-			})
+			emitSession(EventSessionUpdated, sv)
 			continue
 		}
 		if !sessionViewEqual(old, sv) {
@@ -321,13 +295,7 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 			case (!old.Done && sv.Done) || (old.Activity == state.Working && sv.Activity == state.Idle && sv.Waiting == ""):
 				evType = EventSessionCompleted
 			}
-			svCopy := sv
-			events = append(events, Event{
-				Type:      evType,
-				Time:      curr.GeneratedAt,
-				SessionID: sv.Key,
-				Session:   &svCopy,
-			})
+			emitSession(evType, sv)
 		}
 	}
 	for id := range prevByID {
@@ -339,7 +307,7 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 			})
 		}
 	}
-	if !maps.Equal(prev.PeerStatus, curr.PeerStatus) || !maps.Equal(prev.MuxControls, curr.MuxControls) || !locationsEqual(prev.Locations, curr.Locations) || !nonAgentPanesEqual(prev.Sessions, curr.Sessions) || !uistate.Equal(prev.UIPrefs, curr.UIPrefs) || prev.WebTheme.Active != curr.WebTheme.Active || !webtheme.ProfilesEqual(prev.WebTheme.Profiles, curr.WebTheme.Profiles) || !slices.Equal(prev.Columns, curr.Columns) || !maps.Equal(prev.ColWidths, curr.ColWidths) {
+	if prev.HeadlessLaunch != curr.HeadlessLaunch || !maps.Equal(prev.PeerStatus, curr.PeerStatus) || !maps.Equal(prev.MuxControls, curr.MuxControls) || !locationsEqual(prev.Locations, curr.Locations) || !nonAgentPanesEqual(prev.Sessions, curr.Sessions) || !uistate.Equal(prev.UIPrefs, curr.UIPrefs) || prev.WebTheme.Active != curr.WebTheme.Active || !webtheme.ProfilesEqual(prev.WebTheme.Profiles, curr.WebTheme.Profiles) || !slices.Equal(prev.Columns, curr.Columns) || !maps.Equal(prev.ColWidths, curr.ColWidths) {
 		copySnap := *curr
 		events = append(events, Event{
 			Type:     EventLocationUpdated,
@@ -351,35 +319,27 @@ func diffSnapshots(prev, curr *Snapshot) []Event {
 }
 
 func nonAgentPanesEqual(a, b []SessionView) bool {
-	var pa, pb []SessionView
-	for _, sv := range a {
-		if sv.NonAgent {
-			pa = append(pa, sv)
+	i, j := 0, 0
+	for {
+		for i < len(a) && !a[i].NonAgent {
+			i++
 		}
-	}
-	for _, sv := range b {
-		if sv.NonAgent {
-			pb = append(pb, sv)
+		for j < len(b) && !b[j].NonAgent {
+			j++
 		}
-	}
-	if len(pa) != len(pb) {
-		return false
-	}
-	for i := range pa {
-		if pa[i].Key != pb[i].Key || !sessionViewEqual(pa[i], pb[i]) {
+		if i == len(a) || j == len(b) {
+			return i == len(a) && j == len(b)
+		}
+		if a[i].Key != b[j].Key || !sessionViewEqual(a[i], b[j]) {
 			return false
 		}
+		i++
+		j++
 	}
-	return true
 }
 
 func hasPendingYolo(snap Snapshot) bool {
-	for _, sess := range snap.Sessions {
-		if sess.YoloPending != "" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(snap.Sessions, func(s SessionView) bool { return s.YoloPending != "" })
 }
 
 func sessionViewEqual(a, b SessionView) bool {
@@ -407,6 +367,13 @@ func sessionViewEqual(a, b SessionView) bool {
 		a.Mux == b.Mux &&
 		a.Dir == b.Dir &&
 		a.LocationKey == b.LocationKey &&
+		a.PreferredLocationKey == b.PreferredLocationKey &&
+		a.ClientHistory == b.ClientHistory &&
+		a.Managed == b.Managed &&
+		a.ManagedRunID == b.ManagedRunID &&
+		a.ManagedLaunchID == b.ManagedLaunchID &&
+		a.ObservedOnly == b.ObservedOnly &&
+		slices.Equal(a.LocationKeys, b.LocationKeys) &&
 		a.PaneID == b.PaneID &&
 		a.Last.Equal(b.Last) &&
 		a.CtxPct == b.CtxPct &&

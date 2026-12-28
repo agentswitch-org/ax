@@ -9,9 +9,71 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/backup"
 	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/fuzzy"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/view"
 )
+
+type backupRestoreOpts struct {
+	conflict    backup.ConflictPolicy
+	dirOverride string
+	toHarness   string
+}
+
+func defaultBackupRestoreOpts() backupRestoreOpts {
+	return backupRestoreOpts{conflict: backup.ConflictSkip}
+}
+
+func (o backupRestoreOpts) summary() string {
+	text := fmt.Sprintf("conflict=%s", o.conflict)
+	if o.dirOverride != "" {
+		text += " dir=" + o.dirOverride
+	}
+	if o.toHarness != "" {
+		text += " to=" + o.toHarness
+	}
+	return text
+}
+
+func (o *backupRestoreOpts) handleRune(p *backupExplorer, r rune) bool {
+	switch r {
+	case 'o':
+		o.conflict = nextConflictPolicy(o.conflict)
+	case 'd':
+		if v, ok := p.promptBackupText("Override destination dir (blank for original)", o.dirOverride); ok {
+			o.dirOverride = strings.TrimSpace(v)
+		}
+	case 'h':
+		if v, ok := p.promptBackupText("Target harness override (blank for original)", o.toHarness); ok {
+			o.toHarness = strings.TrimSpace(v)
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func toggleAllMatchedKeys[T any](items []T, matches []int, selected map[string]bool, keyFn func(T) string) {
+	allOn := len(matches) > 0
+	for _, idx := range matches {
+		if !selected[keyFn(items[idx])] {
+			allOn = false
+			break
+		}
+	}
+	for _, idx := range matches {
+		selected[keyFn(items[idx])] = !allOn
+	}
+}
+
+func countSelectedKeys[T any](items []T, selected map[string]bool, keyFn func(T) string) int {
+	n := 0
+	for _, it := range items {
+		if selected[keyFn(it)] {
+			n++
+		}
+	}
+	return n
+}
 
 // BrowseBackups launches the standalone TUI Backup Explorer for `ax backup browse`.
 func BrowseBackups(cfg config.Config, initialTarget string) error {
@@ -21,10 +83,7 @@ func BrowseBackups(cfg config.Config, initialTarget string) error {
 	}
 	defer sc.close()
 	sc.setMouse(cfg.Mouse == nil || *cfg.Mouse)
-	p := &picker{
-		View: View{Config: cfg},
-		sc:   sc,
-	}
+	p := &picker{View: View{Config: cfg}, sc: sc}
 	p.openBackupExplorer(initialTarget)
 	return nil
 }
@@ -41,10 +100,29 @@ func (p *picker) backupOverlay(box []string) []string {
 		return box
 	}
 	if len(p.Sessions) == 0 && len(p.matches) == 0 && p.mx == nil {
-		base := make([]string, p.sc.rows)
-		return composite(base, box, p.sc.rows, p.sc.cols)
+		return composite(make([]string, p.sc.rows), box, p.sc.rows, p.sc.cols)
 	}
 	return p.overlay(box)
+}
+
+type backupExplorer struct {
+	*picker
+	changed bool
+}
+
+// The modal can outlive a config edit. Never reinterpret a removed name as
+// a local path, or act on a different store than the one the user browsed.
+func (p *backupExplorer) operations(target string) (service.Backups, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return service.Backups{}, err
+	}
+	before, _ := p.Config.BackupByName(target)
+	now, _ := cfg.BackupByName(target)
+	if before != now {
+		return service.Backups{}, fmt.Errorf("backup location changed; reopen the explorer")
+	}
+	return service.Backups{Config: cfg, OnRestore: func() { p.changed = true }}, nil
 }
 
 func (p *picker) openBackupExplorer(initialTarget string) {
@@ -52,6 +130,73 @@ func (p *picker) openBackupExplorer(initialTarget string) {
 		p.notice = "Backup explorer requires an interactive terminal"
 		return
 	}
+	cfg, err := config.Load()
+	if err != nil {
+		p.notice = err.Error()
+		return
+	}
+	p.Config.Backups = cfg.Backups
+	explorer := backupExplorer{picker: p}
+	explorer.browse(initialTarget)
+	if explorer.changed && p.Reindex != nil {
+		// One full refresh on return, including merged restores. A background
+		// scan from before the modal must not replace the newly indexed rows.
+		if p.reindexInFlight {
+			p.reindexReady = make(chan HostUpdate, 1)
+			p.reindexInFlight = false
+		}
+		scan := p.reindexTask()
+		p.applyReindex(scan())
+	}
+}
+
+func (p *backupExplorer) runBackupSelectEvent(e ev, opts *backupRestoreOpts, curKey string, selected map[string]bool, toggleAll func(), preview func(), restore func() string) (notice string, closeModal, handled bool) {
+	toggle := func() {
+		if curKey != "" {
+			selected[curKey] = !selected[curKey]
+		}
+	}
+	switch e.t {
+	case evCtrlC, evEsc:
+		return "", true, true
+	case evEnter:
+		return restore(), false, true
+	case evAction:
+		switch e.r {
+		case 't':
+			toggle()
+			return "", false, true
+		case 'r':
+			return restore(), false, true
+		case 'q':
+			return "", true, true
+		}
+	case evRune:
+		if opts.handleRune(p, e.r) {
+			return "", false, true
+		}
+		switch e.r {
+		case ' ':
+			toggle()
+		case 'a':
+			toggleAll()
+		case 'c':
+			clear(selected)
+		case 'p':
+			preview()
+		case 'R':
+			return restore(), false, true
+		case 'q':
+			return "", true, true
+		default:
+			return "", false, false
+		}
+		return "", false, true
+	}
+	return "", false, false
+}
+
+func (p *backupExplorer) browse(initialTarget string) {
 	target := strings.TrimSpace(initialTarget)
 	if target == "" && len(p.Config.Backups) > 0 {
 		target = p.Config.Backups[0].Name
@@ -66,154 +211,108 @@ func (p *picker) openBackupExplorer(initialTarget string) {
 
 	ctx := context.Background()
 	mergedMode := false
-	query, notice := "", ""
+	query, notice, locLabel, loadErr := "", "", "", ""
 	menu := &menuState{filter: backupFilterMode(p.Config.PopupVimOn())}
+	defer menu.stopHold()
 
 	var entries []backup.BackupEntry
 	var mergedRows []backup.MergedSession
-	var locLabel string
-	var loadErr string
 
 	reload := func() {
 		loadErr = ""
+		ops, err := p.operations(target)
+		if err != nil {
+			loadErr, entries, mergedRows = err.Error(), nil, nil
+			return
+		}
 		if mergedMode {
-			rows, loc, err := backup.InspectMerged(ctx, p.Config, target, backup.FilterOptions{})
+			rows, loc, err := backup.InspectMerged(ctx, ops.Config, target, backup.FilterOptions{})
 			locLabel = cmp.Or(loc, target)
 			if err != nil {
-				loadErr = err.Error()
-				mergedRows = nil
+				loadErr, mergedRows = err.Error(), nil
 				return
 			}
 			mergedRows = rows
-		} else {
-			list, loc, err := backup.List(ctx, p.Config, target, "", time.Time{}, true)
-			locLabel = cmp.Or(loc, target)
-			if err != nil {
-				loadErr = err.Error()
-				entries = nil
-				return
-			}
-			entries = list
+			return
 		}
+		list, loc, err := backup.List(ctx, ops.Config, target, "", time.Time{}, true)
+		locLabel = cmp.Or(loc, target)
+		if err != nil {
+			loadErr, entries = err.Error(), nil
+			return
+		}
+		entries = list
 	}
 	reload()
 
 	selectedMerged := map[string]bool{}
-	conflict := backup.ConflictSkip
-	dirOverride := ""
-	toHarness := ""
+	opts := defaultBackupRestoreOpts()
+	switchMode := func(nextMerged bool) {
+		mergedMode = nextMerged
+		query, menu.cursor, menu.top = "", 0, 0
+		reload()
+	}
+	switchLocation := func(clearSelection bool) {
+		if next, ok := p.pickBackupLocation(target); ok {
+			target = next
+			query, menu.cursor, menu.top = "", 0, 0
+			if clearSelection {
+				clear(selectedMerged)
+			}
+			reload()
+		}
+	}
+	createBackup := func() {
+		ops, err := p.operations(target)
+		if err != nil {
+			notice = err.Error()
+			return
+		}
+		if res, err := ops.Create(ctx, backup.CreateOptions{Target: target}); err != nil {
+			notice = "backup failed: " + err.Error()
+		} else {
+			notice = backupCreatedNotice(res)
+			reload()
+		}
+	}
 
 	for {
 		bodyRows := p.backupBodyRows()
 		if mergedMode {
 			matches := matchMergedSessions(mergedRows, query)
 			menu.viewport(len(matches), bodyRows)
-			box := p.backupMergedBox(locLabel, mergedRows, matches, selectedMerged, conflict, dirOverride, toHarness, query, cmp.Or(loadErr, notice), menu)
-			p.sc.render(p.backupOverlay(box))
+			p.sc.render(p.backupOverlay(p.backupMergedBox(locLabel, mergedRows, matches, selectedMerged, opts, query, cmp.Or(loadErr, notice), menu)))
 			e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evAction, r: 't'})
 			notice = ""
-			if handled {
+			if handled || menu.handleFilterModalKey(&query, e) {
 				continue
 			}
-			curIdx := -1
-			if len(matches) > 0 && menu.cursor >= 0 && menu.cursor < len(matches) {
-				curIdx = matches[menu.cursor]
+			curIdx := menu.matchIndex(matches)
+			curKey := ""
+			if curIdx >= 0 {
+				curKey = mergedKey(mergedRows[curIdx])
 			}
-			switch e.t {
-			case evCtrlC:
-				return
-			case evEsc:
-				return
-			case evBack:
-				if !menu.filter.navigating() {
-					query, menu.cursor, menu.top = dropLastRune(query), 0, 0
-				}
-			case evEnter:
-				if !menu.filter.navigating() {
-					menu.filter = filterNormal
-					continue
-				}
-				notice = p.restoreSelectedMerged(ctx, target, mergedRows, matches, curIdx, selectedMerged, conflict, dirOverride, toHarness)
-			case evAction:
-				switch e.r {
-				case 't':
-					if curIdx >= 0 {
-						k := mergedKey(mergedRows[curIdx])
-						selectedMerged[k] = !selectedMerged[k]
-					}
-				case 'r':
-					notice = p.restoreSelectedMerged(ctx, target, mergedRows, matches, curIdx, selectedMerged, conflict, dirOverride, toHarness)
-				case 'm':
-					mergedMode = false
-					query, menu.cursor, menu.top = "", 0, 0
-					reload()
-				case 'l':
-					if next, ok := p.pickBackupLocation(target); ok {
-						target = next
-						query, menu.cursor, menu.top = "", 0, 0
-						clear(selectedMerged)
-						reload()
-					}
-				case 'q':
-					return
-				}
-			case evRune:
-				if !menu.filter.navigating() {
-					query += string(e.r)
-					menu.cursor, menu.top = 0, 0
-					continue
-				}
-				switch e.r {
-				case '/', 'i':
-					menu.filter = filterInsert
-				case ' ':
-					if curIdx >= 0 {
-						k := mergedKey(mergedRows[curIdx])
-						selectedMerged[k] = !selectedMerged[k]
-					}
-				case 'a':
-					allOn := len(matches) > 0
-					for _, idx := range matches {
-						if !selectedMerged[mergedKey(mergedRows[idx])] {
-							allOn = false
-							break
-						}
-					}
-					for _, idx := range matches {
-						selectedMerged[mergedKey(mergedRows[idx])] = !allOn
-					}
-				case 'c':
-					clear(selectedMerged)
-				case 'o':
-					conflict = nextConflictPolicy(conflict)
-				case 'd':
-					if v, ok := p.promptBackupText("Override destination dir (blank for original)", dirOverride); ok {
-						dirOverride = strings.TrimSpace(v)
-					}
-				case 'h':
-					if v, ok := p.promptBackupText("Target harness override (blank for original)", toHarness); ok {
-						toHarness = strings.TrimSpace(v)
-					}
-				case 'p':
+			msg, closeModal, done := p.runBackupSelectEvent(e, &opts, curKey, selectedMerged,
+				func() { toggleAllMatchedKeys(mergedRows, matches, selectedMerged, mergedKey) },
+				func() {
 					if curIdx >= 0 {
 						row := mergedRows[curIdx]
 						p.previewBackupSession(ctx, target, row.BackupName, row.Summary.SessionID)
 					}
-				case 'R':
-					notice = p.restoreSelectedMerged(ctx, target, mergedRows, matches, curIdx, selectedMerged, conflict, dirOverride, toHarness)
-				case 'm':
-					mergedMode = false
-					query, menu.cursor, menu.top = "", 0, 0
-					reload()
-				case 'L':
-					if next, ok := p.pickBackupLocation(target); ok {
-						target = next
-						query, menu.cursor, menu.top = "", 0, 0
-						clear(selectedMerged)
-						reload()
-					}
-				case 'q':
-					return
+				},
+				func() string {
+					return p.restoreSelectedMerged(ctx, target, mergedRows, matches, curIdx, selectedMerged, opts)
+				})
+			notice = msg
+			if closeModal {
+				return
+			}
+			if !done {
+				switch {
+				case (e.t == evAction || e.t == evRune) && e.r == 'm':
+					switchMode(false)
+				case e.t == evAction && e.r == 'l' || e.t == evRune && e.r == 'L':
+					switchLocation(true)
 				}
 			}
 			continue
@@ -222,214 +321,90 @@ func (p *picker) openBackupExplorer(initialTarget string) {
 		// Level 1: Backups list in the active location.
 		matches := matchBackupEntries(entries, query)
 		menu.viewport(len(matches), bodyRows)
-		box := p.backupListBox(locLabel, entries, matches, query, cmp.Or(loadErr, notice), menu)
-		p.sc.render(p.backupOverlay(box))
+		p.sc.render(p.backupOverlay(p.backupListBox(locLabel, entries, matches, query, cmp.Or(loadErr, notice), menu)))
 		e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evEnter})
 		notice = ""
-		if handled {
+		if handled || menu.handleFilterModalKey(&query, e) {
 			continue
 		}
-		curIdx := -1
-		if len(matches) > 0 && menu.cursor >= 0 && menu.cursor < len(matches) {
-			curIdx = matches[menu.cursor]
-		}
-		switch e.t {
-		case evCtrlC:
+		curIdx := menu.matchIndex(matches)
+		switch {
+		case e.t == evCtrlC || e.t == evEsc || (e.t == evAction || e.t == evRune) && e.r == 'q':
 			return
-		case evEsc:
-			return
-		case evBack:
-			if !menu.filter.navigating() {
-				query, menu.cursor, menu.top = dropLastRune(query), 0, 0
+		case e.t == evEnter && curIdx >= 0:
+			if msg := p.openBackupArchiveSessions(ctx, target, entries[curIdx]); msg != "" {
+				notice = msg
 			}
-		case evEnter:
-			if !menu.filter.navigating() {
-				menu.filter = filterNormal
-				continue
-			}
-			if curIdx >= 0 {
-				if msg := p.openBackupArchiveSessions(ctx, target, entries[curIdx]); msg != "" {
-					notice = msg
-				}
-			}
-		case evAction:
-			switch e.r {
-			case 'r':
-				if curIdx >= 0 {
-					notice = p.restoreFullArchive(ctx, target, entries[curIdx].Object.Name)
-				}
-			case 'm':
-				mergedMode = true
-				query, menu.cursor, menu.top = "", 0, 0
-				reload()
-			case 'l':
-				if next, ok := p.pickBackupLocation(target); ok {
-					target = next
-					query, menu.cursor, menu.top = "", 0, 0
-					reload()
-				}
-			case 'n':
-				res, err := backup.Create(ctx, p.Config, backup.CreateOptions{Target: target})
-				if err != nil {
-					notice = "backup failed: " + err.Error()
-				} else {
-					notice = backupCreatedNotice(res)
-					reload()
-				}
-			case 'q':
-				return
-			}
-		case evRune:
-			if !menu.filter.navigating() {
-				query += string(e.r)
-				menu.cursor, menu.top = 0, 0
-				continue
-			}
-			switch e.r {
-			case '/', 'i':
-				menu.filter = filterInsert
-			case 'R':
-				if curIdx >= 0 {
-					notice = p.restoreFullArchive(ctx, target, entries[curIdx].Object.Name)
-				}
-			case 'v':
-				if curIdx >= 0 {
-					vr, _, err := backup.Verify(ctx, p.Config, entries[curIdx].Object.Name, target, nil)
-					if err != nil {
-						notice = "verify error: " + err.Error()
-					} else if vr.OK {
-						notice = fmt.Sprintf("verify ok: %d/%d sessions valid", vr.Verified, vr.SessionCount)
-					} else {
-						notice = fmt.Sprintf("verify FAILED: %d errors", len(vr.Errors))
-					}
-				}
-			case 'n':
-				res, err := backup.Create(ctx, p.Config, backup.CreateOptions{Target: target})
-				if err != nil {
-					notice = "backup failed: " + err.Error()
-				} else {
-					notice = backupCreatedNotice(res)
-					reload()
-				}
-			case 'm':
-				mergedMode = true
-				query, menu.cursor, menu.top = "", 0, 0
-				reload()
-			case 'L':
-				if next, ok := p.pickBackupLocation(target); ok {
-					target = next
-					query, menu.cursor, menu.top = "", 0, 0
-					reload()
-				}
-			case 'q':
-				return
+		case (e.t == evAction && e.r == 'r' || e.t == evRune && e.r == 'R') && curIdx >= 0:
+			notice = p.restoreFullArchive(ctx, target, entries[curIdx].Object.Name)
+		case (e.t == evAction || e.t == evRune) && e.r == 'm':
+			switchMode(true)
+		case e.t == evAction && e.r == 'l' || e.t == evRune && e.r == 'L':
+			switchLocation(false)
+		case (e.t == evAction || e.t == evRune) && e.r == 'n':
+			createBackup()
+		case e.t == evRune && e.r == 'v' && curIdx >= 0:
+			ops, err := p.operations(target)
+			if err != nil {
+				notice = err.Error()
+			} else if vr, _, err := ops.Verify(ctx, entries[curIdx].Object.Name, target, nil); err != nil {
+				notice = "verify error: " + err.Error()
+			} else if vr.OK {
+				notice = fmt.Sprintf("verify ok: %d/%d sessions valid", vr.Verified, vr.SessionCount)
+			} else {
+				notice = fmt.Sprintf("verify FAILED: %d errors", len(vr.Errors))
 			}
 		}
 	}
 }
 
-func (p *picker) openBackupArchiveSessions(ctx context.Context, fromTarget string, entry backup.BackupEntry) string {
-	manifest, _, err := backup.Inspect(ctx, p.Config, entry.Object.Name, fromTarget, backup.FilterOptions{}, nil)
+func (p *backupExplorer) openBackupArchiveSessions(ctx context.Context, fromTarget string, entry backup.BackupEntry) string {
+	ops, err := p.operations(fromTarget)
+	if err != nil {
+		return err.Error()
+	}
+	manifest, _, err := backup.Inspect(ctx, ops.Config, entry.Object.Name, fromTarget, backup.FilterOptions{}, nil)
 	if err != nil {
 		return "inspect failed: " + err.Error()
 	}
 	selected := map[string]bool{}
-	conflict := backup.ConflictSkip
-	dirOverride := ""
-	toHarness := ""
+	opts := defaultBackupRestoreOpts()
 	query, notice := "", ""
 	menu := &menuState{filter: backupFilterMode(p.Config.PopupVimOn())}
+	defer menu.stopHold()
 
 	for {
 		matches := matchSessionSummaries(manifest.Sessions, query)
-		bodyRows := p.backupBodyRows()
-		menu.viewport(len(matches), bodyRows)
-		box := p.backupSessionsBox(entry.Object.Name, manifest, matches, selected, conflict, dirOverride, toHarness, query, notice, menu)
-		p.sc.render(p.backupOverlay(box))
+		menu.viewport(len(matches), p.backupBodyRows())
+		p.sc.render(p.backupOverlay(p.backupSessionsBox(entry.Object.Name, manifest, matches, selected, opts, query, notice, menu)))
 		e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evAction, r: 't'})
 		notice = ""
-		if handled {
+		if handled || menu.handleFilterModalKey(&query, e) {
 			continue
 		}
-		curIdx := -1
-		if len(matches) > 0 && menu.cursor >= 0 && menu.cursor < len(matches) {
-			curIdx = matches[menu.cursor]
+		curIdx := menu.matchIndex(matches)
+		curKey := ""
+		if curIdx >= 0 {
+			curKey = manifest.Sessions[curIdx].SessionID
 		}
-		switch e.t {
-		case evCtrlC:
-			return ""
-		case evEsc:
-			return ""
-		case evBack:
-			if !menu.filter.navigating() {
-				query, menu.cursor, menu.top = dropLastRune(query), 0, 0
-			}
-		case evEnter:
-			if !menu.filter.navigating() {
-				menu.filter = filterNormal
-				continue
-			}
-			notice = p.restoreFromArchive(ctx, fromTarget, entry.Object.Name, manifest.Sessions, curIdx, selected, conflict, dirOverride, toHarness, false)
-		case evAction:
-			switch e.r {
-			case 't':
-				if curIdx >= 0 {
-					sid := manifest.Sessions[curIdx].SessionID
-					selected[sid] = !selected[sid]
-				}
-			case 'r':
-				notice = p.restoreFromArchive(ctx, fromTarget, entry.Object.Name, manifest.Sessions, curIdx, selected, conflict, dirOverride, toHarness, false)
-			case 'A':
-				notice = p.restoreFromArchive(ctx, fromTarget, entry.Object.Name, manifest.Sessions, curIdx, selected, conflict, dirOverride, toHarness, true)
-			case 'q':
-				return ""
-			}
-		case evRune:
-			if !menu.filter.navigating() {
-				query += string(e.r)
-				menu.cursor, menu.top = 0, 0
-				continue
-			}
-			switch e.r {
-			case '/', 'i':
-				menu.filter = filterInsert
-			case ' ':
-				if curIdx >= 0 {
-					sid := manifest.Sessions[curIdx].SessionID
-					selected[sid] = !selected[sid]
-				}
-			case 'a':
-				allOn := len(matches) > 0
-				for _, idx := range matches {
-					if !selected[manifest.Sessions[idx].SessionID] {
-						allOn = false
-						break
-					}
-				}
-				for _, idx := range matches {
-					selected[manifest.Sessions[idx].SessionID] = !allOn
-				}
-			case 'c':
-				clear(selected)
-			case 'o':
-				conflict = nextConflictPolicy(conflict)
-			case 'd':
-				if v, ok := p.promptBackupText("Override destination dir (blank for original)", dirOverride); ok {
-					dirOverride = strings.TrimSpace(v)
-				}
-			case 'h':
-				if v, ok := p.promptBackupText("Target harness override (blank for original)", toHarness); ok {
-					toHarness = strings.TrimSpace(v)
-				}
-			case 'p':
+		msg, closeModal, done := p.runBackupSelectEvent(e, &opts, curKey, selected,
+			func() {
+				toggleAllMatchedKeys(manifest.Sessions, matches, selected, func(s backup.SessionSummary) string { return s.SessionID })
+			},
+			func() {
 				if curIdx >= 0 {
 					p.previewBackupSession(ctx, fromTarget, entry.Object.Name, manifest.Sessions[curIdx].SessionID)
 				}
-			case 'R':
-				notice = p.restoreFromArchive(ctx, fromTarget, entry.Object.Name, manifest.Sessions, curIdx, selected, conflict, dirOverride, toHarness, false)
-			case 'q':
-				return ""
-			}
+			},
+			func() string {
+				return p.restoreFromArchive(ctx, fromTarget, entry.Object.Name, manifest.Sessions, curIdx, selected, opts, false)
+			})
+		notice = msg
+		if closeModal {
+			return ""
+		}
+		if !done && e.t == evAction && e.r == 'A' {
+			notice = p.restoreFromArchive(ctx, fromTarget, entry.Object.Name, manifest.Sessions, curIdx, selected, opts, true)
 		}
 	}
 }
@@ -445,8 +420,12 @@ func backupCreatedNotice(res backup.CreateResult) string {
 	return fmt.Sprintf("created %s (%d sessions)", res.Filename, res.SessionCount)
 }
 
-func (p *picker) restoreFullArchive(ctx context.Context, fromTarget, archiveName string) string {
-	res, err := backup.Restore(ctx, p.Config, backup.RestoreOptions{
+func (p *backupExplorer) restoreFullArchive(ctx context.Context, fromTarget, archiveName string) string {
+	ops, err := p.operations(fromTarget)
+	if err != nil {
+		return err.Error()
+	}
+	res, err := ops.Restore(ctx, backup.RestoreOptions{
 		From:       fromTarget,
 		ArchiveRef: archiveName,
 		All:        true,
@@ -458,62 +437,75 @@ func (p *picker) restoreFullArchive(ctx context.Context, fromTarget, archiveName
 	return fmt.Sprintf("restored=%d forked=%d skipped=%d errors=%d", res.Restored, res.Forked, res.Skipped, res.Errors)
 }
 
-func (p *picker) restoreFromArchive(ctx context.Context, fromTarget, archiveName string, all []backup.SessionSummary, curIdx int, selected map[string]bool, conflict backup.ConflictPolicy, dirOverride, toHarness string, restoreAll bool) string {
-	opts := backup.RestoreOptions{
+func formatBackupRestoreSummary(restored, forked, overwritten, skipped, errs int) string {
+	return fmt.Sprintf("restored=%d forked=%d overwritten=%d skipped=%d errors=%d",
+		restored, forked, overwritten, skipped, errs)
+}
+
+func selectedOrCurrent[T any](items []T, curIdx int, selected map[string]bool, keyFn func(T) string) []T {
+	var out []T
+	for _, it := range items {
+		if selected[keyFn(it)] {
+			out = append(out, it)
+		}
+	}
+	if len(out) == 0 && curIdx >= 0 && curIdx < len(items) {
+		out = append(out, items[curIdx])
+	}
+	return out
+}
+
+func (o backupRestoreOpts) toRestoreOptions(fromTarget, archiveName string, sessions []string, all bool) backup.RestoreOptions {
+	return backup.RestoreOptions{
 		From:          fromTarget,
 		ArchiveRef:    archiveName,
-		All:           restoreAll,
-		TargetHarness: toHarness,
-		DirOverride:   dirOverride,
-		Conflict:      conflict,
+		All:           all,
+		Filter:        backup.FilterOptions{Sessions: sessions},
+		TargetHarness: o.toHarness,
+		DirOverride:   o.dirOverride,
+		Conflict:      o.conflict,
 	}
+}
+
+func (p *backupExplorer) restoreFromArchive(ctx context.Context, fromTarget, archiveName string, all []backup.SessionSummary, curIdx int, selected map[string]bool, prefs backupRestoreOpts, restoreAll bool) string {
+	var ids []string
 	if !restoreAll {
-		var ids []string
-		for _, s := range all {
-			if selected[s.SessionID] {
-				ids = append(ids, s.SessionID)
-			}
-		}
-		if len(ids) == 0 && curIdx >= 0 && curIdx < len(all) {
-			ids = []string{all[curIdx].SessionID}
-		}
-		if len(ids) == 0 {
+		picked := selectedOrCurrent(all, curIdx, selected, func(s backup.SessionSummary) string { return s.SessionID })
+		if len(picked) == 0 {
 			return "select at least one session"
 		}
-		opts.Filter.Sessions = ids
+		ids = make([]string, len(picked))
+		for i, s := range picked {
+			ids[i] = s.SessionID
+		}
 	}
-	res, err := backup.Restore(ctx, p.Config, opts)
+	ops, err := p.operations(fromTarget)
+	if err != nil {
+		return err.Error()
+	}
+	res, err := ops.Restore(ctx, prefs.toRestoreOptions(fromTarget, archiveName, ids, restoreAll))
 	if err != nil {
 		return "restore failed: " + err.Error()
 	}
-	return fmt.Sprintf("restored=%d forked=%d overwritten=%d skipped=%d errors=%d",
-		res.Restored, res.Forked, res.Overwritten, res.Skipped, res.Errors)
+	return formatBackupRestoreSummary(res.Restored, res.Forked, res.Overwritten, res.Skipped, res.Errors)
 }
 
-func (p *picker) restoreSelectedMerged(ctx context.Context, fromTarget string, rows []backup.MergedSession, matches []int, curIdx int, selected map[string]bool, conflict backup.ConflictPolicy, dirOverride, toHarness string) string {
-	byArchive := map[string][]string{}
-	for _, r := range rows {
-		if selected[mergedKey(r)] {
-			byArchive[r.BackupName] = append(byArchive[r.BackupName], r.Summary.SessionID)
-		}
-	}
-	if len(byArchive) == 0 && curIdx >= 0 && curIdx < len(rows) {
-		r := rows[curIdx]
-		byArchive[r.BackupName] = []string{r.Summary.SessionID}
-	}
-	if len(byArchive) == 0 {
+func (p *backupExplorer) restoreSelectedMerged(ctx context.Context, fromTarget string, rows []backup.MergedSession, matches []int, curIdx int, selected map[string]bool, prefs backupRestoreOpts) string {
+	picked := selectedOrCurrent(rows, curIdx, selected, mergedKey)
+	if len(picked) == 0 {
 		return "select at least one session"
+	}
+	byArchive := map[string][]string{}
+	for _, r := range picked {
+		byArchive[r.BackupName] = append(byArchive[r.BackupName], r.Summary.SessionID)
+	}
+	ops, err := p.operations(fromTarget)
+	if err != nil {
+		return err.Error()
 	}
 	var restored, forked, overwritten, skipped, errs int
 	for arch, ids := range byArchive {
-		res, err := backup.Restore(ctx, p.Config, backup.RestoreOptions{
-			From:          fromTarget,
-			ArchiveRef:    arch,
-			Filter:        backup.FilterOptions{Sessions: ids},
-			TargetHarness: toHarness,
-			DirOverride:   dirOverride,
-			Conflict:      conflict,
-		})
+		res, err := ops.Restore(ctx, prefs.toRestoreOptions(fromTarget, arch, ids, false))
 		if err != nil {
 			errs += len(ids)
 			continue
@@ -524,18 +516,22 @@ func (p *picker) restoreSelectedMerged(ctx context.Context, fromTarget string, r
 		skipped += res.Skipped
 		errs += res.Errors
 	}
-	return fmt.Sprintf("restored=%d forked=%d overwritten=%d skipped=%d errors=%d",
-		restored, forked, overwritten, skipped, errs)
+	return formatBackupRestoreSummary(restored, forked, overwritten, skipped, errs)
 }
 
-func (p *picker) previewBackupSession(ctx context.Context, fromTarget, archiveName, sessionID string) {
-	rec, _, err := backup.ReadSessionRecord(ctx, p.Config, archiveName, fromTarget, sessionID, nil)
+func (p *backupExplorer) previewBackupSession(ctx context.Context, fromTarget, archiveName, sessionID string) {
+	ops, err := p.operations(fromTarget)
 	if err != nil {
 		return
 	}
-	var lines []string
-	lines = append(lines, fmt.Sprintf("Session: %s (%s · %s)", rec.Origin.SessionID, rec.Origin.Harness, rec.Origin.Hostname))
-	lines = append(lines, fmt.Sprintf("Dir:     %s", rec.Origin.Dir))
+	rec, _, err := backup.ReadSessionRecord(ctx, ops.Config, archiveName, fromTarget, sessionID, nil)
+	if err != nil {
+		return
+	}
+	lines := []string{
+		fmt.Sprintf("Session: %s (%s · %s)", rec.Origin.SessionID, rec.Origin.Harness, rec.Origin.Hostname),
+		fmt.Sprintf("Dir:     %s", rec.Origin.Dir),
+	}
 	if rec.Meta.Name != "" {
 		lines = append(lines, fmt.Sprintf("Name:    %s", rec.Meta.Name))
 	}
@@ -565,9 +561,7 @@ func (p *picker) previewBackupSession(ctx context.Context, fromTarget, archiveNa
 	for {
 		maxW := min(88, max(44, p.sc.cols-6))
 		bodyRows := max(5, p.sc.rows-8)
-		if top > max(0, len(lines)-bodyRows) {
-			top = max(0, len(lines)-bodyRows)
-		}
+		top = clamp(top, 0, max(0, len(lines)-bodyRows))
 		end := min(len(lines), top+bodyRows)
 		body := make([]string, 0, end-top)
 		for _, ln := range lines[top:end] {
@@ -575,8 +569,7 @@ func (p *picker) previewBackupSession(ctx context.Context, fromTarget, archiveNa
 		}
 		heading := []string{view.ANSI("1;36", view.Clip("≡ Backup session preview · "+cmp.Or(rec.Meta.Name, rec.Summary.Title, rec.Origin.SessionID), maxW))}
 		footer := []string{view.ANSI("2", view.Clip("j/k scroll · Esc/q close", maxW))}
-		menu := &menuState{}
-		p.sc.render(p.backupOverlay(menu.box(p.sc, maxW, heading, body, footer)))
+		p.sc.render(p.backupOverlay((&menuState{}).box(p.sc, maxW, heading, body, footer)))
 		e, ok := <-p.sc.events
 		if !ok || e.t == evEOF || e.t == evEsc || e.t == evCtrlC {
 			return
@@ -584,24 +577,17 @@ func (p *picker) previewBackupSession(ctx context.Context, fromTarget, archiveNa
 		if p.sc.acceptResize(e) {
 			continue
 		}
-		switch e.t {
-		case evDown:
+		switch {
+		case e.t == evDown || e.t == evRune && e.r == 'j':
 			top++
-		case evUp:
-			top = max(0, top-1)
-		case evRune:
-			switch e.r {
-			case 'j':
-				top++
-			case 'k':
-				top = max(0, top-1)
-			case 'd':
-				top += max(1, bodyRows/2)
-			case 'u':
-				top = max(0, top-max(1, bodyRows/2))
-			case 'q':
-				return
-			}
+		case e.t == evUp || e.t == evRune && e.r == 'k':
+			top--
+		case e.t == evRune && e.r == 'd':
+			top += max(1, bodyRows/2)
+		case e.t == evRune && e.r == 'u':
+			top -= max(1, bodyRows/2)
+		case e.t == evRune && e.r == 'q':
+			return
 		}
 	}
 }
@@ -616,53 +602,31 @@ func (p *picker) pickBackupLocation(current string) (string, bool) {
 	}
 	items = append(items, "+ Custom path / URI (file://, s3://, sftp://)")
 
-	menu := &menuState{filter: backupFilterMode(p.Config.PopupVimOn())}
+	menu := &menuState{}
+	defer menu.stopHold()
 	for {
 		bodyRows := min(10, len(items))
 		menu.viewport(len(items), bodyRows)
 		maxW := min(76, max(44, p.sc.cols-6))
-		body := make([]string, 0, len(items))
-		for i, it := range items {
-			row := view.Clip(" "+it, maxW)
+		body := make([]string, 0, bodyRows)
+		for i := menu.top; i < min(len(items), menu.top+bodyRows); i++ {
+			row := view.Clip(" "+items[i], maxW)
 			if i == menu.cursor {
-				body = append(body, view.HighlightRow(row, maxW, true))
-			} else {
-				body = append(body, row)
+				row = view.HighlightRow(row, maxW, true)
 			}
+			body = append(body, row)
 		}
 		heading := []string{view.ANSI("1;36", "≡ Select backup location")}
 		footer := []string{view.ANSI("2", "j/k move · Enter choose · Esc cancel")}
 		p.sc.render(p.backupOverlay(menu.box(p.sc, maxW, heading, body, footer)))
-		e, ok := <-p.sc.events
-		if !ok || e.t == evEOF || e.t == evEsc || e.t == evCtrlC {
-			return "", false
-		}
-		if p.sc.acceptResize(e) {
+		e, handled := menu.next(p.sc, len(items), true, ev{t: evEnter})
+		if handled {
 			continue
 		}
-		switch e.t {
-		case evDown:
-			if menu.cursor < len(items)-1 {
-				menu.cursor++
-			}
-		case evUp:
-			if menu.cursor > 0 {
-				menu.cursor--
-			}
-		case evRune:
-			switch e.r {
-			case 'j':
-				if menu.cursor < len(items)-1 {
-					menu.cursor++
-				}
-			case 'k':
-				if menu.cursor > 0 {
-					menu.cursor--
-				}
-			case 'q':
-				return "", false
-			}
-		case evEnter:
+		switch {
+		case e.t == evEsc || e.t == evCtrlC || e.t == evRune && e.r == 'q':
+			return "", false
+		case e.t == evEnter:
 			if menu.cursor < len(p.Config.Backups) {
 				return p.Config.Backups[menu.cursor].Name, true
 			}
@@ -677,237 +641,138 @@ func (p *picker) promptBackupText(label, initial string) (string, bool) {
 	})
 }
 
-func (p *picker) backupListBox(locLabel string, entries []backup.BackupEntry, matches []int, query, notice string, menu *menuState) []string {
-	inner := min(88, max(44, p.sc.cols-6))
+func checkBox(on bool) string {
+	if on {
+		return "[x]"
+	}
+	return "[ ]"
+}
+
+func (p *picker) backupModalBox(maxW int, title, emptyMsg, defaultHelp, query, notice string, matches []int, menu *menuState, controls []menuControl, rowText func(int) string) []string {
+	inner := min(maxW, max(44, p.sc.cols-6))
 	bodyRows := p.backupBodyRows()
 	menu.viewport(len(matches), bodyRows)
 	end := min(len(matches), menu.top+bodyRows)
 
+	heading := []string{
+		view.ANSI("1;36", view.Clip(title, inner)),
+		view.Clip("filter ❯ "+query+menu.filter.caret(), inner),
+	}
+	var body []string
+	if len(matches) == 0 {
+		body = append(body, view.ANSI("2", emptyMsg))
+	} else {
+		for i := menu.top; i < end; i++ {
+			clipped := view.Clip(rowText(matches[i]), inner)
+			if i == menu.cursor {
+				clipped = view.HighlightRow(clipped, inner, true)
+			}
+			body = append(body, clipped)
+		}
+	}
+	menu.controls = controls
+	footer := []string{view.ANSI("2", view.Clip(cmp.Or(notice, defaultHelp), inner))}
+	return menu.box(p.sc, inner, heading, body, footer)
+}
+
+func (p *picker) backupListBox(locLabel string, entries []backup.BackupEntry, matches []int, query, notice string, menu *menuState) []string {
 	title := fmt.Sprintf("≡ Backups · %s (%d)", locLabel, len(entries))
 	if hint := menu.filter.hint(); hint != "" {
 		title += "  " + hint
 	}
-	heading := []string{
-		view.ANSI("1;36", view.Clip(title, inner)),
-		view.Clip("filter ❯ "+query+menu.filter.caret(), inner),
-	}
-	var body []string
-	if len(matches) == 0 {
-		body = append(body, view.ANSI("2", "  no backups found (press n to create one or L to switch location)"))
-	} else {
-		for i := menu.top; i < end; i++ {
-			e := entries[matches[i]]
-			var row string
+	return p.backupModalBox(88, title,
+		"  no backups found (press n to create one or L to switch location)",
+		"Enter explore · R restore full · m merged view · v verify · n new backup · L location · Esc close",
+		query, notice, matches, menu,
+		[]menuControl{
+			{text: " explore ", event: ev{t: evEnter}},
+			{text: " restore full (R) ", event: ev{t: evAction, r: 'r'}},
+			{text: " merged (m) ", event: ev{t: evAction, r: 'm'}},
+			{text: " new (n) ", event: ev{t: evAction, r: 'n'}},
+			{text: " location (L) ", event: ev{t: evAction, r: 'l'}},
+			{text: " close ", event: ev{t: evAction, r: 'q'}},
+		},
+		func(idx int) string {
+			e := entries[idx]
 			if e.Manifest != nil {
-				row = fmt.Sprintf(" %s  %-12s %-11s %3d sess  %7s  %s",
+				return fmt.Sprintf(" %s  %-12s %-11s %3d sess  %7s  %s",
 					e.Manifest.CreatedAt.UTC().Format("2006-01-02 15:04"),
 					e.Manifest.Hostname, e.Manifest.Kind, e.Manifest.SessionCount,
 					humanBytes(e.Object.Size), e.Object.Name)
-			} else {
-				row = fmt.Sprintf(" %s  %7s  %s", e.Object.ModTime.UTC().Format("2006-01-02 15:04"), humanBytes(e.Object.Size), e.Object.Name)
-				if e.Error != "" {
-					row += "  [err]"
-				}
 			}
-			clipped := view.Clip(row, inner)
-			if i == menu.cursor {
-				body = append(body, view.HighlightRow(clipped, inner, true))
-			} else {
-				body = append(body, clipped)
+			row := fmt.Sprintf(" %s  %7s  %s", e.Object.ModTime.UTC().Format("2006-01-02 15:04"), humanBytes(e.Object.Size), e.Object.Name)
+			if e.Error != "" {
+				row += "  [err]"
 			}
-		}
-	}
-	help := "Enter explore · R restore full · m merged view · v verify · n new backup · L location · Esc close"
-	if notice != "" {
-		help = notice
-	}
-	menu.controls = []menuControl{
-		{text: " explore ", event: ev{t: evEnter}},
-		{text: " restore full (R) ", event: ev{t: evAction, r: 'r'}},
-		{text: " merged (m) ", event: ev{t: evAction, r: 'm'}},
-		{text: " new (n) ", event: ev{t: evAction, r: 'n'}},
-		{text: " location (L) ", event: ev{t: evAction, r: 'l'}},
-		{text: " close ", event: ev{t: evAction, r: 'q'}},
-	}
-	footer := []string{view.ANSI("2", view.Clip(help, inner))}
-	return menu.box(p.sc, inner, heading, body, footer)
+			return row
+		})
 }
 
-func (p *picker) backupSessionsBox(archiveName string, m backup.Manifest, matches []int, selected map[string]bool, conflict backup.ConflictPolicy, dirOverride, toHarness, query, notice string, menu *menuState) []string {
-	inner := min(92, max(44, p.sc.cols-6))
-	bodyRows := p.backupBodyRows()
-	menu.viewport(len(matches), bodyRows)
-	end := min(len(matches), menu.top+bodyRows)
-
-	selN := 0
-	for _, s := range m.Sessions {
-		if selected[s.SessionID] {
-			selN++
-		}
-	}
-	opts := fmt.Sprintf("conflict=%s", conflict)
-	if dirOverride != "" {
-		opts += " dir=" + dirOverride
-	}
-	if toHarness != "" {
-		opts += " to=" + toHarness
-	}
-	title := fmt.Sprintf("≡ %s · %s (%d/%d sel · %s)", archiveName, m.Hostname, selN, len(m.Sessions), opts)
-	heading := []string{
-		view.ANSI("1;36", view.Clip(title, inner)),
-		view.Clip("filter ❯ "+query+menu.filter.caret(), inner),
-	}
-	var body []string
-	if len(matches) == 0 {
-		body = append(body, view.ANSI("2", "  no matching sessions"))
-	} else {
-		for i := menu.top; i < end; i++ {
-			s := m.Sessions[matches[i]]
-			box := "[ ]"
-			if selected[s.SessionID] {
-				box = "[x]"
-			}
-			label := cmp.Or(s.Name, s.Title, s.SessionID)
-			row := fmt.Sprintf(" %s %-9s %3d msgs  %-22s  %s", box, s.Harness, s.MessageCount, view.Clip(s.Dir, 22), label)
-			clipped := view.Clip(row, inner)
-			if i == menu.cursor {
-				body = append(body, view.HighlightRow(clipped, inner, true))
-			} else {
-				body = append(body, clipped)
-			}
-		}
-	}
-	help := "Space mark · a all · p preview · Enter/R restore · o conflict · d dir · h harness · Esc back"
-	if notice != "" {
-		help = notice
-	}
-	menu.controls = []menuControl{
-		{text: fmt.Sprintf(" restore (%d) ", selN), event: ev{t: evAction, r: 'r'}},
-		{text: " restore all ", event: ev{t: evAction, r: 'A'}},
-		{text: " back ", event: ev{t: evAction, r: 'q'}},
-	}
-	footer := []string{view.ANSI("2", view.Clip(help, inner))}
-	return menu.box(p.sc, inner, heading, body, footer)
+func (p *picker) backupSessionsBox(archiveName string, m backup.Manifest, matches []int, selected map[string]bool, prefs backupRestoreOpts, query, notice string, menu *menuState) []string {
+	selN := countSelectedKeys(m.Sessions, selected, func(s backup.SessionSummary) string { return s.SessionID })
+	title := fmt.Sprintf("≡ %s · %s (%d/%d sel · %s)", archiveName, m.Hostname, selN, len(m.Sessions), prefs.summary())
+	return p.backupModalBox(92, title,
+		"  no matching sessions",
+		"Space mark · a all · p preview · Enter/R restore · o conflict · d dir · h harness · Esc back",
+		query, notice, matches, menu,
+		[]menuControl{
+			{text: fmt.Sprintf(" restore (%d) ", selN), event: ev{t: evAction, r: 'r'}},
+			{text: " restore all ", event: ev{t: evAction, r: 'A'}},
+			{text: " back ", event: ev{t: evAction, r: 'q'}},
+		},
+		func(idx int) string {
+			s := m.Sessions[idx]
+			return fmt.Sprintf(" %s %-9s %3d msgs  %-22s  %s",
+				checkBox(selected[s.SessionID]), s.Harness, s.MessageCount,
+				view.Clip(s.Dir, 22), cmp.Or(s.Name, s.Title, s.SessionID))
+		})
 }
 
-func (p *picker) backupMergedBox(locLabel string, rows []backup.MergedSession, matches []int, selected map[string]bool, conflict backup.ConflictPolicy, dirOverride, toHarness, query, notice string, menu *menuState) []string {
-	inner := min(92, max(44, p.sc.cols-6))
-	bodyRows := p.backupBodyRows()
-	menu.viewport(len(matches), bodyRows)
-	end := min(len(matches), menu.top+bodyRows)
-
-	selN := 0
-	for _, r := range rows {
-		if selected[mergedKey(r)] {
-			selN++
-		}
-	}
-	opts := fmt.Sprintf("conflict=%s", conflict)
-	if dirOverride != "" {
-		opts += " dir=" + dirOverride
-	}
-	if toHarness != "" {
-		opts += " to=" + toHarness
-	}
-	title := fmt.Sprintf("≡ All Backed-up Sessions · %s (%d/%d sel · %s)", locLabel, selN, len(rows), opts)
-	heading := []string{
-		view.ANSI("1;36", view.Clip(title, inner)),
-		view.Clip("filter ❯ "+query+menu.filter.caret(), inner),
-	}
-	var body []string
-	if len(matches) == 0 {
-		body = append(body, view.ANSI("2", "  no backed-up sessions found"))
-	} else {
-		for i := menu.top; i < end; i++ {
-			r := rows[matches[i]]
-			box := "[ ]"
-			if selected[mergedKey(r)] {
-				box = "[x]"
-			}
-			label := cmp.Or(r.Summary.Name, r.Summary.Title, r.Summary.SessionID)
-			row := fmt.Sprintf(" %s %-10s %-8s %s  %s",
-				box, view.Clip(r.Hostname, 10), r.Summary.Harness,
-				r.BackupTime.UTC().Format("01-02 15:04"), label)
-			clipped := view.Clip(row, inner)
-			if i == menu.cursor {
-				body = append(body, view.HighlightRow(clipped, inner, true))
-			} else {
-				body = append(body, clipped)
-			}
-		}
-	}
-	help := "Space mark · a all · p preview · Enter/R restore · o conflict · d dir · h harness · m files · L loc · Esc close"
-	if notice != "" {
-		help = notice
-	}
-	menu.controls = []menuControl{
-		{text: fmt.Sprintf(" restore (%d) ", selN), event: ev{t: evAction, r: 'r'}},
-		{text: " files (m) ", event: ev{t: evAction, r: 'm'}},
-		{text: " location (L) ", event: ev{t: evAction, r: 'l'}},
-		{text: " close ", event: ev{t: evAction, r: 'q'}},
-	}
-	footer := []string{view.ANSI("2", view.Clip(help, inner))}
-	return menu.box(p.sc, inner, heading, body, footer)
+func (p *picker) backupMergedBox(locLabel string, rows []backup.MergedSession, matches []int, selected map[string]bool, prefs backupRestoreOpts, query, notice string, menu *menuState) []string {
+	selN := countSelectedKeys(rows, selected, mergedKey)
+	title := fmt.Sprintf("≡ All Backed-up Sessions · %s (%d/%d sel · %s)", locLabel, selN, len(rows), prefs.summary())
+	return p.backupModalBox(92, title,
+		"  no backed-up sessions found",
+		"Space mark · a all · p preview · Enter/R restore · o conflict · d dir · h harness · m files · L loc · Esc close",
+		query, notice, matches, menu,
+		[]menuControl{
+			{text: fmt.Sprintf(" restore (%d) ", selN), event: ev{t: evAction, r: 'r'}},
+			{text: " files (m) ", event: ev{t: evAction, r: 'm'}},
+			{text: " location (L) ", event: ev{t: evAction, r: 'l'}},
+			{text: " close ", event: ev{t: evAction, r: 'q'}},
+		},
+		func(idx int) string {
+			r := rows[idx]
+			return fmt.Sprintf(" %s %-10s %-8s %s  %s",
+				checkBox(selected[mergedKey(r)]), view.Clip(r.Hostname, 10), r.Summary.Harness,
+				r.BackupTime.UTC().Format("01-02 15:04"), cmp.Or(r.Summary.Name, r.Summary.Title, r.Summary.SessionID))
+		})
 }
 
 func matchBackupEntries(entries []backup.BackupEntry, query string) []int {
-	out := make([]int, len(entries))
-	for i := range out {
-		out[i] = i
-	}
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return out
-	}
-	pat := fuzzy.Compile(q)
-	return appendMatches(out[:0], out, func(i int) bool {
-		e := entries[i]
+	return filterIndices(entries, query, func(e backup.BackupEntry) string {
 		hay := e.Object.Name
 		if e.Manifest != nil {
 			hay += " " + e.Manifest.Hostname + " " + e.Manifest.NodeID + " " + e.Manifest.Kind + " " + e.Manifest.BackupID
 		}
-		return pat.Matches(hay)
+		return hay
 	})
 }
 
 func matchSessionSummaries(items []backup.SessionSummary, query string) []int {
-	out := make([]int, len(items))
-	for i := range out {
-		out[i] = i
-	}
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return out
-	}
-	pat := fuzzy.Compile(q)
-	return appendMatches(out[:0], out, func(i int) bool {
-		s := items[i]
-		hay := strings.Join([]string{s.SessionID, s.Harness, s.Name, s.Title, s.Dir, s.Group, s.Model, strings.Join(s.Labels, " ")}, " ")
-		return pat.Matches(hay)
+	return filterIndices(items, query, func(s backup.SessionSummary) string {
+		return strings.Join([]string{s.SessionID, s.Harness, s.Name, s.Title, s.Dir, s.Group, s.Model, strings.Join(s.Labels, " ")}, " ")
 	})
 }
 
 func matchMergedSessions(rows []backup.MergedSession, query string) []int {
-	out := make([]int, len(rows))
-	for i := range out {
-		out[i] = i
-	}
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return out
-	}
-	pat := fuzzy.Compile(q)
-	return appendMatches(out[:0], out, func(i int) bool {
-		r := rows[i]
+	return filterIndices(rows, query, func(r backup.MergedSession) string {
 		s := r.Summary
-		hay := strings.Join([]string{r.Hostname, r.NodeID, r.BackupName, s.SessionID, s.Harness, s.Name, s.Title, s.Dir, s.Group, s.Model}, " ")
-		return pat.Matches(hay)
+		return strings.Join([]string{r.Hostname, r.NodeID, r.BackupName, s.SessionID, s.Harness, s.Name, s.Title, s.Dir, s.Group, s.Model}, " ")
 	})
 }
 
-func mergedKey(r backup.MergedSession) string {
-	return r.BackupName + "/" + r.Summary.SessionID
-}
+func mergedKey(r backup.MergedSession) string { return r.BackupName + "/" + r.Summary.SessionID }
 
 func backupFilterMode(vim bool) filterMode {
 	if vim {

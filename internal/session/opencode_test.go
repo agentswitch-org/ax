@@ -134,6 +134,17 @@ func TestOpencodeV2AndIndependentStores(t *testing.T) {
 		if len(got) != 1 || got[0].CtxTok != 23 || got[0].Model != "fixture-model" {
 			t.Fatalf("v2 session missing: %+v", got)
 		}
+		generation, err := DeletionGeneration(got[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (Deletions{got[0].ID: generation}).Save(); err != nil {
+			t.Fatal(err)
+		}
+		resetIndexCache()
+		if rows := IndexSaved(cfg); len(rows) != 0 {
+			t.Fatalf("disk cache lost native revision: %+v", rows)
+		}
 		files = append(files, got[0].File)
 		data, err := os.ReadFile(got[0].File)
 		want := []string{"first", "second"}[i]

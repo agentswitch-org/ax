@@ -125,14 +125,7 @@ func readEvents(tty *os.File, out chan<- ev, stop <-chan struct{}, done chan<- s
 		}
 		n, err := readConsoleInput(h, recs[:])
 		if err != nil {
-			select {
-			case <-stop:
-			default:
-				select {
-				case out <- ev{t: evEOF}:
-				default:
-				}
-			}
+			emitEOF(out, stop)
 			return
 		}
 		for i := uint32(0); i < n; i++ {
@@ -153,6 +146,13 @@ func readEvents(tty *os.File, out chan<- ev, stop <-chan struct{}, done chan<- s
 				repeat := int(k.repeatCount)
 				if repeat < 1 {
 					repeat = 1
+				}
+				if bracketedPasteMode.Load() {
+					ctrl := k.controlKeyState&(windows.LEFT_CTRL_PRESSED|windows.RIGHT_CTRL_PRESSED) != 0
+					if (k.virtualKeyCode == windows.VK_RETURN && (ctrl || k.controlKeyState&windows.SHIFT_PRESSED != 0)) ||
+						(ctrl && k.virtualKeyCode == 'X') {
+						repeat = 1
+					}
 				}
 				for ; repeat > 0; repeat-- {
 					if !emitKeyRecord(out, stop, k, &pendingHigh) {
@@ -249,8 +249,19 @@ func emitConsoleMouse(out chan<- ev, stop <-chan struct{}, r [4]uint32, buttons 
 
 func emitKeyRecord(out chan<- ev, stop <-chan struct{}, k *keyEventRecord, pendingHigh *uint16) bool {
 	state := k.controlKeyState
+	shift := state&windows.SHIFT_PRESSED != 0
 	ctrl := state&(windows.LEFT_CTRL_PRESSED|windows.RIGHT_CTRL_PRESSED) != 0
 	alt := state&(windows.LEFT_ALT_PRESSED|windows.RIGHT_ALT_PRESSED) != 0
+	if bracketedPasteMode.Load() && k.virtualKeyCode == windows.VK_RETURN && !alt {
+		if shift && !ctrl {
+			*pendingHigh = 0
+			return sendEv(out, stop, ev{t: evShiftEnter})
+		}
+		if ctrl && !shift {
+			*pendingHigh = 0
+			return sendEv(out, stop, ev{t: evCtrl, r: 'r'})
+		}
+	}
 	c := k.unicodeChar
 	if c == 0 {
 		*pendingHigh = 0

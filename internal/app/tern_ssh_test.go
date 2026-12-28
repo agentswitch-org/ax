@@ -20,6 +20,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/creack/pty"
@@ -81,6 +82,7 @@ func TestTernSSHViewer(t *testing.T) {
 		}
 	}
 	if os.Getenv("AX_TEST_TERN_PICKER") == "1" {
+		s.ObservedOnly = os.Getenv("AX_TEST_TERN_OBSERVED") == "1"
 		cfg, err := config.Load()
 		must(err)
 		m := mux.NewForConfig(cfg)
@@ -119,7 +121,7 @@ func TestTernSSHViewer(t *testing.T) {
 	must(err)
 	prepare := func(block int, dest, id string) (int, func()) {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), exe, "-t", dest, "'ax'", "'attach'", "'"+id+"'", "'--args'", "''")
+		cmd := exec.CommandContext(t.Context(), exe, "-t", dest, "env AX_ORIGIN_CLIENT=ssh:peer 'ax'", "'attach'", "'"+id+"'", "'--args'", "''")
 		cmd.Args[0] = "ssh"
 		cmd.Env = append(os.Environ(), "AX_TEST_TERN_SSH=1")
 		in, err := cmd.StdinPipe()
@@ -145,15 +147,18 @@ func TestTernSSHViewer(t *testing.T) {
 		must(os.Truncate("actions", 0))
 	}
 	launch := func(block int, dest, id, label string) string {
-		return fmt.Sprintf("new %d [/usr/bin/env] [TERM=xterm-256color] [ssh] [-t] [%s] ['ax'] ['attach'] ['%s'] ['--args'] ['']\nSSH TERM=xterm-256color\nrename %d [%s]\nfocus %d\n", block, dest, id, block, label, block)
+		return fmt.Sprintf("new %d [/usr/bin/env] [TERM=xterm-256color] [ssh] [-t] [%s] [env AX_ORIGIN_CLIENT=ssh:peer 'ax'] ['attach'] ['%s'] ['--args'] ['']\nSSH TERM=xterm-256color\nrename %d [%s]\nfocus %d\n", block, dest, id, block, label, block)
 	}
 	const title = "peer:only·omp · RemoteDesign"
-	enter := func() {
+	enter := func(observed bool) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestTernSSHViewer$")
 		cmd.Env = append(os.Environ(), "AX_TEST_TERN_PICKER=1")
+		if observed {
+			cmd.Env = append(cmd.Env, "AX_TEST_TERN_OBSERVED=1")
+		}
 		tty, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 35, Cols: 140})
 		must(err)
 		defer tty.Close()
@@ -177,22 +182,42 @@ func TestTernSSHViewer(t *testing.T) {
 		}
 		_, err = tty.WriteString(keys)
 		must(err)
+		if observed {
+			text.Reset()
+			for !strings.Contains(view.StripANSI(text.String()), "journal") {
+				n, err := tty.Read(buf)
+				text.Write(buf[:n])
+				if err != nil {
+					cmd.Wait()
+					t.Fatalf("Enter on observed peer did not stay in picker: %v: %s", err, text.String())
+				}
+			}
+			_, err = tty.WriteString("\x03")
+			must(err)
+		}
 		_, _ = io.Copy(&text, tty)
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("Enter: %v: %s", err, text.String())
 		}
 	}
 	prepare(5, "box", s.ID)
-	enter()
+	must(os.WriteFile("actions", nil, 0600))
+	enter(true)
+	check("")
+	if !meta.OpenedAt("peer/chat").IsZero() {
+		t.Fatal("rejected peer visit acknowledged activity")
+	}
+	enter(false)
 	check(launch(5, "box", s.ID, title))
 	must(os.WriteFile("name-5", []byte("My tab\n"), 0600))
-	enter()
+	enter(false)
 	check("focus 5\n")
 	if meta.OpenedAt("peer/chat").IsZero() || !meta.OpenedAt("chat").IsZero() {
 		t.Fatal("visit was not recorded under the exact remote key")
 	}
 	a := App{mux: mux.NewForConfig(cfg)}
-	_, inv, err := a.sessionWindowsWithInventory(cfg, []session.Session{s})
+	batch := service.OpenBatch{Config: cfg, Mux: a.mux, Sessions: []session.Session{s}}
+	inv, err := batch.Inventory()
 	must(err)
 	if len(inv.LiveSessions) != 0 || len(inv.Panes) != 2 || inv.Panes[1].SessionID != "" {
 		t.Fatalf("viewer adopted as a local Session: %+v", inv.Panes)

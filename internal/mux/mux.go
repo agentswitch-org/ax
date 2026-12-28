@@ -85,6 +85,7 @@ type Pane struct {
 	rootPID                       int
 	rawCmd                        string
 	Dead                          bool
+	Managed                       bool // PID is the attached terminal client, not the supervised harness.
 	SessionVerified               bool
 	fgRejected                    bool
 	unverifiedStart               bool
@@ -123,8 +124,19 @@ func IsInteractiveShell(cmd string) bool { return isInteractiveShell(cmd) }
 func (p Pane) Target() string { return cmp.Or(p.ID, p.Window, p.Locator) }
 
 func New(name string) Multiplexer {
-	eff := EffectiveName(name)
+	return newMux(name, nil)
+}
+
+func newMux(name string, cfg *config.Config) Multiplexer {
+	eff := effectiveNameForConfig(name, runtime.GOOS, cfg)
 	switch eff {
+	case "rex":
+		if !rexCaller() {
+			if r, ok := probedRex(); ok {
+				return r
+			}
+		}
+		return currentRex()
 	case "tern":
 		return currentTern()
 	case "zellij":
@@ -141,8 +153,8 @@ func New(name string) Multiplexer {
 		if fn := lookupFactory(eff); fn != nil {
 			return fn()
 		}
-		if a, ok := lookupMuxAdapter(eff); ok {
-			return newExternalMux(a)
+		if a, ok := resolveMuxAdapter(eff, cfg); ok {
+			return newExternalMux(a, cfg)
 		}
 		return none{}
 	}
@@ -153,17 +165,21 @@ func EffectiveName(name string) string {
 }
 
 func effectiveName(name, goos string) string {
+	return effectiveNameForConfig(name, goos, nil)
+}
+
+func effectiveNameForConfig(name, goos string, cfg *config.Config) string {
 	switch name {
 	case "process":
 		return "none"
-	case "tern", "zellij", "none", "tmux", "herdr", "herdr-app":
+	case "rex", "tern", "zellij", "none", "tmux", "herdr", "herdr-app":
 		return name
 	}
 	if name != "" {
 		if lookupFactory(name) != nil {
 			return name
 		}
-		if _, ok := lookupMuxAdapter(name); ok {
+		if _, ok := resolveMuxAdapter(name, cfg); ok {
 			return name
 		}
 	}
@@ -193,6 +209,9 @@ func detectedName(goos string) string {
 	if goos != "windows" && (tmux{}).Active() {
 		return "tmux"
 	}
+	if goos != "windows" && rexCaller() {
+		return "rex"
+	}
 	if goos != "windows" && ternCaller() {
 		return "tern"
 	}
@@ -221,7 +240,7 @@ func prefixedName(name, configured, fallback string) string {
 
 type none struct{}
 
-var errNoMux = errors.New("no multiplexer backend; run inside tmux or configure a multiplexer")
+var errNoMux = errors.New("no active Client; run inside tmux or configure a Client")
 
 func (none) Active() bool                            { return false }
 func (none) HasWindows() bool                        { return false }
@@ -251,12 +270,9 @@ func (t tmux) OpenWithEndpoint(dir, title, cmd, sessionID, target, endpoint stri
 	if err != nil {
 		return err
 	}
-	if dir == "" && endpoint == "" && remoteEndpointUsesRelativePaths(cfg, sessionID) {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil || wd == "" {
-			return fmt.Errorf("resolve working directory for remote tmux launch %q: %w", sessionID, wdErr)
-		}
-		dir = wd
+	dir, err = resolveRemoteLaunchDir(cfg, sessionID, endpoint, dir, "remote tmux launch")
+	if err != nil {
+		return err
 	}
 	ep := cmp.Or(endpoint, remoteEndpointTagForSessionInDir(cfg, sessionID, dir))
 	cmd, err = tmuxWindowCommandWithEndpoint(cmd, sessionID, ep, cfg)
@@ -283,18 +299,19 @@ func (t tmux) OpenWithEndpoint(dir, title, cmd, sessionID, target, endpoint stri
 	if err != nil {
 		return err
 	}
-	wid, err := tmuxOutput(windowArgs(dir, prefixedName(title, cfg.MuxPrefix, ""), cmd, target, focus)...)
+	winTarget := target
+	if winTarget == "" && os.Getenv("TMUX") != "" {
+		if _, _, callingSession := tmuxPopupAddress(os.Getenv("TMUX")); callingSession != "" {
+			winTarget = callingSession
+		}
+	}
+	wid, err := tmuxOutput(windowArgs(dir, prefixedName(title, cfg.MuxPrefix, ""), cmd, winTarget, focus)...)
 	if err != nil {
 		cleanup()
 		return err
 	}
 	if wid != "" && sessionID != "" {
-		_ = runTmux("set-option", "-p", "-t", wid, "@ax_session", sessionID)
-		if ep != "" {
-			_ = runTmux("set-option", "-p", "-t", wid, "@ax_endpoint", ep)
-		} else {
-			_ = runTmux("set-option", "-pu", "-t", wid, "@ax_endpoint")
-		}
+		tagTmuxPane(wid, sessionID, ep)
 	}
 	rememberPane("tmux", "", wid, sessionID)
 	if target != "" && focus {
@@ -314,14 +331,6 @@ func tmuxPaneDiedHook() string {
 		`set-option -pu remain-on-exit`
 }
 
-func tmuxWindowCommand(cmd, sessionID string, cfg config.Config) (string, error) {
-	return tmuxWindowCommandInDir(cmd, sessionID, "", cfg)
-}
-
-func tmuxWindowCommandInDir(cmd, sessionID, dir string, cfg config.Config) (string, error) {
-	return tmuxWindowCommandWithEndpoint(cmd, sessionID, remoteEndpointTagForSessionInDir(cfg, sessionID, dir), cfg)
-}
-
 func tmuxWindowCommandWithEndpoint(cmd, sessionID, endpoint string, cfg config.Config) (string, error) {
 	var setup []string
 	if sessionID != "" {
@@ -339,7 +348,7 @@ func tmuxWindowCommandWithEndpoint(cmd, sessionID, endpoint string, cfg config.C
 	if len(setup) == 0 {
 		return cmd, nil
 	}
-	binary, err := exec.LookPath("tmux")
+	binary, err := tmuxExecutable()
 	if err != nil {
 		return "", err
 	}
@@ -348,10 +357,61 @@ func tmuxWindowCommandWithEndpoint(cmd, sessionID, endpoint string, cfg config.C
 
 const muxCmdTimeout = 5 * time.Second
 
+// Rex launches the picker without a login shell, in the source block's cwd.
+// Don't run a mise shim there: project settings could select a different
+// executable. Use only an unambiguous installed version, not a moving alias.
+func tmuxExecutable() (string, error) {
+	path, err := exec.LookPath("tmux")
+	if !rexCaller() {
+		return path, err
+	}
+	home := os.Getenv("HOME")
+	data := cmp.Or(os.Getenv("XDG_DATA_HOME"), filepath.Join(home, ".local", "share"))
+	mise := cmp.Or(os.Getenv("MISE_DATA_DIR"), filepath.Join(data, "mise"))
+	if err == nil && filepath.IsAbs(path) && (os.Getenv("AX_REX_ORIGIN") == "" || path != filepath.Join(mise, "shims", "tmux")) {
+		return path, nil
+	}
+	// Never search relative to the picker, even with GODEBUG=execerrdot=0.
+	if filepath.IsAbs(home) {
+		if bin, err := filepath.EvalSymlinks(filepath.Join(home, ".local", "bin", "tmux")); err == nil && filepath.Base(bin) == "tmux" {
+			if bin, err := exec.LookPath(bin); err == nil {
+				return bin, nil
+			}
+		}
+	}
+	if filepath.IsAbs(mise) {
+		root := filepath.Join(mise, "installs", "tmux")
+		versions, _ := os.ReadDir(root)
+		var installed string
+		for _, v := range versions {
+			if !v.IsDir() || !isVersionSuffix(v.Name()) {
+				continue
+			}
+			for _, sub := range []string{"", "bin"} {
+				bin := filepath.Join(root, v.Name(), sub, "tmux")
+				if info, err := os.Lstat(bin); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+					if installed != "" {
+						return "", errors.New("multiple tmux installations; run ax from Rex with tmux on PATH")
+					}
+					installed = bin
+				}
+			}
+		}
+		if installed != "" {
+			return installed, nil
+		}
+	}
+	return "", &exec.Error{Name: "tmux", Err: exec.ErrNotFound}
+}
+
 func tmuxOutput(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), muxCmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "tmux", args...).CombinedOutput()
+	bin, err := tmuxExecutable()
+	if err != nil {
+		return "", err
+	}
+	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if err != nil {
 		return "", fmt.Errorf("tmux %s: %w: %s", args[0], err, text)
@@ -362,7 +422,11 @@ func tmuxOutput(args ...string) (string, error) {
 func tmuxStdout(args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), muxCmdTimeout)
 	defer cancel()
-	return exec.CommandContext(ctx, "tmux", args...).Output()
+	bin, err := tmuxExecutable()
+	if err != nil {
+		return nil, err
+	}
+	return exec.CommandContext(ctx, bin, args...).Output()
 }
 
 func runTmux(args ...string) error {
@@ -486,11 +550,9 @@ func SessionPane(panes []Pane, id string) (Pane, bool) {
 			idFallback = p
 			continue
 		}
-		if !strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) && !interpreter(p.Cmd) && !(p.ScreenObserved && p.ScreenThreadID != id) {
+		if !strings.Contains(id, "/") && p.SessionID == "" && p.Tag == id && !p.fgRejected && !p.paneUnverifiedPi && !isInteractiveShell(p.Cmd) && !interpreter(p.Cmd) && !(p.ScreenObserved && p.ScreenThreadID != id) {
 			n, hs := loadCfg()
-			checkPane := p
-			checkPane.fgRejected = false
-			if !IsOMPPane(checkPane) && !isOpenCodePaneForConfig(checkPane, n, hs) && !isFormatPaneForConfig(checkPane, n, hs, "pi") {
+			if !IsOMPPane(p) && !isOpenCodePaneForConfig(p, n, hs) && !isFormatPaneForConfig(p, n, hs, "pi") && !isNonInteractivePaneStart(p, cmp.Or(p.harnessForConfig(n, hs), normalizeExecBase(p.Cmd)), hs) {
 				idFallback = p
 			}
 		}
@@ -524,38 +586,32 @@ func (p Pane) Harness(names map[string]bool) string {
 	return p.harnessForConfig(names, nil)
 }
 
-func (p Pane) harnessForConfig(names map[string]bool, harnesses []config.Harness) string {
-	if p.Agent != "" {
-		return p.Agent
-	}
-	if p.fgRejected || p.Shell() {
-		return ""
-	}
-	if cmd := filepath.Base(p.Cmd); !interpreter(cmd) && names[cmd] {
-		return cmd
-	}
-	if interpreter(p.Cmd) {
-		commands, _ := shell.Commands(p.Start)
-		for _, raw := range commands {
-			argv := unwrapEnvFields(raw)
-			if len(argv) == 0 {
+func (p Pane) HarnessForConfig(names map[string]bool, harnesses []config.Harness) string {
+	return p.harnessForConfig(names, harnesses)
+}
+
+func findHarnessInStart(start string, names map[string]bool, getHarnesses func() []config.Harness, checkInteractive, exactArgv bool) string {
+	commands, _ := shell.Commands(start)
+	for _, raw := range commands {
+		argv := unwrapEnvFields(raw)
+		if len(argv) == 0 {
+			continue
+		}
+		base := filepath.Base(argv[0])
+		if !interpreter(base) && names[base] {
+			if checkInteractive && isNonInteractiveHarnessArgv(base, argv, getHarnesses(), exactArgv) {
 				continue
 			}
-			base := filepath.Base(argv[0])
-			if !interpreter(base) && names[base] {
-				return base
-			}
-			if interpreter(base) {
-				if script, ok := interpreterScriptArg(base, argv[1:]); ok {
-					hs := harnesses
-					if hs == nil {
-						if cfg, err := config.Load(); err == nil {
-							hs = cfg.Harnesses
-						}
+			return base
+		}
+		if interpreter(base) {
+			if script, ok := interpreterScriptArg(base, argv[1:]); ok {
+				hs := getHarnesses()
+				if hName := matchInterpreterScriptHarness(script, names, hs); hName != "" {
+					if checkInteractive && isNonInteractiveHarnessArgv(hName, argv, hs, exactArgv) {
+						continue
 					}
-					if hName := matchInterpreterScriptHarness(script, names, hs); hName != "" {
-						return hName
-					}
+					return hName
 				}
 			}
 		}
@@ -563,8 +619,302 @@ func (p Pane) harnessForConfig(names map[string]bool, harnesses []config.Harness
 	return ""
 }
 
-func PaneCmdMayOwnTag(p Pane, names map[string]bool) bool {
-	return paneCmdMayOwnTag(p, names)
+func (p Pane) harnessForConfig(names map[string]bool, harnesses []config.Harness) string {
+	if p.Agent != "" {
+		return p.Agent
+	}
+	if p.fgRejected || p.Shell() {
+		return ""
+	}
+	loadHarnesses := func() []config.Harness {
+		if harnesses != nil {
+			return harnesses
+		}
+		if cfg, err := config.Load(); err == nil {
+			harnesses = cfg.Harnesses
+		}
+		return harnesses
+	}
+	if cmd := filepath.Base(p.Cmd); !interpreter(cmd) && names[cmd] {
+		if isNonInteractivePaneStart(p, cmd, loadHarnesses()) {
+			return ""
+		}
+		return cmd
+	}
+	if interpreter(p.Cmd) {
+		return findHarnessInStart(p.Start, names, loadHarnesses, true, !p.unverifiedStart)
+	}
+	return ""
+}
+
+func hasPlainWordAfter(args []string) bool {
+	for _, tok := range args {
+		if tok == "--" {
+			return false
+		}
+		if !strings.HasPrefix(tok, "-") {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexValueFlag(flag string) bool {
+	switch flag {
+	case "--model", "-m", "--config", "-c", "--cd", "-C", "--sandbox", "-s",
+		"--ask-for-approval", "-a", "--profile", "-p", "--enable", "--disable",
+		"--image", "-i", "--add-dir", "--local-provider", "--remote",
+		"--remote-auth-token-env", "--env":
+		return true
+	}
+	return false
+}
+
+func isGeneralHarnessValueFlag(flag string) bool {
+	switch flag {
+	case "-m", "--model", "-s", "--session", "--session-id", "-r", "--resume",
+		"--conversation", "--agent", "--title", "--dir", "--cwd", "-C", "--cd",
+		"--port", "--hostname", "--log-level", "-f", "--file", "--provider",
+		"--thinking", "--permission-mode", "--effort", "--add-dir", "--tools",
+		"--allowedTools", "--allowed-tools", "--disallowedTools",
+		"--system-prompt", "--append-system-prompt", "--output-format",
+		"--input-format", "--mcp-config", "--settings", "--setting-sources",
+		"--fallback-model", "--max-turns", "--max-budget-usd", "--extension",
+		"-e", "--config", "--profile":
+		return true
+	}
+	return false
+}
+
+// isNonInteractiveHarnessArgv reports whether argv invokes a known helper,
+// daemon, server, or one-shot subcommand/flag of harnessName rather than an
+// interactive TUI Session. When exactArgv is false (flattened ps output),
+// ordinary English words that could begin a prompt require no trailing plain
+// prose words, while unambiguous daemon/server subcommands and flags still match.
+func isNonInteractiveHarnessArgv(harnessName string, argv []string, harnesses []config.Harness, exactArgv bool) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	execArgs := unwrapEnvFields(argv)
+	if len(execArgs) == 0 {
+		return false
+	}
+	argStart := 1
+	if bin := filepath.Base(execArgs[0]); interpreter(bin) {
+		_, idx := interpreterScriptArgIndex(bin, execArgs[1:])
+		if idx < 0 {
+			return false
+		}
+		argStart = idx + 2
+	}
+	if argStart >= len(execArgs) {
+		return false
+	}
+	args := execArgs[argStart:]
+	format := formatForHarnessName(harnessName, harnesses)
+	if format == "" {
+		format = strings.ToLower(strings.TrimSpace(harnessName))
+	}
+	if format == "codex" {
+		for _, arg := range args {
+			if arg == "--" {
+				break
+			}
+			flag, _, _ := strings.Cut(arg, "=")
+			if flag == "-h" || flag == "--help" || flag == "-V" || flag == "--version" {
+				return true
+			}
+		}
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				return false
+			}
+			flag, _, hasEq := strings.Cut(arg, "=")
+			if isCodexValueFlag(flag) {
+				if !hasEq && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			switch arg {
+			case "resume", "fork":
+				return false
+			case "app-server", "mcp-server", "exec-server", "mcp", "remote-control",
+				"migrate-rollouts", "migrate-nfs-db", "completion", "doctor":
+				return true
+			case "exec", "e", "review", "login", "logout", "plugin", "agents", "app",
+				"update", "sandbox", "debug", "queue", "archive", "delete",
+				"unarchive", "features", "help":
+				return exactArgv || !hasPlainWordAfter(args[i+1:])
+			}
+			return false
+		}
+		return false
+	}
+	ompSelected := format == "omp" && live.OMPHasSelector(args)
+	if ompSelected {
+		args = args[2:]
+	}
+	seenPositional := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return false
+		}
+		flag, _, hasEq := strings.Cut(arg, "=")
+		switch flag {
+		case "--print", "-p", "--help", "-h", "--version", "-V", "--non-interactive", "--headless":
+			return true
+		case "--mode", "--export", "--list-models":
+			if format == "pi" || format == "omp" {
+				return true
+			}
+		case "--prompt":
+			if format == "antigravity" || format == "grok" {
+				return true
+			}
+		}
+		if strings.HasPrefix(arg, "-") {
+			if isGeneralHarnessValueFlag(flag) && !hasEq && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if seenPositional {
+			continue
+		}
+		seenPositional = true
+		switch format {
+		case "opencode":
+			switch arg {
+			case "serve", "web", "acp", "mcp", "completion", "uninstall", "upgrade", "debug", "db":
+				return true
+			case "run", "auth", "models", "agent", "session", "stats", "export", "import", "github":
+				return exactArgv || !hasPlainWordAfter(args[i+1:])
+			}
+		case "claude":
+			switch arg {
+			case "mcp", "setup-token", "doctor", "remote-control":
+				return true
+			case "auth", "plugin", "agents", "install", "update", "upgrade":
+				return exactArgv || !hasPlainWordAfter(args[i+1:])
+			}
+		case "omp", "pi":
+			if format == "omp" && live.OMPUtility(arg) {
+				return exactArgv || !hasPlainWordAfter(args[i+1:])
+			}
+			if ompSelected {
+				continue // e.g. "list" is a prompt; later flags can still select print mode.
+			}
+			switch arg {
+			case "serve", "rpc", "mcp", "daemon":
+				return true
+			case "session", "install", "remove", "update", "list", "config", "stats", "export":
+				return exactArgv || !hasPlainWordAfter(args[i+1:])
+			}
+		default:
+			switch arg {
+			case "app-server", "mcp-server", "exec-server", "serve", "acp", "rpc", "daemon":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// paneCandidateHarness identifies the harness name a pane's foreground command
+// or argv appears to invoke by executable/script name alone, before applying
+// non-interactive helper/daemon exclusions.
+func paneCandidateHarness(p Pane, argv []string, names map[string]bool, harnesses []config.Harness) string {
+	if p.Agent != "" {
+		return p.Agent
+	}
+	cmd := filepath.Base(strings.TrimSpace(p.Cmd))
+	if cmd == "" || isInteractiveShell(cmd) {
+		return ""
+	}
+	cmdBase := normalizeExecBase(cmd)
+	if !interpreter(cmd) {
+		switch {
+		case names[cmd]:
+			return cmd
+		case names[cmdBase]:
+			return cmdBase
+		case names["claude"] && len(argv) > 0 && isClaudeVersionedForeground(argv[0], p.PID, harnesses):
+			return "claude"
+		case names["grok"] && live.IsGrokBinary(cmd):
+			return "grok"
+		}
+		if h := harnessNameForExec(cmd, harnesses); h != "" {
+			return h
+		}
+		return ""
+	}
+	if len(argv) > 1 {
+		if script, ok := interpreterScriptArg(cmd, argv[1:]); ok {
+			if h := matchInterpreterScriptHarness(script, names, harnesses); h != "" {
+				return h
+			}
+		}
+	}
+	if strings.TrimSpace(p.Start) != "" {
+		return findHarnessInStart(p.Start, names, func() []config.Harness { return harnesses }, false, false)
+	}
+	return ""
+}
+
+func isNonInteractivePaneStart(p Pane, harnessName string, harnesses []config.Harness) bool {
+	if strings.TrimSpace(p.Start) == "" || harnessName == "" {
+		return false
+	}
+	commands, err := shell.Commands(p.Start)
+	if err != nil || len(commands) == 0 {
+		return false
+	}
+	wantName := strings.TrimSpace(harnessName)
+	wantCmd := normalizeExecBase(p.Cmd)
+	m, wantFmt := buildMatcherForHarness(wantName, harnesses, false, true)
+	matchedAny := false
+	for _, raw := range commands {
+		argv := unwrapEnvFields(raw)
+		if len(argv) == 0 {
+			continue
+		}
+		bin := normalizeExecBase(argv[0])
+		matches := false
+		if interpreter(bin) {
+			if script, ok := interpreterScriptArg(bin, argv[1:]); ok {
+				sBase := filepath.Base(script)
+				if m.scriptPaths[filepath.Clean(script)] || m.scriptBases[sBase] || normalizeExecBase(sBase) == normalizeExecBase(wantName) {
+					matches = true
+				}
+			}
+		} else {
+			if m.execs[bin] || bin == normalizeExecBase(wantName) || (wantCmd != "" && bin == wantCmd) {
+				matches = true
+			} else if wantFmt == "claude" && isClaudeVersionedPath(argv[0]) {
+				matches = true
+			} else if wantFmt == "grok" && live.IsGrokBinary(filepath.Base(argv[0])) {
+				matches = true
+			}
+		}
+		if !matches {
+			continue
+		}
+		matchedAny = true
+		if !isNonInteractiveHarnessArgv(wantName, argv, harnesses, !p.unverifiedStart) {
+			return false
+		}
+	}
+	return matchedAny
+}
+
+func PaneCmdMayOwnTag(p Pane, names map[string]bool, harnesses []config.Harness) bool {
+	return paneCmdMayOwnTagForConfig(p, names, harnesses)
 }
 
 func tmuxWindowCommandBody(start string) string {
@@ -595,8 +945,7 @@ func isSpillRestoreScriptStart(start, tag string) bool {
 	if len(fields) < 2 {
 		return false
 	}
-	sh := strings.TrimSuffix(strings.ToLower(filepath.Base(fields[0])), ".exe")
-	if sh != "sh" {
+	if normalizeExecBase(fields[0]) != "sh" {
 		return false
 	}
 	for _, arg := range fields[1:] {
@@ -611,7 +960,7 @@ func paneCmdLaunchedForTag(p Pane) bool {
 	if p.Tag == "" || p.Cmd == "" || p.Start == "" {
 		return false
 	}
-	want := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
+	want := normalizeExecBase(p.Cmd)
 	if want == "" || want == "tmux" || isInteractiveShell(want) {
 		return false
 	}
@@ -627,11 +976,7 @@ func paneCmdLaunchedForTag(p Pane) bool {
 		return false
 	}
 	for _, argv := range commands {
-		if len(argv) == 0 {
-			continue
-		}
-		got := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(argv[0]))), ".exe")
-		if got == want {
+		if len(argv) > 0 && normalizeExecBase(argv[0]) == want {
 			return true
 		}
 	}
@@ -652,7 +997,10 @@ func paneCmdMayOwnTagForConfig(p Pane, names map[string]bool, harnesses []config
 	if p.harnessForConfig(names, harnesses) != "" {
 		return true
 	}
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
+	base := normalizeExecBase(p.Cmd)
+	if isNonInteractivePaneStart(p, base, harnesses) {
+		return false
+	}
 	if base == "ax" || semverBinaryName(base) || live.IsGrokBinary(base) || base == "muse" || museBinary.MatchString(base) {
 		return true
 	}
@@ -686,11 +1034,45 @@ func bundledShortFlagEffect(arg, inlineChars, reqValueChars, optInlineChars, col
 	return false, false
 }
 
+type interpFlagSpec struct {
+	inlineChars, reqValueChars, optInlineChars, colonInlineChars string
+	evalFlags, valueFlags                                        []string
+}
+
+var interpFlagSpecs = map[string]interpFlagSpec{
+	"python": {
+		inlineChars: "cm", reqValueChars: "WX",
+		evalFlags:  []string{"-c", "-m"},
+		valueFlags: []string{"-W", "-X", "--check-hash-based-pycs"},
+	},
+	"ruby": {
+		inlineChars: "e", reqValueChars: "IrCFE", optInlineChars: "ixK", colonInlineChars: "W",
+		evalFlags:  []string{"-e"},
+		valueFlags: []string{"-I", "-r", "-C", "-F", "-E", "-K", "--encoding", "--external-encoding", "--internal-encoding"},
+	},
+	"perl": {
+		inlineChars: "eE", reqValueChars: "I", optInlineChars: "MmFiDCxV", colonInlineChars: "d",
+		evalFlags:  []string{"-e", "-E"},
+		valueFlags: []string{"-I", "-M", "-m"},
+	},
+	"node": {
+		inlineChars: "ep", reqValueChars: "rC",
+		evalFlags:  []string{"-e", "--eval", "-p", "--print"},
+		valueFlags: []string{"-r", "--require", "--import", "--loader", "--env-file", "--env-file-if-exists", "--conditions", "-C", "--input-type", "--title", "--redirect-warnings", "--diagnostic-dir"},
+	},
+	"bun": {
+		inlineChars: "ep", reqValueChars: "rcb",
+		evalFlags:  []string{"-e", "--eval", "-p", "--print"},
+		valueFlags: []string{"-r", "--preload", "--env-file", "-c", "--config", "--cwd", "--conditions", "--tsconfig-override", "--define", "--loader", "-b"},
+	},
+	"deno": {
+		valueFlags: []string{"-c", "--config", "--import-map", "--lock", "--env-file", "--cert", "--ext"},
+	},
+}
+
 func interpreterScriptArgIndex(bin string, args []string) (string, int) {
-	base := interpreterFamily(bin)
-	if base == "" {
-		base = normalizeExecBase(bin)
-	}
+	base := cmp.Or(interpreterFamily(bin), normalizeExecBase(bin))
+	spec, known := interpFlagSpecs[base]
 	subcommandSkipped := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -704,102 +1086,26 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 			return "", -1
 		}
 		flag, _, hasEq := strings.Cut(arg, "=")
-		switch base {
-		case "python":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "cm", "WX", "", "")
-			if flag == "-c" || flag == "-m" || inlineEval {
+		if known {
+			if base == "deno" && !subcommandSkipped && arg == "eval" {
+				return "", -1
+			}
+			inlineEval, takesNext := bundledShortFlagEffect(arg, spec.inlineChars, spec.reqValueChars, spec.optInlineChars, spec.colonInlineChars)
+			if inlineEval || slices.Contains(spec.evalFlags, flag) {
 				return "", -1
 			}
 			if takesNext {
 				i++
 				continue
 			}
-			switch flag {
-			case "-W", "-X", "--check-hash-based-pycs":
+			if slices.Contains(spec.valueFlags, flag) {
 				if !hasEq {
 					i++
 				}
 				continue
 			}
-		case "ruby":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "e", "IrCFE", "ixK", "W")
-			if flag == "-e" || inlineEval {
-				return "", -1
-			}
-			if takesNext {
-				i++
-				continue
-			}
-			switch flag {
-			case "-I", "-r", "-C", "-F", "-E", "-K", "--encoding", "--external-encoding", "--internal-encoding":
-				if !hasEq {
-					i++
-				}
-				continue
-			}
-		case "perl":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "eE", "I", "MmFiDCxV", "d")
-			if flag == "-e" || flag == "-E" || inlineEval {
-				return "", -1
-			}
-			if takesNext {
-				i++
-				continue
-			}
-			switch flag {
-			case "-I", "-M", "-m":
-				if !hasEq {
-					i++
-				}
-				continue
-			}
-		case "node":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rC", "", "")
-			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || inlineEval {
-				return "", -1
-			}
-			if takesNext {
-				i++
-				continue
-			}
-			switch flag {
-			case "-r", "--require", "--import", "--loader", "--env-file", "--env-file-if-exists", "--conditions", "-C", "--input-type", "--title", "--redirect-warnings", "--diagnostic-dir":
-				if !hasEq {
-					i++
-				}
-				continue
-			}
-		case "bun":
-			inlineEval, takesNext := bundledShortFlagEffect(arg, "ep", "rcb", "", "")
-			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" || inlineEval {
-				return "", -1
-			}
-			if takesNext {
-				i++
-				continue
-			}
-			switch flag {
-			case "-r", "--preload", "--env-file", "-c", "--config", "--cwd", "--conditions", "--tsconfig-override", "--define", "--loader", "-b":
-				if !hasEq {
-					i++
-				}
-				continue
-			}
-		case "deno":
-			if !subcommandSkipped && arg == "eval" {
-				return "", -1
-			}
-			switch flag {
-			case "-c", "--config", "--import-map", "--lock", "--env-file", "--cert", "--ext":
-				if !hasEq {
-					i++
-				}
-				continue
-			}
-		default:
-			if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" {
-				return "", -1
-			}
+		} else if flag == "-e" || flag == "--eval" || flag == "-p" || flag == "--print" {
+			return "", -1
 		}
 		if strings.HasPrefix(arg, "-") {
 			continue
@@ -813,19 +1119,21 @@ func interpreterScriptArgIndex(bin string, args []string) (string, int) {
 	return "", -1
 }
 
-func harnessPinsInterpreterDir(h config.Harness) bool {
+func harnessCommandArgvs(h config.Harness) [][]string {
+	var out [][]string
 	for _, spec := range []struct {
 		argv []string
 		text string
 	}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
-		cmds, err := shell.ArgvCommands(spec.argv)
-		if len(spec.argv) == 0 {
-			cmds, err = shell.Commands(spec.text)
+		if argv, ok := shell.LastCommandArgv(spec.argv, spec.text); ok {
+			out = append(out, argv)
 		}
-		if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
-			continue
-		}
-		argv := unwrapEnvFields(cmds[len(cmds)-1])
+	}
+	return out
+}
+
+func harnessPinsInterpreterDir(h config.Harness) bool {
+	for _, argv := range harnessCommandArgvs(h) {
 		if len(argv) < 2 || !interpreter(normalizeExecBase(argv[0])) {
 			continue
 		}
@@ -864,53 +1172,37 @@ func normalizeExecBase(raw string) string {
 	return strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(raw))), ".exe")
 }
 
-func buildFormatHarnessMatcher(harnesses []config.Harness, format string) formatHarnessMatcher {
-	m := formatHarnessMatcher{
-		names:                map[string]bool{format: true},
-		execs:                map[string]bool{format: true},
-		scriptPaths:          map[string]bool{},
-		scriptBases:          map[string]bool{},
-		otherNonAdapterNames: map[string]bool{},
+func buildHarnessMatcher(
+	harnesses []config.Harness,
+	seed formatHarnessMatcher,
+	matchFn func(config.Harness) bool,
+	onNonMatch func(config.Harness, *formatHarnessMatcher),
+) formatHarnessMatcher {
+	m := seed
+	if m.names == nil {
+		m.names = map[string]bool{}
 	}
-	for _, builtin := range []string{"claude", "codex", "pi", "omp", "opencode", "grok", "agy", "antigravity", "muse"} {
-		if !strings.EqualFold(builtin, format) {
-			m.otherNonAdapterNames[builtin] = true
-		}
+	if m.execs == nil {
+		m.execs = map[string]bool{}
+	}
+	m.scriptPaths = map[string]bool{}
+	m.scriptBases = map[string]bool{}
+	if m.otherNonAdapterNames == nil {
+		m.otherNonAdapterNames = map[string]bool{}
 	}
 	candBases := map[string]bool{}
 	otherBases := map[string]bool{}
 	for _, h := range harnesses {
-		fmtTrim := strings.TrimSpace(h.Format)
-		matchFmt := strings.EqualFold(fmtTrim, format)
-		if matchFmt {
+		match := matchFn(h)
+		if match {
 			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
 				m.names[name] = true
 			}
-		} else if strings.HasPrefix(strings.ToLower(fmtTrim), "adapter:") {
-			if name := strings.TrimSpace(h.Name); name != "" {
-				delete(m.otherNonAdapterNames, name)
-				if name == "agy" {
-					delete(m.otherNonAdapterNames, "antigravity")
-				}
-			}
 		} else {
-			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
-				m.otherNonAdapterNames[name] = true
-			}
+			onNonMatch(h, &m)
 		}
-		for _, spec := range []struct {
-			argv []string
-			text string
-		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
-			cmds, err := shell.ArgvCommands(spec.argv)
-			if len(spec.argv) == 0 {
-				cmds, err = shell.Commands(spec.text)
-			}
-			if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
-				continue
-			}
-			argv := unwrapEnvFields(cmds[len(cmds)-1])
-			if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		for _, argv := range harnessCommandArgvs(h) {
+			if strings.TrimSpace(argv[0]) == "" {
 				continue
 			}
 			bin := normalizeExecBase(argv[0])
@@ -918,7 +1210,7 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 				if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
 					hasDir := strings.ContainsAny(arg, `/\`)
 					sBase := filepath.Base(arg)
-					if matchFmt {
+					if match {
 						if hasDir {
 							m.scriptPaths[filepath.Clean(arg)] = true
 						} else if !interpreter(sBase) && !isInteractiveShell(sBase) {
@@ -930,7 +1222,7 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 				}
 				continue
 			}
-			if matchFmt && bin != "" && !isInteractiveShell(bin) && bin != "ax" {
+			if match && bin != "" && !isInteractiveShell(bin) && bin != "ax" {
 				m.execs[bin] = true
 			}
 		}
@@ -941,6 +1233,42 @@ func buildFormatHarnessMatcher(harnesses []config.Harness, format string) format
 		}
 	}
 	return m
+}
+
+func buildFormatHarnessMatcher(harnesses []config.Harness, format string) formatHarnessMatcher {
+	seed := formatHarnessMatcher{
+		names:                map[string]bool{format: true},
+		execs:                map[string]bool{format: true},
+		otherNonAdapterNames: map[string]bool{},
+	}
+	for _, builtin := range []string{"claude", "codex", "pi", "omp", "opencode", "grok", "agy", "antigravity", "muse"} {
+		if !strings.EqualFold(builtin, format) {
+			seed.otherNonAdapterNames[builtin] = true
+		}
+	}
+	return buildHarnessMatcher(
+		harnesses,
+		seed,
+		func(h config.Harness) bool {
+			return strings.EqualFold(strings.TrimSpace(h.Format), format)
+		},
+		func(h config.Harness, m *formatHarnessMatcher) {
+			fmtTrim := strings.TrimSpace(h.Format)
+			name := strings.TrimSpace(h.Name)
+			if strings.HasPrefix(strings.ToLower(fmtTrim), "adapter:") {
+				if name != "" {
+					delete(m.otherNonAdapterNames, name)
+					if name == "agy" {
+						delete(m.otherNonAdapterNames, "antigravity")
+					}
+				}
+				return
+			}
+			if name != "" && !interpreter(name) && !isInteractiveShell(name) {
+				m.otherNonAdapterNames[name] = true
+			}
+		},
+	)
 }
 
 func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool, harnesses []config.Harness) bool {
@@ -954,7 +1282,10 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool, harness
 		}
 	}
 	if cmd := normalizeExecBase(p.Cmd); cmd != "" && m.execs[cmd] {
-		return true
+		if !isNonInteractivePaneStart(p, cmd, harnesses) {
+			return true
+		}
+		return false
 	}
 	if h := p.harnessForConfig(names, harnesses); h != "" && m.names[h] {
 		return true
@@ -975,14 +1306,20 @@ func (m formatHarnessMatcher) matchesPane(p Pane, names map[string]bool, harness
 				}
 				bin := normalizeExecBase(argv[0])
 				if !interpreter(bin) {
-					if m.execs[bin] {
+					if m.execs[bin] && !isNonInteractiveHarnessArgv(bin, argv, harnesses, !p.unverifiedStart) {
 						return true
 					}
 					continue
 				}
 				if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
 					if m.scriptPaths[filepath.Clean(arg)] || m.scriptBases[filepath.Base(arg)] {
-						return true
+						hName := matchInterpreterScriptHarness(arg, names, harnesses)
+						if hName == "" {
+							hName = filepath.Base(arg)
+						}
+						if !isNonInteractiveHarnessArgv(hName, argv, harnesses, !p.unverifiedStart) {
+							return true
+						}
 					}
 				}
 			}
@@ -1026,73 +1363,46 @@ func formatForHarnessName(wantHarness string, harnesses []config.Harness) string
 func buildSpecificHarnessMatcher(wantHarness string, harnesses []config.Harness) formatHarnessMatcher {
 	want := strings.TrimSpace(wantHarness)
 	wantLower := strings.ToLower(want)
-	m := formatHarnessMatcher{
+	seed := formatHarnessMatcher{
 		names:                map[string]bool{want: true, wantLower: true},
 		execs:                map[string]bool{normalizeExecBase(want): true},
-		scriptPaths:          map[string]bool{},
-		scriptBases:          map[string]bool{},
 		otherNonAdapterNames: map[string]bool{},
 	}
-	candBases := map[string]bool{}
-	otherBases := map[string]bool{}
-	for _, h := range harnesses {
-		name := strings.TrimSpace(h.Name)
-		match := strings.EqualFold(name, want)
-		if match && name != "" && !interpreter(name) && !isInteractiveShell(name) {
-			m.names[name] = true
-		} else if name != "" && !interpreter(name) && !isInteractiveShell(name) {
-			m.otherNonAdapterNames[name] = true
-		}
-		for _, spec := range []struct {
-			argv []string
-			text string
-		}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
-			cmds, err := shell.ArgvCommands(spec.argv)
-			if len(spec.argv) == 0 {
-				cmds, err = shell.Commands(spec.text)
+	return buildHarnessMatcher(
+		harnesses,
+		seed,
+		func(h config.Harness) bool {
+			return strings.EqualFold(strings.TrimSpace(h.Name), want)
+		},
+		func(h config.Harness, m *formatHarnessMatcher) {
+			if name := strings.TrimSpace(h.Name); name != "" && !interpreter(name) && !isInteractiveShell(name) {
+				m.otherNonAdapterNames[name] = true
 			}
-			if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
-				continue
-			}
-			argv := unwrapEnvFields(cmds[len(cmds)-1])
-			if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
-				continue
-			}
-			bin := normalizeExecBase(argv[0])
-			if interpreter(bin) {
-				if arg, ok := interpreterScriptArg(bin, argv[1:]); ok {
-					hasDir := strings.ContainsAny(arg, `/\`)
-					sBase := filepath.Base(arg)
-					if match {
-						if hasDir {
-							m.scriptPaths[filepath.Clean(arg)] = true
-						} else if !interpreter(sBase) && !isInteractiveShell(sBase) {
-							candBases[sBase] = true
-						}
-					} else {
-						otherBases[sBase] = true
-					}
-				}
-				continue
-			}
-			if match && bin != "" && !isInteractiveShell(bin) && bin != "ax" {
-				m.execs[bin] = true
-			}
-		}
-	}
-	for b := range candBases {
-		if !otherBases[b] {
-			m.scriptBases[b] = true
-		}
-	}
-	return m
+		},
+	)
 }
 
-func PaneCmdMayOwnHarness(p Pane, wantHarness string, names map[string]bool) bool {
-	return PaneCmdMayOwnHarnessForConfig(p, wantHarness, names, nil)
+func buildMatcherForHarness(wantName string, harnesses []config.Harness, addLowerName, addExecBase bool) (formatHarnessMatcher, string) {
+	wantFmt := formatForHarnessName(wantName, harnesses)
+	if wantFmt != "" && !strings.HasPrefix(wantFmt, "adapter:") {
+		m := buildFormatHarnessMatcher(harnesses, wantFmt)
+		m.names[wantName] = true
+		if addLowerName {
+			m.names[strings.ToLower(wantName)] = true
+		}
+		if addExecBase {
+			m.execs[normalizeExecBase(wantName)] = true
+		}
+		if wantFmt == "antigravity" {
+			m.names["agy"] = true
+			m.execs["agy"] = true
+		}
+		return m, wantFmt
+	}
+	return buildSpecificHarnessMatcher(wantName, harnesses), wantFmt
 }
 
-func PaneCmdMayOwnHarnessForConfig(p Pane, wantHarness string, names map[string]bool, harnesses []config.Harness) bool {
+func resolveConfigHarnesses(names map[string]bool, harnesses []config.Harness) (map[string]bool, []config.Harness) {
 	if harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
@@ -1104,6 +1414,15 @@ func PaneCmdMayOwnHarnessForConfig(p Pane, wantHarness string, names map[string]
 	if names == nil {
 		names = harnessNamesFromHarnesses(harnesses)
 	}
+	return names, harnesses
+}
+
+func PaneCmdMayOwnHarness(p Pane, wantHarness string, names map[string]bool) bool {
+	return PaneCmdMayOwnHarnessForConfig(p, wantHarness, names, nil)
+}
+
+func PaneCmdMayOwnHarnessForConfig(p Pane, wantHarness string, names map[string]bool, harnesses []config.Harness) bool {
+	names, harnesses = resolveConfigHarnesses(names, harnesses)
 	if !paneCmdMayOwnTagForConfig(p, names, harnesses) {
 		return false
 	}
@@ -1114,19 +1433,7 @@ func PaneCmdMayOwnHarnessForConfig(p Pane, wantHarness string, names map[string]
 	if p.Agent == "" && strings.TrimSpace(p.Cmd) == "" {
 		return true
 	}
-	wantFmt := formatForHarnessName(want, harnesses)
-	var m formatHarnessMatcher
-	if wantFmt != "" && !strings.HasPrefix(wantFmt, "adapter:") {
-		m = buildFormatHarnessMatcher(harnesses, wantFmt)
-		m.names[want] = true
-		m.names[strings.ToLower(want)] = true
-		if wantFmt == "antigravity" {
-			m.names["agy"] = true
-			m.execs["agy"] = true
-		}
-	} else {
-		m = buildSpecificHarnessMatcher(want, harnesses)
-	}
+	m, wantFmt := buildMatcherForHarness(want, harnesses, true, false)
 	if got := p.harnessForConfig(names, harnesses); got != "" {
 		return m.names[got] || m.names[strings.ToLower(got)] || strings.EqualFold(got, want)
 	}
@@ -1185,19 +1492,10 @@ func isFormatPaneForConfig(p Pane, names map[string]bool, harnesses []config.Har
 	if strings.Contains(p.Tag, "/") {
 		return false
 	}
-	if harnesses == nil {
-		if cfg, err := config.Load(); err == nil {
-			harnesses = cfg.Harnesses
-			if names == nil {
-				names = cfg.HarnessNames()
-			}
-		}
-	}
-	if names == nil {
-		names = harnessNamesFromHarnesses(harnesses)
-		if format != "" {
-			names[format] = true
-		}
+	hadNames := names != nil
+	names, harnesses = resolveConfigHarnesses(names, harnesses)
+	if !hadNames && format != "" {
+		names[format] = true
 	}
 	return buildFormatHarnessMatcher(harnesses, format).matchesPane(p, names, harnesses)
 }
@@ -1210,8 +1508,8 @@ func isOpenCodePane(p Pane, names map[string]bool) bool {
 	return isOpenCodePaneForConfig(p, names, nil)
 }
 
-func IsOpenCodePane(p Pane, names map[string]bool) bool {
-	return isOpenCodePaneForConfig(p, names, nil)
+func IsOpenCodePane(p Pane, names map[string]bool, harnesses []config.Harness) bool {
+	return isOpenCodePaneForConfig(p, names, harnesses)
 }
 
 func isCodexPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
@@ -1226,8 +1524,24 @@ func IsCodexPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harn
 	return isCodexPaneForConfig(p, names, harnesses)
 }
 
+// IsAntigravityPane keeps the foreground probe's veto through FD identification.
+// A rejected helper can still have the executable name "agy".
+func IsAntigravityPane(p Pane) bool {
+	return p.Cmd == "agy" && !p.fgRejected && !strings.Contains(p.Tag, "/") &&
+		(p.Agent == "agy" || p.Agent == "" && !isNonInteractivePaneStart(p, "agy", nil))
+}
+
 func IsOMPPane(p Pane) bool {
-	return p.Agent == "omp" || p.Agent == "" && normalizeExecBase(p.Cmd) == "omp"
+	if p.fgRejected {
+		return false
+	}
+	if p.Agent == "omp" {
+		return true
+	}
+	if p.Agent == "" && normalizeExecBase(p.Cmd) == "omp" {
+		return !isNonInteractivePaneStart(p, "omp", nil)
+	}
+	return false
 }
 
 // OMPPane deliberately has no tag, working-directory or command fallback.
@@ -1242,41 +1556,35 @@ func OMPPane(panes []Pane, id string) (Pane, bool) {
 
 func VerifiedOMP(p Pane, id string) bool {
 	return id != "" && p.Agent == "omp" && p.PID > 0 && !p.Dead && !p.Shell() && p.Location.IsTarget() &&
-		p.SessionVerified && p.SessionID == id && live.OMPOwners()[id].PID == p.PID
+		p.SessionVerified && p.SessionID == id && (p.Managed || live.OMPOwners()[id].PID == p.PID)
 }
 
 func IsPiPaneForConfig(p Pane, names map[string]bool, harnesses []config.Harness) bool {
 	return p.Agent == "pi" || isFormatPaneForConfig(p, names, harnesses, "pi")
 }
 
-func isPiHarnessName(name string, harnesses []config.Harness) bool {
+func isFormatHarnessName(name, format string, harnesses []config.Harness, loadIfNil bool) bool {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return false
 	}
-	if name == "pi" {
+	if name == format {
 		return true
 	}
-	if harnesses == nil {
+	if loadIfNil && harnesses == nil {
 		if cfg, err := config.Load(); err == nil {
 			harnesses = cfg.Harnesses
 		}
 	}
-	return buildFormatHarnessMatcher(harnesses, "pi").names[name]
+	return buildFormatHarnessMatcher(harnesses, format).names[name]
 }
 
-func IsCodexHarnessName(name string) bool {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false
-	}
-	if name == "codex" {
-		return true
-	}
-	if cfg, err := config.Load(); err == nil {
-		return buildFormatHarnessMatcher(cfg.Harnesses, "codex").names[name]
-	}
-	return false
+func isPiHarnessName(name string, harnesses []config.Harness) bool {
+	return isFormatHarnessName(name, "pi", harnesses, true)
+}
+
+func IsCodexHarnessName(name string, harnesses []config.Harness) bool {
+	return isFormatHarnessName(name, "codex", harnesses, true)
 }
 
 func paneSessionID(p Pane, names map[string]bool, checkStale bool) string {
@@ -1438,19 +1746,8 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 			i++
 			value = args[i]
 		}
-		if fromFlattenedPS && value != "" && !strings.HasSuffix(value, ".jsonl") && !isCanonicalSessionIDToken(value) {
-			for k := i + 1; k < len(args); k++ {
-				if isFlattenedPathStopToken(args[k]) {
-					break
-				}
-				if strings.HasSuffix(args[k], ".jsonl") {
-					if cand := sessionArgumentID(args[k]); cand != args[k] {
-						value = cand
-						i = k
-					}
-					break
-				}
-			}
+		if fromFlattenedPS {
+			value, i = resolveFlattenedJSONLArg(args, i, value)
 		}
 		value = sessionArgumentID(value)
 		if value == "" || strings.HasPrefix(value, "-") || id != "" && value != id {
@@ -1459,6 +1756,24 @@ func sessionIDFromFlagArgsForConfig(effective string, ax bool, args []string, ha
 		id = value
 	}
 	return id, true
+}
+
+func resolveFlattenedJSONLArg(args []string, i int, value string) (string, int) {
+	if value == "" || strings.HasSuffix(value, ".jsonl") || isCanonicalSessionIDToken(value) {
+		return value, i
+	}
+	for k := i + 1; k < len(args); k++ {
+		if isFlattenedPathStopToken(args[k]) {
+			break
+		}
+		if strings.HasSuffix(args[k], ".jsonl") {
+			if cand := sessionArgumentID(args[k]); cand != args[k] {
+				return cand, k
+			}
+			break
+		}
+	}
+	return value, i
 }
 
 func isFlattenedPathStopToken(tok string) bool {
@@ -1497,6 +1812,29 @@ func isClaudeVersionedPath(argv0 string) bool {
 	return strings.Contains(slash, "/claude/versions/") || strings.Contains(slash, "/.claude/")
 }
 
+func recognizeHarnessExec(args []string, names map[string]bool, getHarnesses func() []config.Harness) (effective string, ax bool, argStart int, recognized bool) {
+	name := filepath.Base(args[0])
+	ax = normalizeExecBase(args[0]) == "ax"
+	argStart = 1
+	effective = name
+	recognized = (!interpreter(name) && names[name]) || ax ||
+		(names["claude"] && isClaudeVersionedPath(args[0])) ||
+		(names["grok"] && live.IsGrokBinary(name))
+	if !recognized && !interpreter(name) && !isInteractiveShell(name) {
+		if hName := harnessNameForExec(name, getHarnesses()); hName != "" {
+			recognized, effective = true, hName
+		}
+	}
+	if !recognized && interpreter(name) && len(args) > 1 {
+		if script, idx := interpreterScriptArgIndex(name, args[1:]); idx >= 0 {
+			if hName := matchInterpreterScriptHarness(script, names, getHarnesses()); hName != "" {
+				recognized, effective, argStart = true, hName, idx+2
+			}
+		}
+	}
+	return effective, ax, argStart, recognized
+}
+
 func sessionIDFromCommandsModeForConfig(commands [][]string, names map[string]bool, harnesses []config.Harness, fromFlattenedPS bool) string {
 	var loadedHarnesses []config.Harness
 	harnessesLoaded := harnesses != nil
@@ -1518,30 +1856,11 @@ func sessionIDFromCommandsModeForConfig(commands [][]string, names map[string]bo
 		if len(args) == 0 {
 			continue
 		}
-		name := filepath.Base(args[0])
-		baseLower := normalizeExecBase(args[0])
-		ax := baseLower == "ax"
-		argStart := 1
-		effective := name
-		recognized := (!interpreter(name) && names[name]) || ax ||
-			(names["claude"] && isClaudeVersionedPath(args[0])) ||
-			(names["grok"] && live.IsGrokBinary(name))
-		if !recognized && !interpreter(name) && !isInteractiveShell(name) {
-			if hName := harnessNameForExec(name, getHarnesses()); hName != "" {
-				recognized = true
-				effective = hName
-			}
-		}
-		if !recognized && interpreter(name) && len(args) > 1 {
-			if script, idx := interpreterScriptArgIndex(name, args[1:]); idx >= 0 {
-				if hName := matchInterpreterScriptHarness(script, names, getHarnesses()); hName != "" {
-					recognized = true
-					effective = hName
-					argStart = idx + 2
-				}
-			}
-		}
+		effective, ax, argStart, recognized := recognizeHarnessExec(args, names, getHarnesses)
 		if !recognized {
+			continue
+		}
+		if !ax && isNonInteractiveHarnessArgv(effective, args, getHarnesses(), !fromFlattenedPS) {
 			continue
 		}
 		got, ok := sessionIDFromFlagArgsForConfig(effective, ax, args[argStart:], getHarnesses(), fromFlattenedPS)
@@ -1583,8 +1902,12 @@ func (t tmux) Panes() []Pane {
 	return inv.Panes
 }
 
-func (t tmux) Inventory() (Inventory, error) {
-	return t.inventory("")
+func (t tmux) Inventory() (Inventory, error) { return managedInventory(t) }
+
+func (t tmux) nativeInventory() (Inventory, error) { return t.inventory("") }
+
+func (t tmux) nativeInventoryWithConfig(cfg config.Config) (Inventory, error) {
+	return t.inventoryWithConfig("", cfg)
 }
 
 func (t tmux) inventory(sock string) (Inventory, error) {
@@ -1608,7 +1931,7 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 	if sock != "" {
 		scope = "tmux:" + sock
 	}
-	inv := Inventory{Scope: scope, Windows: map[string]LocationRecord{}}
+	inv := Inventory{Scope: scope, Windows: map[string]LocationRecord{}, harnesses: cfg.Harnesses}
 	out, err := tmuxStdout(tmuxWithSocket(sock, "-u", "list-panes", "-a", "-F",
 		"#{pid}:#{start_time}\t#{session_id}\t#{window_name}\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{window_id}\t#{@ax_session}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_dead}\t#{pane_tty}\t#{pane_start_command}\t#{@ax_viewer}\t#{socket_path}\t#{window_layout}:#{window_zoomed_flag}:#{window_active}\t#{pane_active}\t#{pane_title}\t#{history_size}\t#{@ax_endpoint}")...)
 	if err != nil {
@@ -1659,13 +1982,7 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 					record.WindowLayout = rawLayout
 				}
 			}
-			if f[7] != "" {
-				dir := filepath.Clean(f[7])
-				if !slices.Contains(record.Dirs, dir) {
-					record.Dirs = append(record.Dirs, dir)
-					slices.Sort(record.Dirs)
-				}
-			}
+			appendUniqueDir(&record.Dirs, f[7])
 			inv.Windows[key] = record
 		}
 		pid, _ := strconv.Atoi(f[8])
@@ -1681,29 +1998,6 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 		if len(fields) >= 22 {
 			endpoint = strings.TrimSpace(fields[21])
 		}
-		if f[9] != "0" {
-			deadPane := Pane{
-				Location:    loc,
-				WindowIndex: winIdx,
-				PaneIndex:   paneIdx,
-				ID:          f[0],
-				Window:      f[4],
-				Locator:     f[1] + ":" + f[2] + "." + f[3],
-				Tag:         strings.TrimSpace(f[5]),
-				Endpoint:    endpoint,
-				Cmd:         f[6],
-				Cwd:         f[7],
-				Title:       paneTitle,
-				TTY:         f[10],
-				HistorySize: historySize,
-				PID:         pid,
-				rootPID:     pid,
-				Start:       tmuxStartCommand(f[11]),
-				Dead:        true,
-			}
-			deadPS = append(deadPS, deadPane)
-			continue
-		}
 		pane := Pane{
 			Location:    loc,
 			WindowIndex: winIdx,
@@ -1714,7 +2008,6 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 			Tag:         strings.TrimSpace(f[5]),
 			Endpoint:    endpoint,
 			Cmd:         f[6],
-			rawCmd:      f[6],
 			Cwd:         f[7],
 			Title:       paneTitle,
 			TTY:         f[10],
@@ -1723,6 +2016,12 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 			rootPID:     pid,
 			Start:       tmuxStartCommand(f[11]),
 		}
+		if f[9] != "0" {
+			pane.Dead = true
+			deadPS = append(deadPS, pane)
+			continue
+		}
+		pane.rawCmd = f[6]
 		if len(fields) >= 19 && fields[18] == "1" {
 			pane.WindowLayout = fields[17] + ":" + pane.ID
 		}
@@ -1753,7 +2052,8 @@ func (tmux) inventoryWithConfigAndHosts(sock string, cfg config.Config, hosts []
 			ps[i].markUnverified(ps[i].Tag)
 		}
 	}
-	IdentifyPanes(ps, cfg.Harnesses)
+	IdentifyPanesForConfig(ps, cfg)
+	inv.recordExternalIdentified(cfg)
 	inv.indexPanes(ps)
 	inv.DeadPanes = deadPS
 	inv.completeTmux = true
@@ -1888,6 +2188,26 @@ func effectiveExpectedSessionID(p Pane, target, expectedSessionID string) string
 	return target
 }
 
+func verifyBlockOwner(muxName string, p Pane, target, expected string, checkMismatch bool, verify PaneVerifier) error {
+	expected = effectiveExpectedSessionID(p, target, expected)
+	if expected == "" && verify == nil {
+		expected = p.SessionID
+		if expected == "" {
+			return fmt.Errorf("no identified Session in %s block", muxName)
+		}
+	}
+	if checkMismatch && expected != "" && p.SessionID != "" && p.SessionID != expected {
+		return fmt.Errorf("%s Session changed; refresh before retrying", muxName)
+	}
+	if err := verifyPaneOwner(p, expected, loadHarnessNamesForSend(), verify); err != nil {
+		return err
+	}
+	if IsOMPPane(p) && !VerifiedOMP(p, cmp.Or(expected, p.SessionID)) {
+		return fmt.Errorf("omp has not confirmed the %s Session", muxName)
+	}
+	return nil
+}
+
 func verifyPaneOwner(p Pane, expectedSessionID string, names map[string]bool, verify PaneVerifier) error {
 	if p.Shell() || isInteractiveShell(p.Cmd) {
 		return fmt.Errorf("pane foreground is a shell (%s), not the harness", p.Cmd)
@@ -1931,7 +2251,29 @@ func CloseChecked(m Multiplexer, target, expected string, verify PaneVerifier) e
 	}); ok {
 		return closer.closeChecked(target, expected, verify)
 	}
+	if err := verifyFallbackTargetOwner(m, target, expected, "close", verify); err != nil {
+		return err
+	}
 	return m.CloseWindow(target)
+}
+
+func verifyFallbackTargetOwner(m Multiplexer, target, expectedSessionID, action string, verify PaneVerifier) error {
+	if expectedSessionID == "" && verify == nil {
+		return nil
+	}
+	insp, ok := m.(Inspector)
+	if !ok {
+		return fmt.Errorf("session %q: Client cannot verify pane ownership before %s", expectedSessionID, action)
+	}
+	inv, err := insp.Inventory()
+	if err != nil {
+		return err
+	}
+	p, found := SessionPane(inv.Panes, target)
+	if !found {
+		return fmt.Errorf("session %q is no longer open in the Client", cmp.Or(expectedSessionID, target))
+	}
+	return verifyPaneOwner(p, expectedSessionID, loadHarnessNamesForSend(), verify)
 }
 
 func SendCheckedOrVerified(m Multiplexer, target, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
@@ -1941,22 +2283,8 @@ func SendCheckedOrVerified(m Multiplexer, target, expectedSessionID, text string
 	if vs, ok := m.(VerifiedSender); ok && verify == nil {
 		return vs.SendVerified(target, expectedSessionID, text, enter)
 	}
-	if expectedSessionID != "" || verify != nil {
-		insp, ok := m.(Inspector)
-		if !ok {
-			return fmt.Errorf("session %q: multiplexer cannot verify pane ownership before input delivery", expectedSessionID)
-		}
-		inv, err := insp.Inventory()
-		if err != nil {
-			return err
-		}
-		p, found := SessionPane(inv.Panes, target)
-		if !found {
-			return fmt.Errorf("session %q is no longer open in multiplexer", cmp.Or(expectedSessionID, target))
-		}
-		if err := verifyPaneOwner(p, expectedSessionID, loadHarnessNamesForSend(), verify); err != nil {
-			return err
-		}
+	if err := verifyFallbackTargetOwner(m, target, expectedSessionID, "input delivery", verify); err != nil {
+		return err
 	}
 	return m.Send(target, text, enter)
 }
@@ -1968,22 +2296,8 @@ func InterruptCheckedOrVerified(m Multiplexer, target, expectedSessionID string,
 	if vs, ok := m.(VerifiedSender); ok && verify == nil {
 		return vs.InterruptVerified(target, expectedSessionID)
 	}
-	if expectedSessionID != "" || verify != nil {
-		insp, ok := m.(Inspector)
-		if !ok {
-			return fmt.Errorf("session %q: multiplexer cannot verify pane ownership before interrupt", expectedSessionID)
-		}
-		inv, err := insp.Inventory()
-		if err != nil {
-			return err
-		}
-		p, found := SessionPane(inv.Panes, target)
-		if !found {
-			return fmt.Errorf("session %q is no longer open in multiplexer", cmp.Or(expectedSessionID, target))
-		}
-		if err := verifyPaneOwner(p, expectedSessionID, loadHarnessNamesForSend(), verify); err != nil {
-			return err
-		}
+	if err := verifyFallbackTargetOwner(m, target, expectedSessionID, "interrupt", verify); err != nil {
+		return err
 	}
 	return m.Interrupt(target)
 }
@@ -2077,6 +2391,29 @@ func runGuardedTmuxSend(sessionID string, p Pane, tmuxCmd string, directArgs ...
 	return runTmux(directArgs...)
 }
 
+func (t tmux) prepareSendPane(sessionID, expectedSessionID string, verify PaneVerifier, shellMsg string) (Pane, string, map[string]bool, bool, error) {
+	names := loadHarnessNamesForSend()
+	strict := expectedSessionID != "" || verify != nil
+	inv, err := t.Inventory()
+	if err != nil {
+		return Pane{}, "", nil, false, err
+	}
+	p, ok := SessionPane(inv.Panes, sessionID)
+	if !ok {
+		return Pane{}, "", nil, false, fmt.Errorf("session %q not open in tmux", sessionID)
+	}
+	effectiveExpected := effectiveExpectedSessionID(p, sessionID, expectedSessionID)
+	if isInteractiveShell(p.Cmd) {
+		return Pane{}, "", nil, false, fmt.Errorf(shellMsg, sessionID, p.Cmd)
+	}
+	if strict || !directStartMatchesTag(p, effectiveExpected, names) {
+		if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
+			return Pane{}, "", nil, false, err
+		}
+	}
+	return p, effectiveExpected, names, strict, nil
+}
+
 func (t tmux) Send(sessionID, text string, enter bool) error {
 	return t.sendChecked(sessionID, "", text, enter, nil)
 }
@@ -2090,25 +2427,10 @@ func (t tmux) SendChecked(target, expectedSessionID, text string, enter bool, ve
 }
 
 func (t tmux) sendChecked(sessionID, expectedSessionID, text string, enter bool, verify PaneVerifier) error {
-	names := loadHarnessNamesForSend()
-	strict := expectedSessionID != "" || verify != nil
-	inv, err := t.Inventory()
+	p, effectiveExpected, names, strict, err := t.prepareSendPane(sessionID, expectedSessionID, verify,
+		"session %q: pane foreground is a shell (%s), not the harness; refusing to type into it — the text would run as shell commands")
 	if err != nil {
 		return err
-	}
-	p, ok := SessionPane(inv.Panes, sessionID)
-	if !ok {
-		return fmt.Errorf("session %q not open in tmux", sessionID)
-	}
-	effectiveExpected := effectiveExpectedSessionID(p, sessionID, expectedSessionID)
-
-	if isInteractiveShell(p.Cmd) {
-		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it — the text would run as shell commands", sessionID, p.Cmd)
-	}
-	if strict || !directStartMatchesTag(p, effectiveExpected, names) {
-		if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
-			return err
-		}
 	}
 
 	if strings.ContainsAny(text, "\r\n") || len(text) > 1 {
@@ -2156,24 +2478,10 @@ func (t tmux) InterruptVerified(target, expectedSessionID string) error {
 }
 
 func (t tmux) InterruptChecked(sessionID, expectedSessionID string, verify PaneVerifier) error {
-	names := loadHarnessNamesForSend()
-	strict := expectedSessionID != "" || verify != nil
-	inv, err := t.Inventory()
+	p, _, _, _, err := t.prepareSendPane(sessionID, expectedSessionID, verify,
+		"session %q: pane foreground is a shell (%s), not the harness")
 	if err != nil {
 		return err
-	}
-	p, ok := SessionPane(inv.Panes, sessionID)
-	if !ok {
-		return fmt.Errorf("session %q not open in tmux", sessionID)
-	}
-	effectiveExpected := effectiveExpectedSessionID(p, sessionID, expectedSessionID)
-	if isInteractiveShell(p.Cmd) {
-		return fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness", sessionID, p.Cmd)
-	}
-	if strict || !directStartMatchesTag(p, effectiveExpected, names) {
-		if err := verifyPaneOwner(p, effectiveExpected, names, verify); err != nil {
-			return err
-		}
 	}
 	cmd := fmt.Sprintf("send-keys -t %s C-c", p.Target())
 	return runGuardedTmuxSend(sessionID, p, cmd, "send-keys", "-t", p.Target(), "C-c")

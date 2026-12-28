@@ -6,69 +6,54 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/app"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
-	"github.com/agentswitch-org/ax/internal/session"
 )
 
-func hasLeadingFlag(args []string, flag string) bool {
+func hasArgFlag(args []string, flag string, stopAtPos bool, valueFlags ...string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			return false
 		}
-		if a == flag || flag == "--parent" && strings.HasPrefix(a, "--parent=") {
+		if a == flag || (stopAtPos && flag == "--parent" && strings.HasPrefix(a, "--parent=")) {
 			return true
 		}
-		switch a {
-		case "--dir", "--host", "--model", "--target", "--args", "--location-json", "--parent":
+		if slices.Contains(valueFlags, a) {
 			i++
 			continue
 		}
-		if !strings.HasPrefix(a, "-") {
+		if stopAtPos && !strings.HasPrefix(a, "-") {
 			return false
 		}
 	}
 	return false
+}
+
+func hasLeadingFlag(args []string, flag string) bool {
+	return hasArgFlag(args, flag, true, "--dir", "--host", "--model", "--target", "--args", "--location-json", "--parent")
 }
 
 // hasAttachFlag scans past positional Session IDs before `--` so both
 // `ax attach --detach ID` and `ax attach ID --detach` reach detached dispatch.
 func hasAttachFlag(args []string, flag string) bool {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			return false
-		}
-		if a == flag {
-			return true
-		}
-		switch a {
-		case "--host", "--args", "--model", "--target", "--location-json":
-			i++
-			continue
-		}
-	}
-	return false
+	return hasArgFlag(args, flag, false, "--host", "--args", "--model", "--target", "--location-json")
 }
 
 func newLaunchService(cfg config.Config, m mux.Multiplexer, allowBootstrap bool) *service.Service {
-	var resolved mux.Multiplexer
-	if allowBootstrap {
-		resolved = mux.EnsureForLaunch(m, cfg)
-	}
 	opts := service.Options{
-		SetPermissions: func(_ context.Context, c config.Config, mx mux.Multiplexer, s session.Session, mode string) error {
-			return app.SetSessionPermissions(c, mx, s, mode)
-		},
+		AllowHeadless:  true,
+		SetPermissions: app.SetSessionPermissions,
 	}
-	if resolved != nil {
-		opts.Mux = resolved
+	if allowBootstrap {
+		opts.Mux = mux.EnsureForLaunch(m, cfg)
 	}
 	return service.New(opts)
 }
@@ -93,22 +78,26 @@ func resolveDetachedHostID(flagHost, id string) (string, bool, error) {
 	return id, false, nil
 }
 
+func cliContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(caller.CLI(context.Background()), timeout)
+}
+
 // runDetachedNew handles non-interactive detached Session launches:
 //
 //	ax new --detach --dir <path> [--parent ID] [--host H] [--model M] [--yolo] [--target T] [--location-json JSON] [--json] <harness> [-- <args...>]
 func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout, stderr io.Writer) int {
 	var (
-		parent       string
-		host         string
-		dir          string
-		model        string
-		target       string
-		locationJSON string
-		yolo         bool
-		jsonOut      bool
-		harness      string
-		extra        []string
+		parent, host, dir, model, target, locationJSON, harness string
+		yolo, jsonOut                                           bool
+		extra                                                   []string
 	)
+	valueFlags := []valueFlag{
+		strFlag("--host", &host),
+		strFlag("--dir", &dir),
+		strFlag("--model", &model),
+		strFlag("--target", &target),
+		strFlag("--location-json", &locationJSON),
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -125,6 +114,9 @@ func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 		if harness != "" {
 			extra = append(extra, args[i:]...)
 			break
+		}
+		if matchValueFlags(args, &i, valueFlags) {
+			continue
 		}
 		switch {
 		case arg == "--detach":
@@ -144,31 +136,6 @@ func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 				return 2
 			}
 			parent = value
-		case arg == "--host" && i+1 < len(args):
-			host = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--host="):
-			host = strings.TrimPrefix(arg, "--host=")
-		case arg == "--dir" && i+1 < len(args):
-			dir = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--dir="):
-			dir = strings.TrimPrefix(arg, "--dir=")
-		case arg == "--model" && i+1 < len(args):
-			model = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--model="):
-			model = strings.TrimPrefix(arg, "--model=")
-		case arg == "--target" && i+1 < len(args):
-			target = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--target="):
-			target = strings.TrimPrefix(arg, "--target=")
-		case arg == "--location-json" && i+1 < len(args):
-			locationJSON = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--location-json="):
-			locationJSON = strings.TrimPrefix(arg, "--location-json=")
 		case strings.HasPrefix(arg, "-"):
 			fmt.Fprintf(stderr, "ax new: unknown flag %q\n", arg)
 			return 2
@@ -187,30 +154,18 @@ func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 	if !cfg.TagDelegatesOn() {
 		parent = ""
 	}
-	var loc *service.TargetLocation
-	if strings.TrimSpace(locationJSON) != "" {
-		var parsed service.TargetLocation
-		if err := json.Unmarshal([]byte(locationJSON), &parsed); err != nil {
-			fmt.Fprintf(stderr, "ax new: invalid --location-json: %v\n", err)
-			return 2
-		}
-		loc = &parsed
+	loc, err := parseLocationJSON(locationJSON)
+	if err != nil {
+		fmt.Fprintf(stderr, "ax new: %v\n", err)
+		return 2
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := cliContext(20 * time.Second)
 	defer cancel()
 	isRemote := host != "" && !strings.EqualFold(strings.TrimSpace(host), "local")
-	svc := newLaunchService(cfg, m, !isRemote)
-	res, err := svc.Launch(ctx, service.LaunchOptions{
-		Host:           host,
-		Harness:        harness,
-		Dir:            dir,
-		Model:          model,
-		Yolo:           yolo,
-		Target:         target,
-		Location:       loc,
-		Args:           extra,
-		DelegateParent: parent,
+	res, err := newLaunchService(cfg, m, !isRemote).Launch(ctx, service.LaunchOptions{
+		Host: host, Harness: harness, Dir: dir, Model: model, Yolo: yolo,
+		Target: target, Location: loc, Args: extra, DelegateParent: parent,
 	})
 	if err != nil && res.ID == "" {
 		fmt.Fprintf(stderr, "ax new: %v\n", err)
@@ -241,15 +196,16 @@ func runDetachedNew(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 //	ax attach --detach [--host H] [--yolo] [--restore-target] [--args <flags>] <id>
 func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdout, stderr io.Writer) int {
 	var (
-		host          string
-		id            string
-		model         string
-		target        string
-		locationJSON  string
-		extraArgs     string
-		yolo          bool
-		restoreTarget bool
+		host, id, model, target, locationJSON, extraArgs string
+		yolo, restoreTarget                              bool
 	)
+	valueFlags := []valueFlag{
+		strFlag("--host", &host),
+		strFlag("--model", &model),
+		strFlag("--target", &target),
+		strFlag("--location-json", &locationJSON),
+		strFlag("--args", &extraArgs),
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -267,6 +223,9 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 			}
 			break
 		}
+		if matchValueFlags(args, &i, valueFlags) {
+			continue
+		}
 		switch {
 		case arg == "--detach":
 			continue
@@ -274,31 +233,6 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 			yolo = true
 		case arg == "--restore-target":
 			restoreTarget = true
-		case arg == "--host" && i+1 < len(args):
-			host = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--host="):
-			host = strings.TrimPrefix(arg, "--host=")
-		case arg == "--model" && i+1 < len(args):
-			model = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--model="):
-			model = strings.TrimPrefix(arg, "--model=")
-		case arg == "--target" && i+1 < len(args):
-			target = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--target="):
-			target = strings.TrimPrefix(arg, "--target=")
-		case arg == "--location-json" && i+1 < len(args):
-			locationJSON = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--location-json="):
-			locationJSON = strings.TrimPrefix(arg, "--location-json=")
-		case arg == "--args" && i+1 < len(args):
-			extraArgs = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--args="):
-			extraArgs = strings.TrimPrefix(arg, "--args=")
 		case strings.HasPrefix(arg, "-"):
 			fmt.Fprintf(stderr, "ax attach: unknown flag %q\n", arg)
 			return 2
@@ -314,34 +248,23 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 		fmt.Fprintln(stderr, "usage: ax attach --detach [--host H] [--model M] [--yolo] [--restore-target] [--target T] [--location-json JSON] [--args <flags>] <id>")
 		return 2
 	}
-	var loc *service.TargetLocation
-	if strings.TrimSpace(locationJSON) != "" {
-		var parsed service.TargetLocation
-		if err := json.Unmarshal([]byte(locationJSON), &parsed); err != nil {
-			fmt.Fprintf(stderr, "ax attach: invalid --location-json: %v\n", err)
-			return 2
-		}
-		loc = &parsed
+	loc, err := parseLocationJSON(locationJSON)
+	if err != nil {
+		fmt.Fprintf(stderr, "ax attach: %v\n", err)
+		return 2
 	}
 	resolvedID, isRemote, err := resolveDetachedHostID(host, strings.TrimSpace(id))
 	if err != nil {
 		fmt.Fprintf(stderr, "ax attach: %v\n", err)
 		return exitCodeForServiceErr(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := cliContext(20 * time.Second)
 	defer cancel()
-	svc := newLaunchService(cfg, m, !isRemote)
-	if err := svc.Resume(ctx, service.ResumeOptions{
-		ID:            resolvedID,
-		Model:         model,
-		Yolo:          yolo,
-		Args:          extraArgs,
-		Target:        target,
-		Location:      loc,
-		NoFocus:       true,
-		RestoreTarget: restoreTarget,
+	if err := newLaunchService(cfg, m, !isRemote).Resume(ctx, service.ResumeOptions{
+		ID: resolvedID, Model: model, Yolo: yolo, Args: extraArgs, Target: target,
+		Location: loc, NoFocus: true, RestoreTarget: restoreTarget,
 	}); err != nil {
-		fmt.Fprintf(stderr, "ax attach: %v\n", err)
+		fmt.Fprintf(stderr, "ax attach: %s\n", app.AttachDiagnostic(err))
 		return exitCodeForServiceErr(err)
 	}
 	_ = stdout
@@ -350,21 +273,20 @@ func runDetachedAttach(cfg config.Config, m mux.Multiplexer, args []string, stdo
 
 func runForkCommand(cfg config.Config, m mux.Multiplexer, args []string, stdout, stderr io.Writer) int {
 	var (
-		srcHost      string
-		destHost     string
-		harnessName  string
-		dir          string
-		model        string
-		name         string
-		extraArgs    string
-		target       string
-		locationJSON string
-		yolo         bool
-		noLaunch     bool
-		focus        bool
-		jsonOut      bool
-		id           string
+		srcHost, destHost, harnessName, dir, model, name, extraArgs, target, locationJSON, id string
+		yolo, noLaunch, focus, jsonOut                                                        bool
 	)
+	valueFlags := []valueFlag{
+		strFlag("--host", &srcHost),
+		strFlag("--to-host", &destHost),
+		strFlag("--to", &harnessName),
+		strFlag("--dir", &dir),
+		strFlag("--model", &model),
+		strFlag("--name", &name),
+		strFlag("--args", &extraArgs),
+		strFlag("--target", &target),
+		strFlag("--location-json", &locationJSON),
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -372,6 +294,9 @@ func runForkCommand(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 				id = args[i+1]
 			}
 			break
+		}
+		if matchValueFlags(args, &i, valueFlags) {
+			continue
 		}
 		switch {
 		case arg == "--yolo":
@@ -382,51 +307,6 @@ func runForkCommand(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 			focus = true
 		case arg == "--json":
 			jsonOut = true
-		case arg == "--host" && i+1 < len(args):
-			srcHost = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--host="):
-			srcHost = strings.TrimPrefix(arg, "--host=")
-		case arg == "--to-host" && i+1 < len(args):
-			destHost = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--to-host="):
-			destHost = strings.TrimPrefix(arg, "--to-host=")
-		case arg == "--to" && i+1 < len(args):
-			harnessName = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--to="):
-			harnessName = strings.TrimPrefix(arg, "--to=")
-		case arg == "--dir" && i+1 < len(args):
-			dir = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--dir="):
-			dir = strings.TrimPrefix(arg, "--dir=")
-		case arg == "--model" && i+1 < len(args):
-			model = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--model="):
-			model = strings.TrimPrefix(arg, "--model=")
-		case arg == "--name" && i+1 < len(args):
-			name = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--name="):
-			name = strings.TrimPrefix(arg, "--name=")
-		case arg == "--args" && i+1 < len(args):
-			extraArgs = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--args="):
-			extraArgs = strings.TrimPrefix(arg, "--args=")
-		case arg == "--target" && i+1 < len(args):
-			target = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--target="):
-			target = strings.TrimPrefix(arg, "--target=")
-		case arg == "--location-json" && i+1 < len(args):
-			locationJSON = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--location-json="):
-			locationJSON = strings.TrimPrefix(arg, "--location-json=")
 		case strings.HasPrefix(arg, "-"):
 			fmt.Fprintf(stderr, "ax fork: unknown flag %q\n", arg)
 			return 2
@@ -447,36 +327,19 @@ func runForkCommand(cfg config.Config, m mux.Multiplexer, args []string, stdout,
 		fmt.Fprintf(stderr, "ax fork: %v\n", err)
 		return exitCodeForServiceErr(err)
 	}
-	var loc *service.TargetLocation
-	if strings.TrimSpace(locationJSON) != "" {
-		var parsed service.TargetLocation
-		if err := json.Unmarshal([]byte(locationJSON), &parsed); err != nil {
-			fmt.Fprintf(stderr, "ax fork: invalid --location-json: %v\n", err)
-			return 2
-		}
-		loc = &parsed
+	loc, err := parseLocationJSON(locationJSON)
+	if err != nil {
+		fmt.Fprintf(stderr, "ax fork: %v\n", err)
+		return 2
 	}
 	launch := !noLaunch
-	wantLocalMux := launch && (destHost == "" || strings.EqualFold(strings.TrimSpace(destHost), "local")) && !strings.Contains(resolvedID, "/")
-	if strings.EqualFold(strings.TrimSpace(destHost), "local") {
-		wantLocalMux = launch
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	wantLocalMux := launch && (strings.EqualFold(strings.TrimSpace(destHost), "local") || (destHost == "" && !strings.Contains(resolvedID, "/")))
+	ctx, cancel := cliContext(60 * time.Second)
 	defer cancel()
-	svc := newLaunchService(cfg, m, wantLocalMux)
-	res, err := svc.Fork(ctx, service.ForkOptions{
-		ID:       resolvedID,
-		DestHost: destHost,
-		Harness:  harnessName,
-		Dir:      dir,
-		Model:    model,
-		Name:     name,
-		Yolo:     yolo,
-		Args:     extraArgs,
-		Target:   target,
-		Location: loc,
-		Launch:   &launch,
-		Focus:    focus,
+	res, err := newLaunchService(cfg, m, wantLocalMux).Fork(ctx, service.ForkOptions{
+		ID: resolvedID, DestHost: destHost, Harness: harnessName, Dir: dir, Model: model,
+		Name: name, Yolo: yolo, Args: extraArgs, Target: target, Location: loc,
+		Launch: &launch, Focus: focus,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ax fork: %v\n", err)
@@ -515,18 +378,15 @@ func runPermissionsCommand(cfg config.Config, m mux.Multiplexer, args []string, 
 			pos = append(pos, args[i+1:]...)
 			break
 		}
-		switch {
-		case arg == "--host" && i+1 < len(args):
-			host = args[i+1]
-			i++
-		case strings.HasPrefix(arg, "--host="):
-			host = strings.TrimPrefix(arg, "--host=")
-		case strings.HasPrefix(arg, "-"):
+		if v, ok := takeFlagValue(args, &i, "--host"); ok {
+			host = v
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
 			fmt.Fprintf(stderr, "ax permissions: unknown flag %q\n", arg)
 			return 2
-		default:
-			pos = append(pos, arg)
 		}
+		pos = append(pos, arg)
 	}
 	if len(pos) != 2 {
 		fmt.Fprintln(stderr, "usage: ax permissions [--host H] <id> on|off")
@@ -542,10 +402,9 @@ func runPermissionsCommand(cfg config.Config, m mux.Multiplexer, args []string, 
 		fmt.Fprintf(stderr, "ax permissions: %v\n", err)
 		return exitCodeForServiceErr(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := cliContext(20 * time.Second)
 	defer cancel()
-	svc := newLaunchService(cfg, m, !isRemote)
-	if err := svc.SetPermissions(ctx, resolvedID, mode); err != nil {
+	if err := newLaunchService(cfg, m, !isRemote).SetPermissions(ctx, resolvedID, mode); err != nil {
 		fmt.Fprintf(stderr, "ax permissions: %v\n", err)
 		return exitCodeForServiceErr(err)
 	}

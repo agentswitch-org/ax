@@ -79,6 +79,31 @@ type receipt struct {
 
 type keymapEdit func([]byte, ownership) ([]byte, ownership, error)
 
+func xdgConfigPath(parts ...string) (string, error) {
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		base = filepath.Join(home, ".config")
+	}
+	return filepath.Join(append([]string{base}, parts...)...), nil
+}
+
+func validateWithTempFile(dir, pattern string, data []byte, check func(path string) error) error {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return check(f.Name())
+}
+
 func resolveSymlinkTarget(path string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return filepath.Abs(resolved)

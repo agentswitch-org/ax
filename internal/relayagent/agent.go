@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axlog"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/peerlink"
@@ -51,35 +52,244 @@ type Options struct {
 	Dialer       *websocket.Dialer
 }
 
-type pendingUpload struct {
-	sessionID string
-	name      string
-	mime      string
+type pendingBuffer[T any] struct {
+	meta      T
 	declared  int64
 	updatedAt time.Time
 	buf       bytes.Buffer
 }
 
-type openMedia struct {
+type bufferStore[T any] struct {
+	mu           sync.Mutex
+	items        map[string]*pendingBuffer[T]
+	maxCount     int
+	maxBytes     int64
+	label        string
+	sizeLabel    string
+	plural       string
+	mismatchText string
+}
+
+func newBufferStore[T any](maxCount int, maxBytes int64, label, sizeLabel, plural, mismatchText string) *bufferStore[T] {
+	return &bufferStore[T]{
+		items:        map[string]*pendingBuffer[T]{},
+		maxCount:     maxCount,
+		maxBytes:     maxBytes,
+		label:        label,
+		sizeLabel:    sizeLabel,
+		plural:       plural,
+		mismatchText: mismatchText,
+	}
+}
+
+func (s *bufferStore[T]) begin(meta T, size int64) (string, error) {
+	if size <= 0 || size > s.maxBytes {
+		return "", invalidInputErr(fmt.Sprintf("%s size out of bounds (max %d MiB)", s.sizeLabel, s.maxBytes>>20))
+	}
+	now := time.Now()
+	s.sweep(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.items) >= s.maxCount {
+		return "", invalidInputErr("too many concurrent " + s.plural)
+	}
+	id := randHex(12)
+	s.items[id] = &pendingBuffer[T]{meta: meta, declared: size, updatedAt: now}
+	return id, nil
+}
+
+func (s *bufferStore[T]) chunk(id string, data []byte) error {
+	if len(data) > peerlink.TransferChunkCap {
+		return invalidInputErr(s.label + " chunk exceeds limit")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.items[id]
+	if !ok {
+		return notFoundErr("unknown " + s.label + " id")
+	}
+	nextLen := int64(item.buf.Len()) + int64(len(data))
+	if nextLen > item.declared || nextLen > s.maxBytes {
+		delete(s.items, id)
+		return invalidInputErr(s.label + " exceeds declared size")
+	}
+	_, _ = item.buf.Write(data)
+	item.updatedAt = time.Now()
+	return nil
+}
+
+func (s *bufferStore[T]) take(id string) (*pendingBuffer[T], error) {
+	s.mu.Lock()
+	item, ok := s.items[id]
+	delete(s.items, id)
+	s.mu.Unlock()
+	if !ok {
+		return nil, notFoundErr("unknown " + s.label + " id")
+	}
+	if int64(item.buf.Len()) != item.declared {
+		return nil, invalidInputErr(s.mismatchText)
+	}
+	return item, nil
+}
+
+func (s *bufferStore[T]) abort(id string) {
+	s.mu.Lock()
+	delete(s.items, id)
+	s.mu.Unlock()
+}
+
+func (s *bufferStore[T]) sweep(now time.Time) {
+	s.mu.Lock()
+	for id, item := range s.items {
+		if now.Sub(item.updatedAt) > transferIdleTimeout {
+			delete(s.items, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *bufferStore[T]) clear() {
+	s.mu.Lock()
+	s.items = map[string]*pendingBuffer[T]{}
+	s.mu.Unlock()
+}
+
+type openStream struct {
 	mu        sync.Mutex
-	file      *service.MediaFile
 	reader    io.Reader
+	closer    io.Closer
 	closed    bool
 	updatedAt time.Time
 }
 
-type openExportIR struct {
-	mu        sync.Mutex
-	data      []byte
-	offset    int
-	closed    bool
-	updatedAt time.Time
+func (os *openStream) close() {
+	if os == nil {
+		return
+	}
+	os.mu.Lock()
+	if os.closed {
+		os.mu.Unlock()
+		return
+	}
+	os.closed = true
+	c := os.closer
+	os.closer, os.reader = nil, nil
+	os.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
 }
 
-type pendingImportIR struct {
-	req       peerlink.ImportIRBeginReq
-	updatedAt time.Time
-	buf       bytes.Buffer
+type streamStore struct {
+	mu       sync.Mutex
+	items    map[string]*openStream
+	maxCount int
+	label    string
+	plural   string
+}
+
+func newStreamStore(maxCount int, label, plural string) *streamStore {
+	return &streamStore{items: map[string]*openStream{}, maxCount: maxCount, label: label, plural: plural}
+}
+
+func (s *streamStore) open(r io.Reader, closer io.Closer, firstChunk int) (data []byte, handleID string, eof bool, err error) {
+	buf := make([]byte, firstChunk)
+	n, rErr := io.ReadFull(r, buf)
+	if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return buf[:n], "", true, nil
+	}
+	if rErr != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return nil, "", false, rpcErr(rErr)
+	}
+	now := time.Now()
+	s.sweep(now)
+	s.mu.Lock()
+	if len(s.items) >= s.maxCount {
+		s.mu.Unlock()
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return nil, "", false, invalidInputErr("too many concurrent " + s.plural)
+	}
+	hid := randHex(12)
+	s.items[hid] = &openStream{reader: r, closer: closer, updatedAt: now}
+	s.mu.Unlock()
+	return buf[:n], hid, false, nil
+}
+
+func (s *streamStore) read(id string, limit int) (data []byte, eof bool, err error) {
+	s.mu.Lock()
+	st, ok := s.items[id]
+	s.mu.Unlock()
+	if !ok {
+		return nil, false, notFoundErr("unknown " + s.label + " handle")
+	}
+	st.mu.Lock()
+	if st.closed || st.reader == nil {
+		st.mu.Unlock()
+		return nil, false, notFoundErr(s.label + " handle closed")
+	}
+	st.updatedAt = time.Now()
+	buf := make([]byte, clampChunkLimit(limit))
+	n, rErr := io.ReadFull(st.reader, buf)
+	atEnd := rErr == io.EOF || rErr == io.ErrUnexpectedEOF
+	if !atEnd && rErr == nil {
+		if br, ok := st.reader.(*bytes.Reader); ok && br.Len() == 0 {
+			atEnd = true
+		}
+	}
+	st.mu.Unlock()
+	if atEnd {
+		s.close(id)
+		return buf[:n], true, nil
+	}
+	if rErr != nil {
+		s.close(id)
+		return nil, false, rpcErr(rErr)
+	}
+	return buf[:n], false, nil
+}
+
+func (s *streamStore) close(id string) {
+	s.mu.Lock()
+	st := s.items[id]
+	delete(s.items, id)
+	s.mu.Unlock()
+	st.close()
+}
+
+func (s *streamStore) sweep(now time.Time) {
+	var expired []*openStream
+	s.mu.Lock()
+	for id, st := range s.items {
+		st.mu.Lock()
+		stale := now.Sub(st.updatedAt) > transferIdleTimeout
+		st.mu.Unlock()
+		if stale {
+			delete(s.items, id)
+			expired = append(expired, st)
+		}
+	}
+	s.mu.Unlock()
+	for _, st := range expired {
+		st.close()
+	}
+}
+
+func (s *streamStore) clear() {
+	s.mu.Lock()
+	all := s.items
+	s.items = map[string]*openStream{}
+	s.mu.Unlock()
+	for _, st := range all {
+		st.close()
+	}
 }
 
 type Agent struct {
@@ -88,11 +298,10 @@ type Agent struct {
 	name      string
 	tlsCfg    *tls.Config
 	log       io.Writer
-	uploads   map[string]*pendingUpload
-	media     map[string]*openMedia
-	exportsIR map[string]*openExportIR
-	importsIR map[string]*pendingImportIR
-	stateMu   sync.Mutex
+	uploads   *bufferStore[peerlink.UploadBeginReq]
+	importsIR *bufferStore[peerlink.ImportIRBeginReq]
+	media     *streamStore
+	exportsIR *streamStore
 	ptys      *ptyManager
 }
 
@@ -184,10 +393,10 @@ func New(opts Options) (*Agent, error) {
 		name:      name,
 		tlsCfg:    tlsCfg,
 		log:       logOut,
-		uploads:   map[string]*pendingUpload{},
-		media:     map[string]*openMedia{},
-		exportsIR: map[string]*openExportIR{},
-		importsIR: map[string]*pendingImportIR{},
+		uploads:   newBufferStore[peerlink.UploadBeginReq](maxPendingUploads, service.MaxAttachmentBytes, "upload", "attachment", "uploads", "upload byte count does not match declared size"),
+		importsIR: newBufferStore[peerlink.ImportIRBeginReq](maxPendingIR, maxForkIRTransfer, "fork transfer", "fork transfer", "fork imports", "fork transfer size mismatch"),
+		media:     newStreamStore(maxOpenMedia, "media", "media streams"),
+		exportsIR: newStreamStore(maxPendingIR, "export", "fork exports"),
 		ptys:      newPTYManager(opts.TokenEnv),
 	}, nil
 }
@@ -280,11 +489,22 @@ func (a *Agent) runOnce(ctx context.Context) (bool, error) {
 	if localNodeID == "" {
 		return false, errors.New("local node identity unavailable")
 	}
+	peerCaps, err := a.opts.Service.PeerPolicyCapabilities()
+	if err != nil {
+		return false, fmt.Errorf("invalid peer_policy: %w", err)
+	}
 	helloCap := wire.Capability{
-		AxVersion:   build.Version,
-		WireVersion: wire.SchemaVersion,
-		OS:          runtime.GOOS,
-		LocalFork:   true,
+		AxVersion:       build.Version,
+		WireVersion:     wire.SchemaVersion,
+		OS:              runtime.GOOS,
+		LocalFork:       true,
+		StrictFork:      true,
+		AgentFeed:       broker.Available(),
+		StageDraft:      broker.Available(),
+		RemoteLocations: peerCaps.Has(service.ScopeLocationWrite),
+		RemoteAXQL:      true,
+		AXQLSchema:      wire.AXQLSchemaVersion,
+		PeerScopes:      peerCaps.Scopes(),
 	}
 	hostname, _ := os.Hostname()
 	helloRaw, err := json.Marshal(peerlink.HelloMsg{
@@ -344,43 +564,10 @@ func (a *Agent) sweepIdleTransfersLoop(ctx context.Context) {
 }
 
 func (a *Agent) sweepExpiredTransfers(now time.Time) {
-	var toClose []*openMedia
-	a.stateMu.Lock()
-	for id, up := range a.uploads {
-		if now.Sub(up.updatedAt) > transferIdleTimeout {
-			delete(a.uploads, id)
-		}
-	}
-	for id, imp := range a.importsIR {
-		if now.Sub(imp.updatedAt) > transferIdleTimeout {
-			delete(a.importsIR, id)
-		}
-	}
-	for id, exp := range a.exportsIR {
-		exp.mu.Lock()
-		stale := now.Sub(exp.updatedAt) > transferIdleTimeout
-		if stale {
-			exp.closed = true
-			exp.data = nil
-		}
-		exp.mu.Unlock()
-		if stale {
-			delete(a.exportsIR, id)
-		}
-	}
-	for id, om := range a.media {
-		om.mu.Lock()
-		stale := now.Sub(om.updatedAt) > transferIdleTimeout
-		om.mu.Unlock()
-		if stale {
-			delete(a.media, id)
-			toClose = append(toClose, om)
-		}
-	}
-	a.stateMu.Unlock()
-	for _, om := range toClose {
-		om.close()
-	}
+	a.uploads.sweep(now)
+	a.importsIR.sweep(now)
+	a.exportsIR.sweep(now)
+	a.media.sweep(now)
 }
 
 func (a *Agent) pushReportsLoop(ctx context.Context, conn *peerlink.Conn) {
@@ -441,46 +628,12 @@ func (a *Agent) pushReportsLoop(ctx context.Context, conn *peerlink.Conn) {
 	}
 }
 
-func (om *openMedia) close() {
-	if om == nil {
-		return
-	}
-	om.mu.Lock()
-	if om.closed {
-		om.mu.Unlock()
-		return
-	}
-	om.closed = true
-	f := om.file
-	om.file = nil
-	om.reader = nil
-	om.mu.Unlock()
-	if f != nil {
-		_ = f.Close()
-	}
-}
-
 func (a *Agent) cleanupSessionState() {
 	a.ptys.closeAll()
-	var toClose []*openMedia
-	a.stateMu.Lock()
-	a.uploads = map[string]*pendingUpload{}
-	a.importsIR = map[string]*pendingImportIR{}
-	for k, exp := range a.exportsIR {
-		exp.mu.Lock()
-		exp.closed = true
-		exp.data = nil
-		exp.mu.Unlock()
-		delete(a.exportsIR, k)
-	}
-	for k, om := range a.media {
-		delete(a.media, k)
-		toClose = append(toClose, om)
-	}
-	a.stateMu.Unlock()
-	for _, om := range toClose {
-		om.close()
-	}
+	a.uploads.clear()
+	a.importsIR.clear()
+	a.exportsIR.clear()
+	a.media.clear()
 }
 
 func rpcErr(err error) error {
@@ -505,722 +658,560 @@ func validateLocalSessionID(id string, allowEmpty bool) error {
 	return nil
 }
 
-func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMessage) (any, error) {
-	svc := a.opts.Service
-	switch method {
-	case peerlink.MethodReport:
-		rep, err := svc.BuildLocalReport(ctx)
+func invalidInputErr(msg string) error {
+	return &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: msg}
+}
+
+func notFoundErr(msg string) error {
+	return &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: msg}
+}
+
+func decodeRPC[T any](payload json.RawMessage) (T, error) {
+	var req T
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return req, invalidInputErr(err.Error())
+	}
+	return req, nil
+}
+
+func rpcCall[Req any](fn func(*Agent, context.Context, Req) (any, error)) rpcHandler {
+	return func(a *Agent, ctx context.Context, payload json.RawMessage) (any, error) {
+		req, err := decodeRPC[Req](payload)
+		if err != nil {
+			return nil, err
+		}
+		return fn(a, ctx, req)
+	}
+}
+
+func rpcSessionCall[Req any](sessionID func(Req) string, fn func(*Agent, context.Context, Req) (any, error)) rpcHandler {
+	return rpcCall(func(a *Agent, ctx context.Context, req Req) (any, error) {
+		if err := validateLocalSessionID(sessionID(req), false); err != nil {
+			return nil, err
+		}
+		return fn(a, ctx, req)
+	})
+}
+
+func toServiceLocation(loc *peerlink.TargetLocation) *service.TargetLocation {
+	if loc == nil {
+		return nil
+	}
+	v := service.TargetLocation(*loc)
+	return &v
+}
+
+func toPeerLocation(loc *service.TargetLocation) *peerlink.TargetLocation {
+	if loc == nil {
+		return nil
+	}
+	v := peerlink.TargetLocation(*loc)
+	return &v
+}
+
+func rpcIgnoreErr[Req any](fn func(*Agent, Req)) rpcHandler {
+	return func(a *Agent, _ context.Context, payload json.RawMessage) (any, error) {
+		if req, err := decodeRPC[Req](payload); err == nil {
+			fn(a, req)
+		}
+		return nil, nil
+	}
+}
+
+func clampChunkLimit(limit int) int {
+	if limit <= 0 || limit > peerlink.TransferChunkCap {
+		return peerlink.TransferChunkCap
+	}
+	return limit
+}
+
+func clampByteRange(start, end, size int64) (int64, int64, bool) {
+	start = max(start, 0)
+	if end < 0 || end >= size {
+		end = size - 1
+	}
+	return start, end, start <= end && start < size
+}
+
+type rpcHandler func(*Agent, context.Context, json.RawMessage) (any, error)
+
+var rpcDispatch = map[string]rpcHandler{
+	peerlink.MethodReport: func(a *Agent, ctx context.Context, _ json.RawMessage) (any, error) {
+		rep, err := a.opts.Service.BuildLocalReport(ctx)
 		return rep, rpcErr(err)
-
-	case peerlink.MethodTurns:
-		var req peerlink.TurnsReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		turns, ls, err := svc.ReadTurnsWithOptions(ctx, req.SessionID, service.TurnOptions{
-			Limit: req.Limit, IncludeTools: req.IncludeTools, IncludeStatus: !req.HistoryOnly, TraceSummary: req.TraceSummary,
-			Watch: req.Watch,
-		})
+	},
+	peerlink.MethodAgentFeed: func(a *Agent, ctx context.Context, payload json.RawMessage) (any, error) {
+		req, err := decodeRPC[peerlink.AgentFeedReq](payload)
 		if err != nil {
-			return nil, rpcErr(err)
+			return nil, invalidInputErr("invalid feed request")
 		}
-		resolved := svc.CanonicalSessionKey(req.SessionID)
-		if resolved == req.SessionID || strings.Contains(resolved, "/") {
-			resolved = ""
-		}
-		res := peerlink.TurnsRes{Turns: turns, LiveStatus: ls, ResolvedID: resolved}
-		res.OmitKnownPrefix(req.KnownTurns)
-		return res, nil
-
-	case peerlink.MethodSend:
-		var req peerlink.SendReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		sendErr := svc.Send(ctx, service.SendOptions{
-			ResumeIfStopped: req.ResumeIfStopped,
-			RequestID:       req.RequestID,
-			ID:              req.SessionID,
-			Text:            req.Text,
-			Enter:           req.Enter,
-			Interrupt:       req.Interrupt,
-		})
-		if sendErr != nil {
-			code, _ := service.ClassifyServiceErr(sendErr)
-			axlog.Printf("relay send failed: reason=%s", code)
-		}
-		return nil, rpcErr(sendErr)
-
-	case peerlink.MethodTernLocation:
-		var req peerlink.TernLocationReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		res, err := svc.LocalTernLocation(ctx, req)
+		res, err := service.ReadLocalAgentFeed(ctx, req)
 		return res, rpcErr(err)
-
-	case peerlink.MethodLaunch:
-		var req peerlink.LaunchReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
+	},
+	peerlink.MethodTurns: rpcSessionCall(func(r peerlink.TurnsReq) string { return r.SessionID }, (*Agent).rpcTurns),
+	peerlink.MethodStageDraft: func(a *Agent, ctx context.Context, payload json.RawMessage) (any, error) {
+		opts, err := decodeRPC[service.SendOptions](payload)
+		if err != nil || opts.RunID == "" || opts.Enter || opts.Interrupt {
+			return nil, rpcErr(service.ErrInvalidInput)
 		}
-		var loc *service.TargetLocation
-		if req.Location != nil {
-			loc = &service.TargetLocation{
-				Instance:    req.Location.Instance,
-				SessionID:   req.Location.SessionID,
-				Session:     req.Location.Session,
-				WindowID:    req.Location.WindowID,
-				Window:      req.Location.Window,
-				DisplayPath: req.Location.DisplayPath,
-			}
-		}
-		res, err := svc.Launch(ctx, service.LaunchOptions{
-			Harness:  req.Harness,
-			Dir:      req.Dir,
-			Model:    req.Model,
-			Yolo:     req.Yolo,
-			Args:     req.Args,
-			Target:   req.Target,
-			Location: loc,
-			Focus:    req.Focus,
-		})
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		var outLoc *peerlink.TargetLocation
-		if res.Location != nil {
-			outLoc = &peerlink.TargetLocation{
-				Instance:    res.Location.Instance,
-				SessionID:   res.Location.SessionID,
-				Session:     res.Location.Session,
-				WindowID:    res.Location.WindowID,
-				Window:      res.Location.Window,
-				DisplayPath: res.Location.DisplayPath,
-			}
-		}
-		return peerlink.LaunchRes{
-			ID:       res.ID,
-			Harness:  res.Harness,
-			Format:   res.Format,
-			Dir:      res.Dir,
-			PaneID:   res.PaneID,
-			Location: outLoc,
-		}, nil
-
-	case peerlink.MethodResume:
-		var req peerlink.ResumeReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
+		if err := validateLocalSessionID(opts.ID, false); err != nil {
 			return nil, err
 		}
-		var loc *service.TargetLocation
-		if req.Location != nil {
-			loc = &service.TargetLocation{
-				Instance:  req.Location.Instance,
-				SessionID: req.Location.SessionID,
-				Session:   req.Location.Session,
-				WindowID:  req.Location.WindowID,
-				Window:    req.Location.Window,
-			}
-		}
-		return nil, rpcErr(svc.Resume(ctx, service.ResumeOptions{
-			ID:            req.SessionID,
-			Model:         req.Model,
-			Yolo:          req.Yolo,
-			Args:          req.Args,
-			Target:        req.Target,
-			Location:      loc,
-			NoFocus:       req.NoFocus,
-			RestoreTarget: req.RestoreTarget,
+		return nil, rpcErr(a.opts.Service.Send(ctx, opts))
+	},
+	peerlink.MethodSend:         (*Agent).rpcSend,
+	peerlink.MethodLocation:     rpcLocationHandler(peerlink.MethodLocation),
+	peerlink.MethodTernLocation: rpcLocationHandler(peerlink.MethodTernLocation),
+	peerlink.MethodRexLocation:  rpcLocationHandler(peerlink.MethodRexLocation),
+	peerlink.MethodAXQL:         rpcCall((*Agent).rpcAXQL),
+	peerlink.MethodLaunch:       rpcCall((*Agent).rpcLaunch),
+	peerlink.MethodResume: rpcSessionCall(func(r peerlink.ResumeReq) string { return r.SessionID }, func(a *Agent, ctx context.Context, req peerlink.ResumeReq) (any, error) {
+		return nil, rpcErr(a.opts.Service.Resume(ctx, service.ResumeOptions{
+			ID: req.SessionID, Model: req.Model, Yolo: req.Yolo, Args: req.Args, Target: req.Target,
+			Location: toServiceLocation(req.Location), NoFocus: req.NoFocus, RestoreTarget: req.RestoreTarget,
 		}))
-
-	case peerlink.MethodKill:
-		var req peerlink.KillReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		return nil, rpcErr(svc.Kill(ctx, req.SessionID))
-
-	case peerlink.MethodSetMeta:
-		var req peerlink.SetMetaReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		return nil, rpcErr(svc.UpdateMeta(ctx, req.SessionID, service.MetaPatch{
-			Name:         req.Name,
-			Group:        req.Group,
-			AddLabels:    req.AddLabels,
-			RemoveLabels: req.RemoveLabels,
-			Archived:     req.Archived,
+	}),
+	peerlink.MethodStartTerminal: rpcSessionCall(func(r service.TerminalStart) string { return r.SessionID }, func(a *Agent, ctx context.Context, req service.TerminalStart) (any, error) {
+		started, err := a.opts.Service.StartTerminal(ctx, req)
+		return started, rpcErr(err)
+	}),
+	peerlink.MethodControlRun: rpcSessionCall(func(r service.RunControl) string { return r.SessionID }, func(a *Agent, ctx context.Context, req service.RunControl) (any, error) {
+		return nil, rpcErr(a.opts.Service.ControlRun(ctx, req))
+	}),
+	peerlink.MethodKill: rpcSessionCall(func(r peerlink.KillReq) string { return r.SessionID }, func(a *Agent, ctx context.Context, req peerlink.KillReq) (any, error) {
+		return nil, rpcErr(a.opts.Service.Kill(ctx, req.SessionID))
+	}),
+	peerlink.MethodSetMeta: rpcSessionCall(func(r peerlink.SetMetaReq) string { return r.SessionID }, func(a *Agent, ctx context.Context, req peerlink.SetMetaReq) (any, error) {
+		return nil, rpcErr(a.opts.Service.UpdateMeta(ctx, req.SessionID, service.MetaPatch{
+			Name: req.Name, Group: req.Group, AddLabels: req.AddLabels, RemoveLabels: req.RemoveLabels, Archived: req.Archived,
 		}))
-
-	case peerlink.MethodSetPermissions:
-		var req peerlink.SetPermissionsReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		return nil, rpcErr(svc.SetPermissions(ctx, req.SessionID, req.Mode))
-
-	case peerlink.MethodSearch:
-		var req peerlink.SearchReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		hits, err := svc.Search(ctx, req.Query, req.Limit)
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		out := make([]peerlink.SearchHit, 0, len(hits))
-		for _, h := range hits {
-			if h.Host != "" {
-				continue
-			}
-			out = append(out, peerlink.SearchHit{
-				ID:      h.ID,
-				Harness: h.Harness,
-				Title:   h.Title,
-				Name:    h.Name,
-				Dir:     h.Dir,
-				Matches: h.Matches,
-				Lines:   h.Lines,
-			})
-		}
-		return peerlink.SearchRes{Hits: out}, nil
-
-	case peerlink.MethodCheck:
-		res, err := svc.CheckHost(ctx, "local")
+	}),
+	peerlink.MethodSetPermissions: rpcSessionCall(func(r peerlink.SetPermissionsReq) string { return r.SessionID }, func(a *Agent, ctx context.Context, req peerlink.SetPermissionsReq) (any, error) {
+		return nil, rpcErr(a.opts.Service.SetPermissions(ctx, req.SessionID, req.Mode))
+	}),
+	peerlink.MethodHistoryPage: rpcSessionCall(func(r peerlink.HistoryReq) string { return r.SessionID }, func(a *Agent, ctx context.Context, req peerlink.HistoryReq) (any, error) {
+		page, err := a.opts.Service.LocalHistoryPage(ctx, req)
+		return page, rpcErr(err)
+	}),
+	peerlink.MethodSearch: rpcCall((*Agent).rpcSearch),
+	peerlink.MethodCheck: func(a *Agent, ctx context.Context, _ json.RawMessage) (any, error) {
+		res, err := a.opts.Service.CheckHost(ctx, "local")
 		if err != nil {
 			return nil, rpcErr(err)
 		}
 		return peerlink.CheckRes{
-			NodeID:                res.NodeID,
-			OS:                    res.OS,
-			Shell:                 res.Shell,
-			Home:                  res.Home,
-			Harnesses:             res.Harnesses,
-			RecentDirs:            res.RecentDirs,
-			RecentDirsByHarness:   res.RecentDirsByHarness,
-			RecentModelsByHarness: res.RecentModelsByHarness,
+			NodeID: res.NodeID, OS: res.OS, Shell: res.Shell, Home: res.Home, Harnesses: res.Harnesses,
+			RecentDirs: res.RecentDirs, RecentDirsByHarness: res.RecentDirsByHarness, RecentModelsByHarness: res.RecentModelsByHarness,
 		}, nil
-
-	case peerlink.MethodDirs:
-		var req peerlink.DirsReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		res, err := svc.BrowseHostDirs(ctx, "local", req.Prefix)
+	},
+	peerlink.MethodDirs: rpcCall(func(a *Agent, ctx context.Context, req peerlink.DirsReq) (any, error) {
+		res, err := a.opts.Service.BrowseHostDirs(ctx, "local", req.Prefix)
 		if err != nil {
 			return nil, rpcErr(err)
 		}
-		return peerlink.DirsRes{
-			Home:       res.Home,
-			Prefix:     res.Prefix,
-			Exists:     res.Exists,
-			Dirs:       res.Dirs,
-			RecentDirs: res.RecentDirs,
-		}, nil
-
-	case peerlink.MethodForkLocal:
-		var req peerlink.ForkLocalReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID, req.Destination.Harness)
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		// Keep the transfer limit even though no transcript crosses the link.
-		raw, err := json.Marshal(conv)
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		if len(raw) > maxForkIRTransfer {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: fmt.Sprintf("transcript exceeds %d MiB fork limit", maxForkIRTransfer>>20)}
-		}
-		res, err := svc.ImportForkIRLocal(ctx, req.Destination.WithConversation(conv))
-		return res, rpcErr(err)
-
-	case peerlink.MethodExportIR:
-		var req peerlink.ExportIRReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID, "")
+		return peerlink.DirsRes{Home: res.Home, Prefix: res.Prefix, Exists: res.Exists, Dirs: res.Dirs, RecentDirs: res.RecentDirs}, nil
+	}),
+	peerlink.MethodForkLocal: rpcSessionCall(func(r peerlink.ForkLocalReq) string { return r.SessionID }, (*Agent).rpcForkLocal),
+	peerlink.MethodExportIR: rpcSessionCall(func(r peerlink.ExportIRReq) string { return r.SessionID }, func(a *Agent, ctx context.Context, req peerlink.ExportIRReq) (any, error) {
+		conv, err := a.opts.Service.ExportForkIRLocal(ctx, req.SessionID, "")
 		if err != nil {
 			return nil, rpcErr(err)
 		}
 		return peerlink.ExportIRRes{Conversation: conv}, nil
-
-	case peerlink.MethodExportIRBegin:
-		var req peerlink.ExportIRReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		conv, err := svc.ExportForkIRLocal(ctx, req.SessionID, "")
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		raw, err := json.Marshal(conv)
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		if len(raw) > maxForkIRTransfer {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: fmt.Sprintf("transcript exceeds %d MiB fork limit", maxForkIRTransfer>>20)}
-		}
-		if len(raw) <= peerlink.TransferChunkCap {
-			return peerlink.ExportIRBeginRes{
-				Size: int64(len(raw)),
-				Data: raw,
-				EOF:  true,
-			}, nil
-		}
-		a.sweepExpiredTransfers(time.Now())
-		a.stateMu.Lock()
-		if len(a.exportsIR) >= maxPendingIR {
-			a.stateMu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "too many concurrent fork exports"}
-		}
-		hid := randHex(12)
-		a.exportsIR[hid] = &openExportIR{
-			data:      raw,
-			offset:    peerlink.TransferChunkCap,
-			updatedAt: time.Now(),
-		}
-		a.stateMu.Unlock()
-		return peerlink.ExportIRBeginRes{
-			HandleID: hid,
-			Size:     int64(len(raw)),
-			Data:     raw[:peerlink.TransferChunkCap],
-			EOF:      false,
-		}, nil
-
-	case peerlink.MethodExportIRChunk:
-		var req peerlink.ExportIRChunkReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		limit := req.Limit
-		if limit <= 0 || limit > peerlink.TransferChunkCap {
-			limit = peerlink.TransferChunkCap
-		}
-		a.stateMu.Lock()
-		exp, ok := a.exportsIR[req.HandleID]
-		a.stateMu.Unlock()
-		if !ok {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "unknown export handle"}
-		}
-		exp.mu.Lock()
-		if exp.closed {
-			exp.mu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "export handle closed"}
-		}
-		exp.updatedAt = time.Now()
-		if exp.offset >= len(exp.data) {
-			exp.closed = true
-			exp.data = nil
-			exp.mu.Unlock()
-			a.closeExportHandle(req.HandleID)
-			return peerlink.ExportIRChunkRes{EOF: true}, nil
-		}
-		end := min(exp.offset+limit, len(exp.data))
-		chunk := make([]byte, end-exp.offset)
-		copy(chunk, exp.data[exp.offset:end])
-		exp.offset = end
-		eof := exp.offset >= len(exp.data)
-		if eof {
-			exp.closed = true
-			exp.data = nil
-		}
-		exp.mu.Unlock()
-		if eof {
-			a.closeExportHandle(req.HandleID)
-		}
-		return peerlink.ExportIRChunkRes{Data: chunk, EOF: eof}, nil
-
-	case peerlink.MethodExportIRClose:
-		var req peerlink.ExportIRCloseReq
-		if err := json.Unmarshal(payload, &req); err == nil {
-			a.closeExportHandle(req.HandleID)
-		}
-		return nil, nil
-
-	case peerlink.MethodImportIR:
-		var req peerlink.ImportIRReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		res, err := svc.ImportForkIRLocal(ctx, req)
+	}),
+	peerlink.MethodExportIRBegin: rpcSessionCall(func(r peerlink.ExportIRReq) string { return r.SessionID }, (*Agent).rpcExportIRBegin),
+	peerlink.MethodExportIRChunk: rpcCall(func(a *Agent, _ context.Context, req peerlink.ExportIRChunkReq) (any, error) {
+		data, eof, err := a.exportsIR.read(req.HandleID, req.Limit)
+		return peerlink.ExportIRChunkRes{Data: data, EOF: eof}, err
+	}),
+	peerlink.MethodExportIRClose: rpcIgnoreErr(func(a *Agent, req peerlink.ExportIRCloseReq) { a.exportsIR.close(req.HandleID) }),
+	peerlink.MethodImportIR: rpcCall(func(a *Agent, ctx context.Context, req peerlink.ImportIRReq) (any, error) {
+		res, err := a.opts.Service.ImportForkIRLocal(ctx, req)
 		return res, rpcErr(err)
+	}),
+	peerlink.MethodImportIRBegin: rpcCall(func(a *Agent, _ context.Context, req peerlink.ImportIRBeginReq) (any, error) {
+		id, err := a.importsIR.begin(req, req.Size)
+		return peerlink.ImportIRBeginRes{TransferID: id}, err
+	}),
+	peerlink.MethodImportIRChunk: rpcCall(func(a *Agent, _ context.Context, req peerlink.ImportIRChunkReq) (any, error) {
+		return nil, a.importsIR.chunk(req.TransferID, req.Data)
+	}),
+	peerlink.MethodImportIRCommit: rpcCall((*Agent).rpcImportIRCommit),
+	peerlink.MethodImportIRAbort:  rpcIgnoreErr(func(a *Agent, req peerlink.ImportIRAbortReq) { a.importsIR.abort(req.TransferID) }),
+	peerlink.MethodUploadBegin:    rpcCall((*Agent).rpcUploadBegin),
+	peerlink.MethodUploadChunk: rpcCall(func(a *Agent, _ context.Context, req peerlink.UploadChunkReq) (any, error) {
+		return nil, a.uploads.chunk(req.UploadID, req.Data)
+	}),
+	peerlink.MethodUploadCommit: rpcCall((*Agent).rpcUploadCommit),
+	peerlink.MethodUploadAbort:  rpcIgnoreErr(func(a *Agent, req peerlink.UploadAbortReq) { a.uploads.abort(req.UploadID) }),
+	peerlink.MethodMediaOpen:    rpcSessionCall(func(r peerlink.MediaOpenReq) string { return r.SessionID }, (*Agent).rpcMediaOpen),
+	peerlink.MethodMediaRead: rpcCall(func(a *Agent, _ context.Context, req peerlink.MediaReadReq) (any, error) {
+		data, eof, err := a.media.read(req.HandleID, req.Limit)
+		return peerlink.MediaReadRes{Data: data, EOF: eof}, err
+	}),
+	peerlink.MethodMediaClose: rpcIgnoreErr(func(a *Agent, req peerlink.MediaCloseReq) { a.media.close(req.HandleID) }),
+}
 
-	case peerlink.MethodImportIRBegin:
-		var req peerlink.ImportIRBeginReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if req.Size <= 0 || req.Size > maxForkIRTransfer {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: fmt.Sprintf("fork transfer size out of bounds (max %d MiB)", maxForkIRTransfer>>20)}
-		}
-		a.sweepExpiredTransfers(time.Now())
-		a.stateMu.Lock()
-		if len(a.importsIR) >= maxPendingIR {
-			a.stateMu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "too many concurrent fork imports"}
-		}
-		tid := randHex(12)
-		a.importsIR[tid] = &pendingImportIR{req: req, updatedAt: time.Now()}
-		a.stateMu.Unlock()
-		return peerlink.ImportIRBeginRes{TransferID: tid}, nil
-
-	case peerlink.MethodImportIRChunk:
-		var req peerlink.ImportIRChunkReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if len(req.Data) > peerlink.TransferChunkCap {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "fork transfer chunk exceeds limit"}
-		}
-		a.stateMu.Lock()
-		imp, ok := a.importsIR[req.TransferID]
-		if !ok {
-			a.stateMu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "unknown fork transfer id"}
-		}
-		if int64(imp.buf.Len())+int64(len(req.Data)) > imp.req.Size || int64(imp.buf.Len())+int64(len(req.Data)) > maxForkIRTransfer {
-			delete(a.importsIR, req.TransferID)
-			a.stateMu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "fork transfer exceeds declared size"}
-		}
-		_, _ = imp.buf.Write(req.Data)
-		imp.updatedAt = time.Now()
-		a.stateMu.Unlock()
-		return nil, nil
-
-	case peerlink.MethodImportIRCommit:
-		var req peerlink.ImportIRCommitReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		a.stateMu.Lock()
-		imp, ok := a.importsIR[req.TransferID]
-		if ok {
-			delete(a.importsIR, req.TransferID)
-		}
-		a.stateMu.Unlock()
-		if !ok {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "unknown fork transfer id"}
-		}
-		if int64(imp.buf.Len()) != imp.req.Size {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "fork transfer size mismatch"}
-		}
-		var conv convert.Conversation
-		if err := json.Unmarshal(imp.buf.Bytes(), &conv); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		res, err := svc.ImportForkIRLocal(ctx, imp.req.WithConversation(conv))
+func rpcLocationHandler(method string) rpcHandler {
+	return rpcCall(func(a *Agent, ctx context.Context, req peerlink.LocationReq) (any, error) {
+		res, err := a.opts.Service.LocalRelayLocation(ctx, method, req)
 		return res, rpcErr(err)
+	})
+}
 
-	case peerlink.MethodImportIRAbort:
-		var req peerlink.ImportIRAbortReq
-		if err := json.Unmarshal(payload, &req); err == nil {
-			a.stateMu.Lock()
-			delete(a.importsIR, req.TransferID)
-			a.stateMu.Unlock()
-		}
-		return nil, nil
+func (a *Agent) rpcAXQL(ctx context.Context, req peerlink.AXQLReq) (any, error) {
+	res, err := a.opts.Service.LocalPeerAXQL(ctx, req)
+	return res, rpcErr(err)
+}
 
-	case peerlink.MethodUploadBegin:
-		var req peerlink.UploadBeginReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, true); err != nil {
-			return nil, err
-		}
-		if req.Size <= 0 || req.Size > service.MaxAttachmentBytes {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: fmt.Sprintf("attachment size out of bounds (max %d MiB)", service.MaxAttachmentBytes>>20)}
-		}
-		a.sweepExpiredTransfers(time.Now())
-		a.stateMu.Lock()
-		if len(a.uploads) >= maxPendingUploads {
-			a.stateMu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "too many concurrent uploads"}
-		}
-		id := randHex(12)
-		a.uploads[id] = &pendingUpload{
-			sessionID: req.SessionID,
-			name:      req.Name,
-			mime:      req.MIME,
-			declared:  req.Size,
-			updatedAt: time.Now(),
-		}
-		a.stateMu.Unlock()
-		return peerlink.UploadBeginRes{UploadID: id}, nil
+func (a *Agent) handleRPC(ctx context.Context, method string, payload json.RawMessage) (any, error) {
+	handler, ok := rpcDispatch[method]
+	if !ok {
+		return nil, invalidInputErr(fmt.Sprintf("unknown rpc method %q", method))
+	}
+	if err := a.checkPeerPolicy(method, payload); err != nil {
+		return nil, err
+	}
+	return handler(a, ctx, payload)
+}
 
-	case peerlink.MethodUploadChunk:
-		var req peerlink.UploadChunkReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if len(req.Data) > peerlink.TransferChunkCap {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "upload chunk exceeds limit"}
-		}
-		a.stateMu.Lock()
-		up, ok := a.uploads[req.UploadID]
-		if !ok {
-			a.stateMu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "unknown upload id"}
-		}
-		if int64(up.buf.Len())+int64(len(req.Data)) > up.declared || int64(up.buf.Len())+int64(len(req.Data)) > service.MaxAttachmentBytes {
-			delete(a.uploads, req.UploadID)
-			a.stateMu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "upload exceeds declared size"}
-		}
-		_, _ = up.buf.Write(req.Data)
-		up.updatedAt = time.Now()
-		a.stateMu.Unlock()
-		return nil, nil
+func checkPTYOpenPolicy(svc *service.Service, req peerlink.PTYOpenReq) error {
+	if svc == nil {
+		return errors.New("forbidden: service unavailable")
+	}
+	peerCaps, err := svc.PeerPolicyCapabilities()
+	if err != nil {
+		return fmt.Errorf("forbidden: invalid peer_policy: %v", err)
+	}
+	if !peerCaps.Has(service.ScopeSessionInteract) {
+		return fmt.Errorf("forbidden: peer policy denies %s", service.ScopeSessionInteract)
+	}
+	if !req.AttachOnly && !peerCaps.Has(service.ScopeSessionLifecycle) {
+		return fmt.Errorf("forbidden: peer policy denies %s", service.ScopeSessionLifecycle)
+	}
+	return nil
+}
 
-	case peerlink.MethodUploadCommit:
-		var req peerlink.UploadCommitReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		a.stateMu.Lock()
-		up, ok := a.uploads[req.UploadID]
-		if ok {
-			delete(a.uploads, req.UploadID)
-		}
-		a.stateMu.Unlock()
-		if !ok {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "unknown upload id"}
-		}
-		if int64(up.buf.Len()) != up.declared {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "upload byte count does not match declared size"}
-		}
-		saved, err := svc.SaveSessionAttachments(ctx, up.sessionID, []service.AttachmentUpload{{
-			Name: up.name,
-			MIME: up.mime,
-			Data: up.buf.Bytes(),
-		}})
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		if len(saved) == 0 {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInternal, Message: "attachment not saved"}
-		}
-		return peerlink.AttachmentResult{
-			Path: saved[0].Path,
-			Name: saved[0].Name,
-			MIME: saved[0].MIME,
-			Size: saved[0].Size,
-			Kind: saved[0].Kind,
-		}, nil
+func checkPTYPlanPolicy(svc *service.Service, plan service.TerminalPlan) error {
+	if !plan.NeedsTmuxResume && !plan.Options.Resume {
+		return nil
+	}
+	if svc == nil {
+		return errors.New("forbidden: service unavailable")
+	}
+	peerCaps, err := svc.PeerPolicyCapabilities()
+	if err != nil {
+		return fmt.Errorf("forbidden: invalid peer_policy: %v", err)
+	}
+	if !peerCaps.Has(service.ScopeSessionLifecycle) {
+		return fmt.Errorf("forbidden: peer policy denies %s", service.ScopeSessionLifecycle)
+	}
+	return nil
+}
 
-	case peerlink.MethodUploadAbort:
-		var req peerlink.UploadAbortReq
-		if err := json.Unmarshal(payload, &req); err == nil {
-			a.stateMu.Lock()
-			delete(a.uploads, req.UploadID)
-			a.stateMu.Unlock()
+func (a *Agent) checkPeerPolicy(method string, payload json.RawMessage) error {
+	peerCaps, err := a.opts.Service.PeerPolicyCapabilities()
+	if err != nil {
+		return &peerlink.RPCError{
+			Code:    peerlink.ErrCodeForbidden,
+			Message: fmt.Sprintf("invalid peer_policy: %v", err),
 		}
-		return nil, nil
-
-	case peerlink.MethodMediaOpen:
-		var req peerlink.MediaOpenReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		if err := validateLocalSessionID(req.SessionID, false); err != nil {
-			return nil, err
-		}
-		mf, err := svc.OpenSessionMediaWithOptions(ctx, req.SessionID, req.Path, service.MediaOpenOptions{
-			MetaOnly:   req.MetaOnly,
-			Thumbnail:  req.Thumbnail,
-			HasRange:   req.HasRange,
-			RangeStart: req.RangeStart,
-			RangeEnd:   req.RangeEnd,
-		})
-		if err != nil {
-			return nil, rpcErr(err)
-		}
-		res := peerlink.MediaOpenRes{
-			Name:        mf.Name,
-			ContentType: mf.ContentType,
-			Kind:        mf.Kind,
-			ModTime:     mf.ModTime,
-			Size:        mf.Size,
-		}
-		if req.MetaOnly {
-			_ = mf.Close()
-			res.EOF = true
-			return res, nil
-		}
-		var rdr io.Reader
-		if mf.Reader != nil {
-			rdr = mf.Reader
-		} else if len(mf.Data) > 0 {
-			data := mf.Data
-			if req.HasRange {
-				start := max(req.RangeStart, 0)
-				end := req.RangeEnd
-				if end < 0 || end >= int64(len(data)) {
-					end = int64(len(data)) - 1
-				}
-				if start > end || start >= int64(len(data)) {
-					data = nil
-				} else {
-					data = data[start : end+1]
-				}
+	}
+	requireScope := func(scope string) error {
+		if !peerCaps.Has(scope) {
+			return &peerlink.RPCError{
+				Code:    peerlink.ErrCodeForbidden,
+				Message: fmt.Sprintf("peer policy denies %s (method %s)", scope, method),
 			}
-			rdr = bytes.NewReader(data)
-		} else if mf.File != nil {
-			if req.HasRange && mf.Size > 0 {
-				start := max(req.RangeStart, 0)
-				end := req.RangeEnd
-				if end < 0 || end >= mf.Size {
-					end = mf.Size - 1
-				}
-				if start > end || start >= mf.Size {
-					_ = mf.Close()
-					res.EOF = true
-					return res, nil
-				}
-				rdr = io.NewSectionReader(mf.File, start, end-start+1)
-			} else {
-				rdr = mf.File
+		}
+		return nil
+	}
+
+	switch method {
+	case peerlink.MethodSetMeta:
+		return requireScope(service.ScopeMetadataWrite)
+	case peerlink.MethodSend:
+		if err := requireScope(service.ScopeSessionInteract); err != nil {
+			return err
+		}
+		var probe struct {
+			ResumeIfStopped bool `json:"resume_if_stopped"`
+		}
+		if err := json.Unmarshal(payload, &probe); err != nil {
+			return invalidInputErr("invalid send request")
+		}
+		if probe.ResumeIfStopped {
+			return requireScope(service.ScopeSessionLifecycle)
+		}
+		return nil
+	case peerlink.MethodControlRun:
+		var probe struct {
+			SessionID string `json:"session_id"`
+			Action    string `json:"action"`
+		}
+		if err := json.Unmarshal(payload, &probe); err != nil {
+			if !peerCaps.Has(service.ScopeSessionInteract) && !peerCaps.Has(service.ScopeSessionLifecycle) {
+				return requireScope(service.ScopeSessionLifecycle)
 			}
-		} else {
-			_ = mf.Close()
-			res.EOF = true
-			return res, nil
+			return invalidInputErr("invalid run control request")
 		}
-		chunkSize := peerlink.TransferChunkCap
-		if req.Thumbnail || mf.Kind == "video" {
-			chunkSize = peerlink.MediaChunkSize
+		switch probe.Action {
+		case "stop":
+			return requireScope(service.ScopeSessionLifecycle)
+		case "permissions":
+			return requireScope(service.ScopeSessionInteract)
+		default:
+			if !peerCaps.Has(service.ScopeSessionInteract) && !peerCaps.Has(service.ScopeSessionLifecycle) {
+				return requireScope(service.ScopeSessionLifecycle)
+			}
+			if err := validateLocalSessionID(probe.SessionID, false); err != nil {
+				return err
+			}
+			return invalidInputErr("unknown run control action")
 		}
-		buf := make([]byte, chunkSize)
-		n, rErr := io.ReadFull(rdr, buf)
-		if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
-			res.Data = buf[:n]
-			res.EOF = true
-			_ = mf.Close()
-			return res, nil
+	case peerlink.MethodStageDraft, peerlink.MethodSetPermissions,
+		peerlink.MethodUploadBegin, peerlink.MethodUploadChunk, peerlink.MethodUploadCommit:
+		return requireScope(service.ScopeSessionInteract)
+	case peerlink.MethodLaunch, peerlink.MethodResume, peerlink.MethodStartTerminal, peerlink.MethodKill,
+		peerlink.MethodForkLocal, peerlink.MethodImportIR, peerlink.MethodImportIRBegin,
+		peerlink.MethodImportIRChunk, peerlink.MethodImportIRCommit:
+		return requireScope(service.ScopeSessionLifecycle)
+	case peerlink.MethodTernLocation, peerlink.MethodRexLocation, peerlink.MethodLocation:
+		var probe struct {
+			Verb string `json:"verb"`
 		}
-		if rErr != nil {
-			_ = mf.Close()
-			return nil, rpcErr(rErr)
+		if err := json.Unmarshal(payload, &probe); err != nil {
+			if !peerCaps.Has(service.ScopeLocationWrite) && !peerCaps.Has(service.ScopeSessionInteract) {
+				return requireScope(service.ScopeLocationWrite)
+			}
+			return invalidInputErr("invalid location request")
 		}
-		res.Data = buf[:n]
-		a.sweepExpiredTransfers(time.Now())
-		a.stateMu.Lock()
-		if len(a.media) >= maxOpenMedia {
-			a.stateMu.Unlock()
-			_ = mf.Close()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: "too many concurrent media streams"}
+		verb := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(probe.Verb)), "native-")
+		if verb == "focus" || verb == "focus-session" {
+			return requireScope(service.ScopeSessionInteract)
 		}
-		hid := randHex(12)
-		a.media[hid] = &openMedia{file: mf, reader: rdr, updatedAt: time.Now()}
-		a.stateMu.Unlock()
-		res.HandleID = hid
-		return res, nil
-
-	case peerlink.MethodMediaRead:
-		var req peerlink.MediaReadReq
-		if err := json.Unmarshal(payload, &req); err != nil {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: err.Error()}
-		}
-		limit := req.Limit
-		if limit <= 0 || limit > peerlink.TransferChunkCap {
-			limit = peerlink.TransferChunkCap
-		}
-		a.stateMu.Lock()
-		om, ok := a.media[req.HandleID]
-		a.stateMu.Unlock()
-		if !ok {
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "unknown media handle"}
-		}
-		om.mu.Lock()
-		if om.closed || om.reader == nil {
-			om.mu.Unlock()
-			return nil, &peerlink.RPCError{Code: peerlink.ErrCodeNotFound, Message: "media handle closed"}
-		}
-		om.updatedAt = time.Now()
-		buf := make([]byte, limit)
-		n, rErr := io.ReadFull(om.reader, buf)
-		om.mu.Unlock()
-		if rErr == io.EOF || rErr == io.ErrUnexpectedEOF {
-			a.closeMediaHandle(req.HandleID)
-			return peerlink.MediaReadRes{Data: buf[:n], EOF: true}, nil
-		}
-		if rErr != nil {
-			a.closeMediaHandle(req.HandleID)
-			return nil, rpcErr(rErr)
-		}
-		return peerlink.MediaReadRes{Data: buf[:n]}, nil
-
-	case peerlink.MethodMediaClose:
-		var req peerlink.MediaCloseReq
-		if err := json.Unmarshal(payload, &req); err == nil {
-			a.closeMediaHandle(req.HandleID)
-		}
-		return nil, nil
-
+		return requireScope(service.ScopeLocationWrite)
+	case peerlink.MethodAXQL:
+		// MethodAXQL enforces peerCaps intersected with caller scopes inside
+		// LocalPeerAXQL so SELECT remains allowed under read-only policy and
+		// write denials return structured AXQLErrReadOnly payloads.
+		return nil
 	default:
-		return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInvalidInput, Message: fmt.Sprintf("unknown rpc method %q", method)}
+		return requireScope(service.ScopeRead)
 	}
 }
 
-func (a *Agent) closeMediaHandle(id string) {
-	a.stateMu.Lock()
-	om, ok := a.media[id]
-	if ok {
-		delete(a.media, id)
+func (a *Agent) rpcTurns(ctx context.Context, req peerlink.TurnsReq) (any, error) {
+	turns, ls, resolved, err := a.opts.Service.ReadRecentTurns(ctx, req.SessionID, service.TurnOptions{
+		Limit: req.Limit, IncludeTools: req.IncludeTools, IncludeStatus: !req.HistoryOnly, TraceSummary: req.TraceSummary,
+		Watch: req.Watch,
+	})
+	if err != nil {
+		return nil, rpcErr(err)
 	}
-	a.stateMu.Unlock()
-	if ok {
-		om.close()
+	if strings.Contains(resolved, "/") {
+		return nil, rpcErr(service.ErrNotFound)
 	}
+	res := peerlink.TurnsRes{Turns: turns, LiveStatus: ls, ResolvedID: resolved}
+	res.OmitKnownPrefix(req.KnownTurns)
+	return res, nil
 }
 
-func (a *Agent) closeExportHandle(id string) {
-	a.stateMu.Lock()
-	exp, ok := a.exportsIR[id]
-	if ok {
-		delete(a.exportsIR, id)
+func (a *Agent) rpcSend(ctx context.Context, payload json.RawMessage) (any, error) {
+	type sendEnvelope struct {
+		peerlink.SendReq
+		RunID json.RawMessage `json:"run_id"`
 	}
-	a.stateMu.Unlock()
-	if ok && exp != nil {
-		exp.mu.Lock()
-		exp.closed = true
-		exp.data = nil
-		exp.mu.Unlock()
+	req, err := decodeRPC[sendEnvelope](payload)
+	if err != nil || req.RunID != nil {
+		return nil, rpcErr(service.ErrInvalidInput)
+	}
+	if err := validateLocalSessionID(req.SessionID, false); err != nil {
+		return nil, err
+	}
+	sendErr := a.opts.Service.Send(ctx, service.SendOptions{
+		ResumeIfStopped: req.ResumeIfStopped,
+		RequestID:       req.RequestID,
+		ID:              req.SessionID,
+		Text:            req.Text,
+		Enter:           req.Enter,
+		Interrupt:       req.Interrupt,
+	})
+	if sendErr != nil {
+		code, _ := service.ClassifyServiceErr(sendErr)
+		axlog.Printf("relay send failed: reason=%s", code)
+	}
+	return nil, rpcErr(sendErr)
+}
+
+func (a *Agent) rpcLaunch(ctx context.Context, req peerlink.LaunchReq) (any, error) {
+	res, err := a.opts.Service.Launch(ctx, service.LaunchOptions{
+		Harness: req.Harness, Dir: req.Dir, Model: req.Model, Yolo: req.Yolo, Args: req.Args,
+		Target: req.Target, Location: toServiceLocation(req.Location), Focus: req.Focus,
+	})
+	if err != nil {
+		return nil, rpcErr(err)
+	}
+	return peerlink.LaunchRes{
+		ID: res.ID, Harness: res.Harness, Format: res.Format, Dir: res.Dir, PaneID: res.PaneID,
+		ManagedLaunchID: res.ManagedLaunchID, ManagedRunID: res.ManagedRunID,
+		Location: toPeerLocation(res.Location),
+	}, nil
+}
+
+func (a *Agent) rpcSearch(ctx context.Context, req peerlink.SearchReq) (any, error) {
+	hits, err := a.opts.Service.Search(ctx, req.Query, req.Limit)
+	if err != nil {
+		return nil, rpcErr(err)
+	}
+	out := make([]peerlink.SearchHit, 0, len(hits))
+	for _, h := range hits {
+		if h.Host != "" {
+			continue
+		}
+		out = append(out, peerlink.SearchHit{
+			ID: h.ID, Harness: h.Harness, Title: h.Title, Name: h.Name, Dir: h.Dir, Matches: h.Matches, Lines: h.Lines,
+		})
+	}
+	return peerlink.SearchRes{Hits: out}, nil
+}
+
+func (a *Agent) exportForkIRBytes(ctx context.Context, sessionID, destHarness string) (convert.Conversation, []byte, error) {
+	conv, err := a.opts.Service.ExportForkIRLocal(ctx, sessionID, destHarness)
+	if err != nil {
+		return convert.Conversation{}, nil, rpcErr(err)
+	}
+	// Keep the transfer limit even though no transcript crosses the link.
+	raw, err := json.Marshal(conv)
+	if err != nil {
+		return convert.Conversation{}, nil, rpcErr(err)
+	}
+	if len(raw) > maxForkIRTransfer {
+		return convert.Conversation{}, nil, invalidInputErr(fmt.Sprintf("transcript exceeds %d MiB fork limit", maxForkIRTransfer>>20))
+	}
+	return conv, raw, nil
+}
+
+func (a *Agent) rpcForkLocal(ctx context.Context, req peerlink.ForkLocalReq) (any, error) {
+	conv, _, err := a.exportForkIRBytes(ctx, req.SessionID, req.Destination.Harness)
+	if err != nil {
+		return nil, err
+	}
+	res, err := a.opts.Service.ImportForkIRLocal(ctx, req.Destination.WithConversation(conv))
+	return res, rpcErr(err)
+}
+
+func (a *Agent) rpcExportIRBegin(ctx context.Context, req peerlink.ExportIRReq) (any, error) {
+	_, raw, err := a.exportForkIRBytes(ctx, req.SessionID, "")
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) <= peerlink.TransferChunkCap {
+		return peerlink.ExportIRBeginRes{Size: int64(len(raw)), Data: raw, EOF: true}, nil
+	}
+	data, hid, eof, err := a.exportsIR.open(bytes.NewReader(raw), nil, peerlink.TransferChunkCap)
+	if err != nil {
+		return nil, err
+	}
+	return peerlink.ExportIRBeginRes{HandleID: hid, Size: int64(len(raw)), Data: data, EOF: eof}, nil
+}
+
+func (a *Agent) rpcImportIRCommit(ctx context.Context, req peerlink.ImportIRCommitReq) (any, error) {
+	imp, err := a.importsIR.take(req.TransferID)
+	if err != nil {
+		return nil, err
+	}
+	conv, err := decodeRPC[convert.Conversation](imp.buf.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	res, err := a.opts.Service.ImportForkIRLocal(ctx, imp.meta.WithConversation(conv))
+	return res, rpcErr(err)
+}
+
+func (a *Agent) rpcUploadBegin(_ context.Context, req peerlink.UploadBeginReq) (any, error) {
+	if err := validateLocalSessionID(req.SessionID, true); err != nil {
+		return nil, err
+	}
+	id, err := a.uploads.begin(req, req.Size)
+	return peerlink.UploadBeginRes{UploadID: id}, err
+}
+
+func (a *Agent) rpcUploadCommit(ctx context.Context, req peerlink.UploadCommitReq) (any, error) {
+	up, err := a.uploads.take(req.UploadID)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := a.opts.Service.SaveSessionAttachments(ctx, up.meta.SessionID, []service.AttachmentUpload{{
+		Name: up.meta.Name, MIME: up.meta.MIME, Data: up.buf.Bytes(),
+	}})
+	if err != nil {
+		return nil, rpcErr(err)
+	}
+	if len(saved) == 0 {
+		return nil, &peerlink.RPCError{Code: peerlink.ErrCodeInternal, Message: "attachment not saved"}
+	}
+	return peerlink.AttachmentResult(saved[0]), nil
+}
+
+func (a *Agent) rpcMediaOpen(ctx context.Context, req peerlink.MediaOpenReq) (any, error) {
+	mf, err := a.opts.Service.OpenSessionMediaWithOptions(ctx, req.SessionID, req.Path, service.MediaOpenOptions{
+		MetaOnly: req.MetaOnly, Thumbnail: req.Thumbnail, HasRange: req.HasRange, RangeStart: req.RangeStart, RangeEnd: req.RangeEnd,
+	})
+	if err != nil {
+		return nil, rpcErr(err)
+	}
+	res := peerlink.MediaOpenRes{
+		Name: mf.Name, ContentType: mf.ContentType, Kind: mf.Kind, ModTime: mf.ModTime, Size: mf.Size,
+	}
+	if req.MetaOnly {
+		_ = mf.Close()
+		res.EOF = true
+		return res, nil
+	}
+	rdr := mediaReaderForOpen(mf, req)
+	if rdr == nil {
+		_ = mf.Close()
+		res.EOF = true
+		return res, nil
+	}
+	chunkSize := peerlink.TransferChunkCap
+	if req.Thumbnail || mf.Kind == "video" {
+		chunkSize = peerlink.MediaChunkSize
+	}
+	res.Data, res.HandleID, res.EOF, err = a.media.open(rdr, mf, chunkSize)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func mediaReaderForOpen(mf *service.MediaFile, req peerlink.MediaOpenReq) io.Reader {
+	switch {
+	case mf.Reader != nil:
+		return mf.Reader
+	case len(mf.Data) > 0:
+		data := mf.Data
+		if req.HasRange {
+			start, end, ok := clampByteRange(req.RangeStart, req.RangeEnd, int64(len(data)))
+			if !ok {
+				data = nil
+			} else {
+				data = data[start : end+1]
+			}
+		}
+		return bytes.NewReader(data)
+	case mf.File != nil:
+		if req.HasRange && mf.Size > 0 {
+			start, end, ok := clampByteRange(req.RangeStart, req.RangeEnd, mf.Size)
+			if !ok {
+				return nil
+			}
+			return io.NewSectionReader(mf.File, start, end-start+1)
+		}
+		return mf.File
+	default:
+		return nil
 	}
 }
 

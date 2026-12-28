@@ -15,7 +15,10 @@ var codexWorkingLine = regexp.MustCompile(`^[•◦] .+ \((?:[0-9]+h )?(?:[0-9]+
 
 var codexFooterBadgeRe = regexp.MustCompile(`(?i)^(?:⚠\s*[0-9]+\s+warnings?(?:\s+·\s+.*)?|[0-9]{1,3}%\s+(?:left|used))$`)
 
-func stripCodexFooterBadgeCandidates(line string) []string {
+// StripCodexFooterBadgeCandidates returns progressive trimmed variants of a
+// Codex footer line as trailing right-aligned warning or context badges are
+// removed.
+func StripCodexFooterBadgeCandidates(line string) []string {
 	cur := strings.TrimSpace(line)
 	if cur == "" {
 		return nil
@@ -38,8 +41,9 @@ func stripCodexFooterBadgeCandidates(line string) []string {
 	}
 }
 
-func stripCodexFooterBadge(line string) string {
-	cands := stripCodexFooterBadgeCandidates(line)
+// StripCodexFooterBadge returns line with all trailing Codex footer badges removed.
+func StripCodexFooterBadge(line string) string {
+	cands := StripCodexFooterBadgeCandidates(line)
 	if len(cands) == 0 {
 		return line
 	}
@@ -118,8 +122,8 @@ func codexScreen(screen string) modelSample {
 	if composer < len(lines)-2 && (controls == "? for shortcuts" || controls == "← for agents · ? for shortcuts") {
 		footer = strings.TrimSpace(lines[len(lines)-2])
 	}
-	footerCandidates := stripCodexFooterBadgeCandidates(footer)
-	footerLeft := stripCodexFooterBadge(footer)
+	footerCandidates := StripCodexFooterBadgeCandidates(footer)
+	footerLeft := StripCodexFooterBadge(footer)
 	for _, part := range strings.Split(footerLeft, " · ") {
 		id := strings.TrimSpace(part)
 		if len(id) == 36 && uuid.Validate(id) == nil {

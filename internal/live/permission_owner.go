@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -32,7 +33,7 @@ func matchesHarnessBinary(argv0, format string) (string, bool) {
 	switch format {
 	case "antigravity":
 		return "agy", strings.EqualFold(trimmed, "agy")
-	case "codex", "claude", "opencode":
+	case "codex", "claude", "opencode", "omp":
 		return format, strings.EqualFold(trimmed, format)
 	case "grok":
 		return "grok", IsGrokBinary(base)
@@ -44,10 +45,16 @@ func matchesHarnessBinary(argv0, format string) (string, bool) {
 // Claude records the current (not necessarily launched) conversation for
 // each interactive client. Ignore stale PID files from a previous process.
 func ClaudeSession(h config.Harness, pid int, birth time.Time) string {
+	id, _ := claudeRegistration(h, pid, birth)
+	return id
+}
+
+func claudeRegistration(h config.Harness, pid int, birth time.Time) (string, bool) {
 	if h.Format != "claude" || pid <= 0 || birth.IsZero() {
-		return ""
+		return "", false
 	}
 	var found string
+	var observed bool
 	for _, st := range h.EffectiveStores() {
 		root, ok := config.StoreRoot("claude", st)
 		if !ok || st.Xlate != "" {
@@ -55,8 +62,10 @@ func ClaudeSession(h config.Harness, pid int, birth time.Time) string {
 		}
 		f, err := os.Open(filepath.Join(root, "sessions", strconv.Itoa(pid)+".json"))
 		if err != nil {
+			observed = observed || !os.IsNotExist(err)
 			continue
 		}
+		observed = true
 		b, err := io.ReadAll(io.LimitReader(f, 65537))
 		f.Close()
 		var r struct {
@@ -64,15 +73,15 @@ func ClaudeSession(h config.Harness, pid int, birth time.Time) string {
 			SessionID string
 			StartedAt int64
 		}
-		if err != nil || len(b) > 65536 || json.Unmarshal(b, &r) != nil || r.PID != pid || len(r.SessionID) != 36 || uuid.Validate(r.SessionID) != nil || r.StartedAt < birth.UnixMilli() || r.StartedAt > birth.Add(time.Minute).UnixMilli() {
+		if err != nil || len(b) > 65536 || json.Unmarshal(b, &r) != nil || r.PID != pid || !isUUID(r.SessionID) || r.StartedAt < birth.UnixMilli() || r.StartedAt > birth.Add(time.Minute).UnixMilli() {
 			continue
 		}
 		if found != "" && found != r.SessionID {
-			return ""
+			return "", true
 		}
 		found = r.SessionID
 	}
-	return found
+	return found, observed
 }
 
 // ClaudeSessionOpen checks native clients even when no mux Target is visible.
@@ -124,10 +133,8 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 	case "grok":
 		owners := ReadGrokOwners([]config.Harness{h})
 		owner = owners.SessionFor(pid, birth.UnixMicro())
-		for _, o := range owners {
-			if o.ID == id && o.PID > 0 && o.PID != pid && o.Start > 0 && ProcessStartedAt(o.PID).UnixMicro() == o.Start {
-				return Entry{}
-			}
+		if owners.runningOther(id, pid) {
+			return Entry{}
 		}
 	case "antigravity":
 		owner = AntigravitySession([]config.Harness{h}, pid)
@@ -174,6 +181,12 @@ func PermissionOwner(h config.Harness, id string, pid int) Entry {
 	return e
 }
 
+// ErrProcessReadTransient reports a transient OS process-image read failure
+// (such as Darwin kern.procargs2 EIO/EINVAL while a live process is mid-exec).
+// Callers may re-read with fresh same-birth proof under a short bound and must
+// still fail closed if a fresh read cannot be proved.
+var ErrProcessReadTransient = errors.New("transient process image read failure")
+
 func ProcessArgv(pid int) []string {
 	return processArgv(pid)
 }
@@ -182,10 +195,59 @@ func ProcessExePath(pid int) string {
 	return processExePath(pid)
 }
 
+func ProcessExePathErr(pid int) (string, error) {
+	return processExePathErr(pid)
+}
+
+// ProcessImage returns a process's executable path and argv. On Darwin both
+// come from a single kern.procargs2 snapshot so short-lived processes cannot
+// exit between separate argv and executable probes.
+func ProcessImage(pid int) (string, []string, error) {
+	return processImage(pid)
+}
+
+// ManagedPermissionArgv recognizes npm bin links executed by Node. Neither
+// the interpreter nor a script basename proves which harness is running.
+// Keep the original argv intact for the final supervisor generation check.
+func ManagedPermissionArgv(h config.Harness, argv []string) []string {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "node" {
+		return argv
+	}
+	if (h.Format != "claude" && h.Format != "codex" && h.Format != "opencode") || len(argv) < 2 || !filepath.IsAbs(argv[1]) {
+		return nil
+	}
+	script, err := os.Stat(argv[1])
+	if err != nil || !script.Mode().IsRegular() {
+		return nil
+	}
+	for _, template := range [][]string{h.LaunchArgv, h.ResumeArgv} {
+		if len(template) == 0 {
+			continue
+		}
+		path, err := exec.LookPath(template[0])
+		if err != nil || !filepath.IsAbs(path) {
+			continue
+		}
+		if filepath.Base(path) == "node" {
+			if len(template) < 2 || !filepath.IsAbs(template[1]) {
+				continue
+			}
+			path = template[1]
+		}
+		if expected, err := os.Stat(path); err == nil && os.SameFile(script, expected) {
+			return append([]string{h.Format}, argv[2:]...)
+		}
+	}
+	return nil
+}
+
 // ForegroundPermissionArgs is for displaying launch evidence only; it does
 // not establish the conversation's identity or authorize a restart.
-func ForegroundPermissionArgs(pid int, format string) []string {
+func ForegroundPermissionArgs(pid int, format string, managed *config.Harness) []string {
 	argv := processArgv(pid)
+	if managed != nil && managed.Format == format {
+		argv = ManagedPermissionArgv(*managed, argv)
+	}
 	if len(argv) == 0 {
 		return nil
 	}
@@ -216,18 +278,22 @@ func nulArgs(b []byte, n int) []string {
 	return args
 }
 
-func StopPermissionOwner(h config.Harness, id string, expected Entry) error {
+func stopPermissionOwner(h config.Harness, id string, expected Entry, force bool) error {
 	if !Running(expected) || PermissionOwner(h, id, expected.PID) != expected {
 		return errors.New("Session owner changed; nothing stopped")
+	}
+	if force {
+		return terminateForce(expected.PID)
 	}
 	return terminate(expected.PID)
 }
 
+func StopPermissionOwner(h config.Harness, id string, expected Entry) error {
+	return stopPermissionOwner(h, id, expected, false)
+}
+
 func ForceStopPermissionOwner(h config.Harness, id string, expected Entry) error {
-	if !Running(expected) || PermissionOwner(h, id, expected.PID) != expected {
-		return errors.New("Session owner changed; nothing stopped")
-	}
-	return terminateForce(expected.PID)
+	return stopPermissionOwner(h, id, expected, true)
 }
 
 func codexArgvResumesID(argv []string, id string) bool {

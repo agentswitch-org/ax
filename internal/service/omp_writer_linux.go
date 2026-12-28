@@ -9,32 +9,39 @@ import (
 	"syscall"
 )
 
-func ompJournalWriter(ctx context.Context, pid int, source journalSource) (journalFD, bool) {
+func ompForegroundBinary(pid int, source journalSource) os.FileInfo {
 	id := strconv.Itoa(pid)
 	root := "/proc/" + id + "/"
 	stat, err := os.ReadFile(root + "stat")
 	if err != nil {
-		return journalFD{}, false
+		return nil
 	}
 	// The command in field 2 may itself contain spaces and parentheses.
 	end := strings.LastIndexByte(string(stat), ')')
 	fields := strings.Fields(string(stat[end+1:]))
 	if end < 0 || len(fields) < 6 || fields[2] != id || fields[5] != id {
-		return journalFD{}, false
+		return nil
 	}
 	dev, err := strconv.ParseInt(fields[4], 10, 32)
 	if err != nil || !source.matchesTTY(uint64(uint32(dev))) {
-		return journalFD{}, false
+		return nil
 	}
 	exe, err := os.Readlink(root + "exe")
 	if err != nil {
-		return journalFD{}, false
+		return nil
 	}
 	binary := installedOMPExecutable("", exe, filepath.Base(exe))
 	if mapped, err := os.Stat(root + "exe"); err != nil || binary == nil || !os.SameFile(mapped, binary) {
+		return nil
+	}
+	return binary
+}
+
+func ompJournalWriter(ctx context.Context, pid int, source journalSource) (journalFD, bool) {
+	if ompForegroundBinary(pid, source) == nil {
 		return journalFD{}, false
 	}
-	return linuxJournalFD(ctx, root)
+	return linuxJournalFD(ctx, "/proc/"+strconv.Itoa(pid)+"/")
 }
 
 func linuxJournalFD(ctx context.Context, root string) (journalFD, bool) {

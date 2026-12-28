@@ -13,7 +13,9 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/backup"
+	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 )
@@ -87,6 +89,123 @@ func TestRestoreProtectsSwitchedPi(t *testing.T) {
 	route(parentID)
 	if r, err := backup.Restore(t.Context(), cfg, opts); err != nil || r.Overwritten != 1 {
 		t.Fatalf("switching away did not release B: %+v %v", r, err)
+	}
+}
+
+func TestRestoreProtectsClaimWithoutRoute(t *testing.T) {
+	home, cfg := fixtureHost(t, "pi")
+	id := seedPiFixture(t, home, home).sessionID
+	owner := fixtureSession(t, cfg, id)
+	before, err := os.ReadFile(owner.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := canonical(id, "pi", home)
+	restore := func(policy backup.ConflictPolicy, dry bool) backup.ImportResult {
+		return backup.ImportSession(cfg, rec, []session.Session{owner}, backup.ImportOptions{Conflict: policy, DryRun: dry})
+	}
+	t.Run("identity gap", func(t *testing.T) {
+		release, err := live.Claim(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		for _, dry := range []bool{true, false} {
+			r := restore(backup.ConflictOverwrite, dry)
+			if r.Status != "error" || !strings.Contains(r.Error, "active Session "+id) {
+				t.Fatalf("dry=%t: %+v", dry, r)
+			}
+		}
+		if r := restore(backup.ConflictSkip, false); r.Status != "skipped" {
+			t.Fatal(r)
+		}
+		if r := restore(backup.ConflictFork, false); r.Status != "forked" || r.RestoredID == id {
+			t.Fatal(r)
+		}
+		if got, err := os.ReadFile(owner.File); err != nil || !bytes.Equal(got, before) {
+			t.Fatalf("changed claimed journal: %v", err)
+		}
+	})
+	if r := restore(backup.ConflictOverwrite, false); r.Status != "overwritten" {
+		t.Fatal(r)
+	}
+	if got, err := os.ReadFile(owner.File); err != nil || !bytes.Contains(got, []byte("replacement")) {
+		t.Fatalf("released journal not replaced: %s %v", got, err)
+	}
+}
+
+func TestDestinationIDsReachNativeRoutes(t *testing.T) {
+	for _, format := range []string{"pi", "omp", "opencode"} {
+		t.Run(format, func(t *testing.T) {
+			from := "opencode"
+			if format == "opencode" {
+				from = "pi"
+			}
+			srcHome, srcCfg := fixtureHost(t, from)
+			seed := builtinAcceptanceFixtures[from](t, srcHome, srcHome)
+			src := fixtureSession(t, srcCfg, seed.sessionID)
+			rec, err := backup.ExportSession(srcCfg, srcCfg.Harnesses[0], src, backup.ExportOptions{IncludeNative: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conv, err := convert.Load(from, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			home, cfg := fixtureHost(t, format)
+			h := cfg.Harnesses[0]
+			check := func(id string) session.Session {
+				t.Helper()
+				if id == src.ID {
+					t.Fatalf("retained incompatible %s ID %q", from, id)
+				}
+				row := fixtureSession(t, cfg, id)
+				assertSessionTurnsContain(t, format, row, seed.userText, seed.replyText)
+				pid := os.Getpid()
+				report := id
+				if format != "opencode" {
+					start := live.StartPi
+					if format == "omp" {
+						start = live.StartOMP
+					}
+					if err := start(id, pid); err != nil {
+						t.Fatalf("launch %q: %v", id, err)
+					}
+					report = id + "\t" + id
+				}
+				putFixture(t, axdir.StatePath(format+"-tui", strconv.Itoa(pid)), report)
+				if active, ok := live.SupervisedIdentity(h, id, row.Dir, pid, nil); !ok || active != id {
+					t.Fatalf("native route for %q: %q, %t", id, active, ok)
+				}
+				return row
+			}
+			if _, err := convert.WriteWithID(conv, h, src.ID, true); err == nil || len(session.IndexSaved(cfg)) != 0 {
+				t.Fatalf("wrote incompatible explicit ID %q: %v", src.ID, err)
+			}
+			written, err := convert.Write(conv, h, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(written.ID)
+			opts := backup.ImportOptions{TargetHarness: h.Name, DirOverride: home, AllowLoss: true}
+			restored := backup.ImportSession(cfg, rec, session.IndexSaved(cfg), opts)
+			if restored.Status != "restored" || restored.UsedNative || !strings.Contains(meta.Load(restored.RestoredID).RestoredFrom, src.ID) {
+				t.Fatalf("cross-format restore: %+v", restored)
+			}
+			row := check(restored.RestoredID)
+			native, err := backup.ExportSession(cfg, h, row, backup.ExportOptions{IncludeNative: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.Conflict = backup.ConflictFork
+			fork := backup.ImportSession(cfg, native, session.IndexSaved(cfg), opts)
+			if fork.Status != "forked" || !fork.UsedNative || fork.RestoredID == row.ID {
+				t.Fatalf("native fork: %+v", fork)
+			}
+			check(fork.RestoredID)
+			assertSessionTurnsContain(t, format, fixtureSession(t, cfg, row.ID), seed.userText, seed.replyText)
+		})
 	}
 }
 

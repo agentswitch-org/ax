@@ -8,6 +8,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
@@ -36,7 +37,7 @@ func TestSSHAttachRequiresUnambiguousPane(t *testing.T) {
 		{"unidentified interpreted harness in project", []mux.Pane{{ID: "%9", Cmd: "node", Agent: "codex", Cwd: s.Dir}}, 0, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := sshPane(tc.panes, s, tc.pid)
+			got, err := service.SSHPane(tc.panes, s, tc.pid)
 			if got != tc.want || (err != nil) != tc.refuse {
 				t.Fatalf("target=%q err=%v", got, err)
 			}

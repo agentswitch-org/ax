@@ -6,9 +6,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/search"
-	"github.com/agentswitch-org/ax/internal/session"
-	"github.com/agentswitch-org/ax/internal/view"
+	"github.com/agentswitch-org/ax/internal/service"
 )
 
 const (
@@ -25,6 +23,7 @@ type searchResult struct {
 
 type contentSearch struct {
 	generation      uint64
+	peers           []config.Host
 	query           string
 	hits            map[string]bool
 	timer           *time.Timer
@@ -65,41 +64,39 @@ func (p *picker) kickSearch(source int) {
 	q, fetch, ready, done := strings.TrimSpace(p.query), p.RemoteSearch, p.searchReady, p.done
 	if source == localSearch {
 		all, cfg, searcher := slices.Clone(p.Sessions), p.Config, p.searcher
-		fetch = func(query string) map[string]bool { return findContent(cfg, all, searcher, done, query) }
+		fetch = func(query string) map[string]bool {
+			hits := make(map[string]bool)
+			opts := service.TranscriptSearch{PerFile: 1, Matcher: searcher, Done: done}
+			for match := range service.SearchTranscripts(cfg, all, query, opts) {
+				hits[match.Row.ID] = true
+			}
+			return hits
+		}
+	} else {
+		s.peers = p.Config.Hosts
 	}
 	generation := s.generation
 	go func() {
-		ready <- searchResult{generation: generation, source: source, query: q, hits: fetch(q)}
+		result := searchResult{generation: generation, source: source, query: q, hits: fetch(q)}
+		select {
+		case ready <- result:
+		case <-done:
+		}
 	}()
 }
 
-func findContent(cfg config.Config, all []session.Session, searcher search.Searcher, done <-chan struct{}, query string) map[string]bool {
-	hits := make(map[string]bool)
-	for chunk := range slices.Chunk(all, 64) {
-		select {
-		case <-done:
-			return nil
-		default:
-		}
-		files, keys := make([]string, 0, len(chunk)), make([]string, 0, len(chunk))
-		for _, s := range chunk {
-			if s.Host == "" {
-				if f := view.TextFile(cfg, s); f != "" {
-					files = append(files, f)
-					keys = append(keys, session.Key(s))
-				}
-			}
-		}
-		if len(files) > 0 {
-			matches := searcher.Matches(query, files, 1)
-			for i, f := range files {
-				if len(matches[f]) > 0 {
-					hits[keys[i]] = true
-				}
-			}
-		}
+// The same host/key may now name an unrelated Session. Invalidate completed
+// matches as well as in-flight searches when the picker replaces its roster.
+func (p *picker) invalidatePeerSearch() bool {
+	s := &p.searches[remoteSearch]
+	if !p.contentMode() || !s.inFlight && s.query == "" || slices.Equal(s.peers, p.Config.Hosts) {
+		return false
 	}
-	return hits
+	s.peers = p.Config.Hosts
+	s.generation++
+	s.hits, s.query = nil, ""
+	p.armSearch(remoteSearch)
+	return true
 }
 
 func (p *picker) applySearchResult(result searchResult) {

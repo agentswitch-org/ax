@@ -1,12 +1,11 @@
 package live
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
-	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
@@ -26,10 +25,10 @@ func codexCommMatches(h config.Harness, comm string) bool {
 			return false
 		}
 		switch cand {
-		case "node", "bun", "deno", "python", "python3", "ruby", "sh", "bash", "zsh", "fish", "env":
+		case "node", "bun", "deno", "python", "python3", "ruby", "sh", "bash", "zsh", "fish", "env", "genv":
 			return false
 		}
-		return got == cand || (len(cand) > 15 && got == cand[:15])
+		return got == cand || (len(cand) > 15 && got == cand[:15]) || (runtime.GOOS == "darwin" && len(cand) > 31 && got == cand[:31])
 	}
 	if matchName(h.Name) {
 		return true
@@ -38,18 +37,7 @@ func codexCommMatches(h config.Harness, comm string) bool {
 		argv []string
 		text string
 	}{{h.LaunchArgv, h.Launch}, {h.ResumeArgv, h.Resume}} {
-		cmds, err := shell.ArgvCommands(spec.argv)
-		if len(spec.argv) == 0 {
-			cmds, err = shell.Commands(spec.text)
-		}
-		if err != nil || len(cmds) == 0 || len(cmds[len(cmds)-1]) == 0 {
-			continue
-		}
-		argv := cmds[len(cmds)-1]
-		for len(argv) > 0 && (strings.EqualFold(filepath.Base(argv[0]), "env") || (strings.Contains(argv[0], "=") && !strings.HasPrefix(argv[0], "-"))) {
-			argv = argv[1:]
-		}
-		if len(argv) > 0 && matchName(argv[0]) {
+		if argv, ok := shell.LastCommandArgv(spec.argv, spec.text); ok && matchName(argv[0]) {
 			return true
 		}
 	}
@@ -98,41 +86,93 @@ func isCodexOwnerFile(path string) bool {
 		strings.HasPrefix(filepath.Base(path), "rollout-") && strings.HasSuffix(path, ".jsonl")
 }
 func CodexWriterBusy(h config.Harness, file, id string) bool {
-	st, ok := h.TranscriptStore(file)
-	if !ok || h.Format != "codex" || uuid.Validate(id) != nil {
+	if h.Format != "codex" {
 		return false
 	}
-	root, ok := strings.CutSuffix(filepath.ToSlash(st.Glob), "/sessions/*/*/*/rollout-*.jsonl")
+	st, _, ok := codexTranscriptStore(h, file)
+	return ok && CodexStoreWriterBusy(st, id)
+}
+
+// CodexStoreWriterBusy also works at supervisor startup, where the selected
+// store is known but the native resume command carries only a thread ID.
+func CodexStoreWriterBusy(st config.Store, id string) bool {
+	root, ok := config.StoreRoot("codex", st)
+	return ok && uuid.Validate(id) == nil && isFileLocked(filepath.Join(root, "thread-writer-locks", id+".lock"))
+}
+
+func evalExistingRegular(path string) (string, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil || real == "" {
+		return "", false
+	}
+	return real, true
+}
+
+func codexTranscriptStore(h config.Harness, path string) (config.Store, string, bool) {
+	if path == "" {
+		return config.Store{}, "", false
+	}
+	if st, ok := h.TranscriptStore(path); ok {
+		if root, trimmed := strings.CutSuffix(filepath.ToSlash(st.Glob), "/sessions/*/*/*/rollout-*.jsonl"); trimmed {
+			return st, filepath.FromSlash(root), true
+		}
+		return st, "", true
+	}
+	realPath, ok := evalExistingRegular(filepath.Clean(path))
 	if !ok {
-		return false
+		return config.Store{}, "", false
 	}
-	f, err := os.OpenFile(filepath.Join(filepath.FromSlash(root), "thread-writer-locks", id+".lock"), os.O_RDWR, 0)
-	if err != nil {
-		f, err = os.Open(filepath.Join(filepath.FromSlash(root), "thread-writer-locks", id+".lock"))
-		if err != nil {
-			return false
+	for _, st := range h.EffectiveStores() {
+		if st.Xlate != "" {
+			continue
+		}
+		rootSlash, ok := strings.CutSuffix(filepath.ToSlash(st.Glob), "/sessions/*/*/*/rollout-*.jsonl")
+		if !ok {
+			continue
+		}
+		root := filepath.FromSlash(rootSlash)
+		if match, err := filepath.Match(st.Glob, realPath); err == nil && match {
+			return st, root, true
+		}
+		if realRoot, err := filepath.EvalSymlinks(root); err == nil && realRoot != "" && realRoot != root {
+			realGlob := filepath.Join(realRoot, "sessions", "*", "*", "*", "rollout-*.jsonl")
+			if match, err := filepath.Match(realGlob, realPath); err == nil && match {
+				return st, root, true
+			}
 		}
 	}
-	defer f.Close()
-	return errors.Is(axdir.Lock(f, false), axdir.ErrLocked)
+	return config.Store{}, "", false
+}
+
+func sameCodexPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	if filepath.Base(ca) != filepath.Base(cb) {
+		return false
+	}
+	ra, okA := evalExistingRegular(ca)
+	rb, okB := evalExistingRegular(cb)
+	return okA && okB && ra == rb
 }
 
 func codexFileOwner(h config.Harness, files []string) string {
 	var lock, rollout string
 	for _, f := range files {
 		if filepath.Base(filepath.Dir(f)) == "thread-writer-locks" && strings.HasSuffix(f, ".lock") {
-			if lock != "" && lock != f {
+			if lock != "" && !sameCodexPath(lock, f) {
 				return ""
 			}
 			lock = f
 			continue
 		}
-		st, ok := h.TranscriptStore(f)
-		if !ok || st.Xlate != "" {
-			continue
-		}
-		root, ok := strings.CutSuffix(filepath.ToSlash(st.Glob), "/sessions/*/*/*/rollout-*.jsonl")
-		if !ok {
+		st, root, ok := codexTranscriptStore(h, f)
+		if !ok || st.Xlate != "" || root == "" {
 			continue
 		}
 		name := strings.TrimSuffix(filepath.Base(f), ".jsonl")
@@ -143,13 +183,13 @@ func codexFileOwner(h config.Harness, files []string) string {
 		if uuid.Validate(id) != nil {
 			continue
 		}
-		expected := filepath.Join(filepath.FromSlash(root), "thread-writer-locks", id+".lock")
-		if rollout != "" && rollout != expected {
+		expected := filepath.Join(root, "thread-writer-locks", id+".lock")
+		if rollout != "" && !sameCodexPath(rollout, expected) {
 			return ""
 		}
 		rollout = expected
 	}
-	if rollout == "" || rollout != lock {
+	if rollout == "" || lock == "" || !sameCodexPath(rollout, lock) {
 		return ""
 	}
 	return strings.TrimSuffix(filepath.Base(lock), ".lock")

@@ -1,6 +1,10 @@
-import { renderFooter } from "./sessions.js";
 import { showAuthGate } from "./events.js";
 import { runAction } from "./actions.js";
+import { createClient, thumbnailURL } from "./client.js";
+import { SessionError, canPinRunInput, matchesInspection, requestID, requiresPinnedRunInput, sessionHost, sessionID, sessionKey } from "./client-api.js";
+import { isStopped, sessionAllows } from "./client-session.js";
+
+export const ax = createClient({ track: runAction, unauthorized: () => showAuthGate(S.authMethods), webClientID });
 
 export const $ = (id) => document.getElementById(id);
 
@@ -19,7 +23,7 @@ export function yoloIconSVG(cls = "yolo-svg") {
 }
 
 export const DEFAULT_KEYS = {
-  locations: ["B"], focus_locations: ["H"], layout: ["|"], reset_view: ["ctrl-r"],
+  locations: ["B"], focus_locations: ["H"], go_to_target: ["L"], layout: ["|"], reset_view: ["ctrl-r"],
   down: ["j"], up: ["k"], top: ["g"], bottom: ["G"], half_down: ["d"], half_up: ["u"],
   preview_down: ["J"], preview_up: ["K"], preview_half_down: ["ctrl-d"], preview_half_up: ["ctrl-u"],
   preview_top: ["ctrl-g"], preview_bottom: ["ctrl-e"], next_match: ["n"], prev_match: ["N"],
@@ -36,6 +40,11 @@ export const STATE_CYCLE = [
   "All", "Live", "Needs you", "Working", "Idle",
   "All + subagents", "Live + subagents", "Subagents", "Archived",
 ];
+export function stateLabel(state) {
+  if (state === "All") return "Top-level";
+  if (state === "Live") return "Live top-level";
+  return state || "Top-level";
+}
 export const GROUP_CYCLE = [
   "none", "host", "dir", "harness", "location", "model", "run", "state",
   "status", "lifecycle", "activity", "effort", "yolo", "archived",
@@ -50,27 +59,15 @@ export function canonicalGroupBy(g) {
   if (v.startsWith("tag:") && v.length > 4) return v;
   return low;
 }
+const GROUP_LABELS = {
+  none: "None", dir: "Directory", host: "Host", harness: "Harness", location: "Location",
+  mux: "Client", model: "Model", run: "Run", state: "State", status: "Status",
+  lifecycle: "Lifecycle", activity: "Activity", effort: "Effort", yolo: "YOLO", archived: "Archived",
+};
 export function groupLabel(g) {
   const c = canonicalGroupBy(g);
   if (c.startsWith("tag:")) return "Tag: " + c.slice(4);
-  switch (c) {
-    case "none": return "None";
-    case "dir": return "Directory";
-    case "host": return "Host";
-    case "harness": return "Harness";
-    case "location": return "Target";
-    case "mux": return "Mux";
-    case "model": return "Model";
-    case "run": return "Run";
-    case "state": return "State";
-    case "status": return "Status";
-    case "lifecycle": return "Lifecycle";
-    case "activity": return "Activity";
-    case "effort": return "Effort";
-    case "yolo": return "YOLO";
-    case "archived": return "Archived";
-    default: return g || "None";
-  }
+  return GROUP_LABELS[c] || g || "None";
 }
 export const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -84,6 +81,19 @@ function readStore(key, fallback = "") {
 
 function writeStore(key, val) {
   try { localStorage.setItem(storageKey(key), val); } catch {}
+}
+
+// Attribution only. Do not reuse login, draft or request identifiers.
+let installation;
+function webClientID() {
+  if (installation) return installation;
+  const key = "ax_ui_client_id";
+  const saved = readStore(key);
+  if (/^[0-9a-f]{32}$/.test(saved)) return installation = saved;
+  if (!globalThis.crypto?.getRandomValues) return undefined;
+  installation = requestID();
+  writeStore(key, installation);
+  return installation;
 }
 
 // Home-screen apps can share origin storage with a browser tab. Keep an explicit
@@ -102,6 +112,11 @@ export const MOBILE_MQ = (typeof window !== "undefined" && typeof window.matchMe
   ? window.matchMedia("(max-width: 768px), (max-height: 520px) and (pointer: coarse) and (max-width: 1024px)")
   : { matches: false, addEventListener() {} };
 export const isMobile = () => MOBILE_MQ.matches;
+
+export function initialStateFilter(snap) {
+  if (isMobile()) return "Live + subagents";
+  return snap?.default_location === "all" ? "All" : "All + subagents";
+}
 
 export const S = {
   authEpoch: 0,
@@ -192,7 +207,8 @@ export const S = {
   pointerHoldUntil: 0,
   pendingRecompute: false,
   pendingRecomputeTimer: null,
-  stateFilter: isMobile() ? "Live" : "All",
+  stateFilter: initialStateFilter(),
+  hiddenWorkerCount: 0,
   hostFilter: "",
   groupBy: "none",
   collapsedGroups: new Set(),
@@ -326,31 +342,49 @@ export function isValidCSSColor(raw) {
   return v.startsWith("rgba(") && Number(m[4]) >= 0 && Number(m[4]) <= 1;
 }
 
-function hexLuminance(raw) {
-  const v = String(raw || "").trim();
-  let r, g, b;
-  if (v.startsWith("#")) {
-    const h = v.slice(1);
-    if (h.length === 3 || h.length === 4) {
-      r = parseInt(h[0] + h[0], 16);
-      g = parseInt(h[1] + h[1], 16);
-      b = parseInt(h[2] + h[2], 16);
-    } else if (h.length === 6 || h.length === 8) {
-      r = parseInt(h.slice(0, 2), 16);
-      g = parseInt(h.slice(2, 4), 16);
-      b = parseInt(h.slice(4, 6), 16);
+export function parseRGB(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (s.startsWith("#")) {
+    const h = s.slice(1);
+    if (/^[0-9a-f]{3,4}$/i.test(h)) {
+      const ch = (i) => parseInt(h[i] + h[i], 16);
+      return [ch(0), ch(1), ch(2), h.length === 4 ? ch(3) / 255 : 1];
     }
-  } else {
-    const m = v.match(RGBA_COLOR_RE);
-    if (m) { r = Number(m[1]); g = Number(m[2]); b = Number(m[3]); }
+    if (/^[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(h)) {
+      const ch = (i) => parseInt(h.slice(i, i + 2), 16);
+      return [ch(0), ch(2), ch(4), h.length === 8 ? ch(6) / 255 : 1];
+    }
+    return null;
   }
-  if (r === undefined || Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return 0.5;
+  const m = s.match(/^rgba?\(\s*(\d+(?:\.\d+)?)\s*[\s,]\s*(\d+(?:\.\d+)?)\s*[\s,]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d*(?:\.\d+)?%?))?\s*\)$/i);
+  if (!m) return null;
+  const clamp = (v, hi = 255) => Math.max(0, Math.min(hi, v));
+  let a = 1;
+  if (m[4]) {
+    a = m[4].endsWith("%") ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+    a = Number.isFinite(a) ? clamp(a, 1) : 1;
+  }
+  return [clamp(Math.round(Number(m[1]))), clamp(Math.round(Number(m[2]))), clamp(Math.round(Number(m[3]))), a];
+}
+
+export function luminance(raw) {
+  const rgb = parseRGB(raw);
+  if (!rgb) return 0.5;
   const lin = (c) => {
     const n = c / 255;
     return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
   };
-  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
 }
+
+const SOFT_MIX_SPECS = [
+  ["cyan", "--cyan-soft", "24%", "14%"],
+  ["green", "--green-soft", "10%", "13%"],
+  ["red", "--red-soft", "9%", "13%"],
+  ["yellow", "--yellow-soft", "10%", "13%"],
+  ["magenta", "--magenta-soft", "10%", "14%"],
+];
 
 export function applyThemeProfile(profile, tokens = null) {
   if (!profile || !profile.colors) return;
@@ -377,48 +411,31 @@ export function applyThemeProfile(profile, tokens = null) {
     }
   }
   const colors = profile.colors;
+  const valid = (k) => colors[k] && isValidCSSColor(colors[k]);
   const lines = [];
   for (const [k, raw] of Object.entries(colors)) {
     const cssVar = keyToVar.get(k);
-    if (!cssVar || !isValidCSSColor(raw)) continue;
-    lines.push(`  ${cssVar}: ${raw.trim()};`);
+    if (cssVar && isValidCSSColor(raw)) lines.push(`  ${cssVar}: ${raw.trim()};`);
   }
-  if (colors.accent && isValidCSSColor(colors.accent)) {
-    const darkAccent = hexLuminance(colors.accent) < 0.35;
-    const softPct = isLight ? (darkAccent ? "12%" : "24%") : "11%";
-    const rowPct = isLight ? (darkAccent ? "9%" : "15%") : "7.5%";
-    const focusPct = isLight ? (darkAccent ? "14%" : "24%") : "11%";
-    lines.push(`  --accent-soft: color-mix(in srgb, var(--accent) ${softPct}, transparent);`);
-    lines.push(`  --row-sel: color-mix(in srgb, var(--accent) ${rowPct}, transparent);`);
-    lines.push(`  --hl-focus-bg: color-mix(in srgb, var(--accent) ${focusPct}, transparent);`);
-    if (isLight) {
-      lines.push(`  --accent-border: color-mix(in srgb, var(--accent) 76%, #000000);`);
-    }
+  if (valid("accent")) {
+    const darkAccent = luminance(colors.accent) < 0.35;
+    lines.push(
+      `  --accent-soft: color-mix(in srgb, var(--accent) ${isLight ? (darkAccent ? "12%" : "24%") : "11%"}, transparent);`,
+      `  --row-sel: color-mix(in srgb, var(--accent) ${isLight ? (darkAccent ? "9%" : "15%") : "7.5%"}, transparent);`,
+      `  --hl-focus-bg: color-mix(in srgb, var(--accent) ${isLight ? (darkAccent ? "14%" : "24%") : "11%"}, transparent);`,
+    );
+    if (isLight) lines.push(`  --accent-border: color-mix(in srgb, var(--accent) 76%, #000000);`);
   }
-  if (colors.border_focus && isValidCSSColor(colors.border_focus)) {
-    lines.push(`  --hl-focus-rail: var(--border-focus);`);
+  for (const [k, outVar, refVar] of [["border_focus", "--hl-focus-rail", "--border-focus"], ["bright", "--hl-focus-fg", "--bright"], ["fg", "--hl-blur-fg", "--fg"]]) {
+    if (valid(k)) lines.push(`  ${outVar}: var(${refVar});`);
   }
-  if (colors.cyan && isValidCSSColor(colors.cyan)) {
-    lines.push(`  --cyan-soft: color-mix(in srgb, var(--cyan) ${isLight ? "24%" : "14%"}, transparent);`);
+  for (const [k, outVar, lightPct, darkPct] of SOFT_MIX_SPECS) {
+    if (valid(k)) lines.push(`  ${outVar}: color-mix(in srgb, var(--${k}) ${isLight ? lightPct : darkPct}, transparent);`);
   }
-  if (colors.bright && isValidCSSColor(colors.bright)) {
-    lines.push(`  --hl-focus-fg: var(--bright);`);
-  }
-  if (colors.fg && isValidCSSColor(colors.fg)) {
-    lines.push(`  --hl-blur-fg: var(--fg);`);
-  }
-  if (colors.green && isValidCSSColor(colors.green)) {
-    lines.push(`  --green-soft: color-mix(in srgb, var(--green) ${isLight ? "10%" : "13%"}, transparent);`);
-  }
-  if (colors.red && isValidCSSColor(colors.red)) {
-    lines.push(`  --red-soft: color-mix(in srgb, var(--red) ${isLight ? "9%" : "13%"}, transparent);`);
-  }
-  if (colors.yellow && isValidCSSColor(colors.yellow)) {
-    lines.push(`  --yellow-soft: color-mix(in srgb, var(--yellow) ${isLight ? "10%" : "13%"}, transparent);`);
+  if (valid("yellow")) {
     lines.push(`  --bright-yellow: ${isLight ? "var(--yellow)" : "color-mix(in srgb, var(--yellow) 84%, #ffffff)"};`);
   }
-  if (colors.magenta && isValidCSSColor(colors.magenta)) {
-    lines.push(`  --magenta-soft: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "14%"}, transparent);`);
+  if (valid("magenta")) {
     lines.push(`  --hl-mark-bg: color-mix(in srgb, var(--magenta) ${isLight ? "10%" : "15%"}, transparent);`);
   }
   const selector = isLight ? `html[data-theme="light"]` : `:root`;
@@ -603,14 +620,7 @@ export function syncVisualViewport() {
   const kbOpen = shrunk || (focused && document.activeElement !== vvSuppressedEl);
   document.body?.classList.toggle("kb-open", kbOpen);
   if (prevKb !== kbOpen) {
-    document.querySelectorAll(".surf-cmd-in").forEach((ta) => {
-      if (!ta.value) {
-        ta.style.height = "";
-      } else {
-        ta.style.height = "auto";
-        ta.style.height = ta.scrollHeight + "px";
-      }
-    });
+    document.querySelectorAll(".surf-cmd-in").forEach(autoSizeTextarea);
   }
   if (kbOpen && top === 0 && window.scrollY > 0) {
     window.scrollTo(0, 0);
@@ -637,6 +647,15 @@ export function setOnDeferredPrefsReplay(fn) {
   onDeferredPrefsReplay = typeof fn === "function" ? fn : null;
 }
 
+export function clearPendingPrefs() {
+  clearTimeout(prefsPatchTimer);
+  prefsPatchTimer = null;
+  prefsPatchQueue = {};
+  deferredPrefsSnap = null;
+  S.prefsPending = 0;
+  S.prefsInFlight = false;
+}
+
 function flushUIPrefs() {
   clearTimeout(prefsPatchTimer);
   prefsPatchTimer = null;
@@ -649,11 +668,12 @@ function flushUIPrefs() {
   }
   S.prefsInFlight = true;
   const auth = S.authEpoch;
-  api("/api/v1/ui-prefs", { method: "PATCH", timeoutMs: 10000, body: JSON.stringify(body) })
+  ax.updatePreferences(body)
     .catch(() => {
       if (auth === S.authEpoch) flash("Couldn’t save view preferences. Check the connection and try again.", true);
     })
     .finally(() => {
+      if (auth !== S.authEpoch) return;
       S.prefsInFlight = false;
       S.prefsPending = Object.keys(prefsPatchQueue).length;
       if (S.prefsPending > 0) {
@@ -971,65 +991,6 @@ export function reconcileYoloPending(sessions = S.snap?.sessions || []) {
   }
 }
 
-export function isTransientFetchErr(err) {
-  const msg = String((err && err.message) || err || "").toLowerCase();
-  return err?.name === "TimeoutError" || err?.httpStatus >= 500 || msg.includes("failed to fetch") || msg.includes("networkerror") || msg.includes("load failed") || msg.includes("network request failed");
-}
-
-export function api(path, opts = {}) {
-  // Opt in only for discrete actions. Never fold independent text sends,
-  // repeated resize steps, navigation, polling or preference writes together.
-  if (!opts.progress) return fetchJSON(path, { timeoutMs: 15000, ...opts });
-  const { progress, ...request } = opts;
-  const key = JSON.stringify([request.method, path, request.body]);
-  return runAction(key, progress, () => fetchJSON(path, { timeoutMs: 60000, ...request }));
-}
-
-async function fetchJSON(path, opts) {
-  const { timeoutMs, revalidate, ...request } = opts;
-  const tag = revalidate?.path === path && revalidate.tag;
-  const controller = timeoutMs ? new AbortController() : null;
-  const abort = () => controller.abort();
-  let timer;
-  if (controller) {
-    if (opts.signal?.aborted) abort();
-    else opts.signal?.addEventListener("abort", abort, { once: true });
-    request.signal = controller.signal;
-    timer = setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), timeoutMs);
-  }
-  try {
-    const res = await fetch(path, {
-      credentials: "same-origin",
-      ...request,
-      headers: { "Content-Type": "application/json", ...request.headers, ...(tag ? { "If-None-Match": tag } : {}) },
-    });
-    if (res.status === 304 && tag) return revalidate.data;
-    if (res.status === 401 && path !== "/api/v1/auth" && path !== "/api/v1/health") {
-      showAuthGate(S.authMethods);
-    }
-    if (!res.ok) {
-      const data = await res.json().catch(() => null);
-      const error = new Error(data?.error || ("HTTP " + res.status));
-      error.code = data?.code;
-      error.httpStatus = res.status;
-      throw error;
-    }
-    const data = res.status === 204 ? null : await res.json();
-    if (revalidate && !request.signal?.aborted) {
-      revalidate.tag = res.headers?.get("ETag");
-      revalidate.path = path;
-      revalidate.data = data;
-    }
-    return data;
-  } catch (err) {
-    if (controller?.signal.aborted && controller.signal.reason) throw controller.signal.reason;
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", abort);
-  }
-}
-
 export function colWidth(key) {
   if (S.colWidths[key]) return S.colWidths[key];
   return (COL_BY_KEY[key] || { width: 12 }).width;
@@ -1106,10 +1067,6 @@ export function tildeTail(dir, maxLen) {
   return d;
 }
 
-export function sessionKey(s) {
-  return s ? (s.key || (s.host ? `${s.host}/${s.id}` : s.id)) : "";
-}
-
 // Keep the snapshot authoritative while a reversible edit is in flight.
 // On failure, removing the overlay reveals the latest live data, not a
 // stale copy of the Session taken at tap time.
@@ -1118,17 +1075,132 @@ export function sessionArchived(s) {
   return S.archiveEdits.get(sessionKey(s))?.archived ?? !!s.archived;
 }
 
-export function sessionHost(s) {
-  const key = sessionKey(s);
-  return s?.host || (key?.includes("/") ? key.split("/")[0] : "");
+export function isFocusedInspectionStale(s) {
+  const check = S.target?.inspection;
+  if (!s || !check || check.epoch !== S.authEpoch || check.key !== sessionKey(s)) return false;
+  if (check.stale) return true;
+  if (s.managed_run_id && check.run && check.run !== s.managed_run_id) return true;
+  if (check.info && !matchesInspection(s, check.info)) return true;
+  return false;
 }
 
-export function sessionPath(s, suffix = "") {
-  const peer = sessionHost(s);
-  const key = sessionKey(s);
-  const rawId = peer && key.startsWith(peer + "/") ? key.slice(peer.length + 1) : (s?.id || key);
-  const host = peer ? `${suffix.includes("?") ? "&" : "?"}host=${encodeURIComponent(peer)}` : "";
-  return `/api/v1/sessions/${encodeURIComponent(rawId)}${suffix}${host}`;
+export function focusedInspection(s) {
+  if (isFocusedInspectionStale(s)) return null;
+  const check = S.target?.inspection;
+  return check && check.epoch === S.authEpoch && check.key === sessionKey(s) &&
+    check.info && matchesInspection(s, check.info) ? check.info : null;
+}
+
+export function markFocusedInspectionStale(s) {
+  const check = S.target?.inspection;
+  if (!s || !check || check.epoch !== S.authEpoch || check.key !== sessionKey(s) || check.run !== s.managed_run_id) return;
+  check.stale = true;
+  check.info = null;
+}
+
+export function allows(s, operation) {
+  if (S.readOnly || isFocusedInspectionStale(s)) return false;
+  const info = focusedInspection(s);
+  if ((operation === "send" || operation === "interrupt") && requiresPinnedRunInput(s)) {
+    const check = S.target?.inspection;
+    if (check && check.epoch === S.authEpoch && check.key === sessionKey(s)) {
+      return canPinRunInput(info, operation) && s.capabilities?.[operation] !== false;
+    }
+  }
+  return sessionAllows(s, operation, info);
+}
+
+export function isUncertainSendErr(err) {
+  if (!err) return false;
+  if (err.code === "delivery_unknown" || err.code === "text_staged") return true;
+  if (err.delivery === "unknown" || err.delivery === "staged") return true;
+  if (err.delivery === "rejected") return false;
+  return !err.httpStatus || err.httpStatus >= 500;
+}
+
+function isBlockedUncertainErr(err) {
+  if (!err) return false;
+  return err.code === "delivery_unknown" || err.code === "text_staged" ||
+    err.delivery === "staged" ||
+    (err.delivery === "unknown" && !!err.httpStatus && err.httpStatus < 500);
+}
+
+function staleRunError() {
+  const err = new SessionError("run_changed", "Session run changed. Refresh and verify before trying again.", 409);
+  err.delivery = "rejected";
+  return err;
+}
+
+function missingInspectionError() {
+  const err = new SessionError("input_unavailable", "Inspect the live local managed run before sending");
+  err.delivery = "rejected";
+  return err;
+}
+
+function needsAsyncInspection(s, explicitInspection, fetchIfMissing) {
+  if (explicitInspection !== undefined || !s || isStopped(s) || isFocusedInspectionStale(s)) return false;
+  const check = S.target?.inspection;
+  if (check && check.epoch === S.authEpoch && check.key === sessionKey(s)) return !!check.pending;
+  return !!(fetchIfMissing && requiresPinnedRunInput(s));
+}
+
+function resolveSyncInspection(s, explicitInspection) {
+  if (explicitInspection !== undefined) return explicitInspection;
+  if (!s || isStopped(s)) return null;
+  if (isFocusedInspectionStale(s)) throw staleRunError();
+  const check = S.target?.inspection;
+  if (check && check.epoch === S.authEpoch && check.key === sessionKey(s)) {
+    if (check.info) return check.info;
+    if (requiresPinnedRunInput(s)) throw missingInspectionError();
+    if (check.unsupported) return null;
+  } else if (requiresPinnedRunInput(s)) {
+    throw missingInspectionError();
+  }
+  return null;
+}
+
+export async function resolveInputInspection(s, explicitInspection, { fetchIfMissing = false } = {}) {
+  if (!needsAsyncInspection(s, explicitInspection, fetchIfMissing)) {
+    return resolveSyncInspection(s, explicitInspection);
+  }
+  const check = S.target?.inspection;
+  const key = sessionKey(s), run = s.managed_run_id || "";
+  if (check && check.epoch === S.authEpoch && check.key === key && check.pending) {
+    try {
+      const info = await check.pending;
+      if (S.target?.inspection !== check || check.epoch !== S.authEpoch || check.stale ||
+          !matchesInspection(s, info) || (run && info.run_id !== run)) {
+        check.stale = true;
+        check.info = null;
+        throw staleRunError();
+      }
+      return info;
+    } catch (err) {
+      if (err?.code === "session_changed" || err?.code === "run_changed") {
+        check.stale = true;
+        check.info = null;
+        throw staleRunError();
+      }
+      if (requiresPinnedRunInput(s)) throw missingInspectionError();
+      if (err?.httpStatus === 404) return null;
+      return null;
+    }
+  }
+  const auth = S.authEpoch;
+  try {
+    const info = await ax.inspect(s, { timeoutMs: 8000, scope: S.authIdentity?.draft_scope });
+    if (auth !== S.authEpoch || !matchesInspection(s, info) || (run && info.run_id !== run)) throw staleRunError();
+    return info;
+  } catch (err) {
+    if (auth !== S.authEpoch || err?.code === "session_changed" || err?.code === "run_changed") throw staleRunError();
+    if (requiresPinnedRunInput(s)) throw missingInspectionError();
+    if (err?.httpStatus === 404) return null;
+    throw missingInspectionError();
+  }
+}
+
+function receiptOwner(s, info) {
+  return JSON.stringify([sessionKey(s), s?.managed_run_id || info?.run_id || focusedInspection(s)?.run_id || ""]);
 }
 
 const uncertainSends = new Map();
@@ -1137,34 +1209,50 @@ export function clearSendReceipts() {
   uncertainSends.clear();
 }
 
-// A disconnect can precede the echo. The failed row is no longer displayed,
-// but its retry ID must expire as soon as that Session confirms delivery.
+// A disconnect or uncertain receipt can precede the echo. Keep the request
+// identity until the owning Session confirms delivery (or the run changes).
 export function reconcileSendReceipts(s, echoed) {
   if (!s || !uncertainSends.size) return;
-  const path = sessionPath(s, "/send");
+  const sk = sessionKey(s), run = s.managed_run_id || "";
   for (const [key, request] of uncertainSends) {
-    if (request.path === path && request.failedItem && echoed(request.failedItem)) uncertainSends.delete(key);
+    if (request.sessionKey === sk && (!request.runID || !run || request.runID === run) &&
+        request.failedItem && echoed(request.failedItem)) {
+      uncertainSends.delete(key);
+    }
   }
 }
 
 export function isSendPending(s, text) {
-  const key = JSON.stringify([sessionPath(s, "/send"), text]);
+  const key = JSON.stringify([receiptOwner(s), text]);
   return !!uncertainSends.get(key)?.pending;
 }
 
-export function sendSessionText(s, text, item) {
-  const path = sessionPath(s, "/send");
+export function sendSessionText(s, text, item, scope, opts = {}) {
+  const owner = receiptOwner(s, opts.inspection);
   const now = Date.now();
   for (const [key, prior] of uncertainSends) {
     if (!prior.pending && prior.expires <= now) uncertainSends.delete(key);
   }
-  const key = JSON.stringify([path, text]);
-  const request = uncertainSends.get(key) || {
-    path,
-    id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+  const key = JSON.stringify([owner, text]);
+  const existing = uncertainSends.get(key);
+  if (existing?.pending) return existing.pending;
+  if (existing?.blockedError) {
+    if (!existing.failedItem && item) existing.failedItem = item;
+    if (item) {
+      item.onEcho = () => {
+        if (uncertainSends.get(key) === existing) uncertainSends.delete(key);
+      };
+    }
+    return Promise.reject(existing.blockedError);
+  }
+  const request = existing || {
+    owner,
+    sessionKey: sessionKey(s),
+    id: requestID(),
+    hadUncertain: false,
+    pinned: false,
+    runID: s?.managed_run_id || opts.inspection?.run_id || focusedInspection(s)?.run_id || "",
   };
-  if (request.pending) return request.pending;
-  request.failedItem = null;
   uncertainSends.set(key, request);
   // A transcript echo can beat the POST response. Retire only its receipt,
   // never a later identical message's request or a genuinely uncertain retry.
@@ -1172,16 +1260,54 @@ export function sendSessionText(s, text, item) {
     if (uncertainSends.get(key) === request) uncertainSends.delete(key);
   };
   if (item) item.onEcho = release;
-  request.pending = api(path, {
-    method: "POST",
-    timeoutMs: 90000,
-    body: JSON.stringify({ text, enter: true, request_id: request.id, resume_if_stopped: true }),
-  }).then(release, (err) => {
+  const dispatch = (info) => {
+    if (request.pinned) {
+      if (!canPinRunInput(info, "send") || info.run_id !== request.runID) {
+        const err = staleRunError();
+        err.requestID = request.id;
+        return Promise.reject(err);
+      }
+    } else if (info && canPinRunInput(info, "send")) {
+      request.pinned = true;
+      request.runID = info.run_id;
+    }
+    return ax.send(s, text, {
+      requestID: request.id,
+      scope,
+      inspection: info,
+      requirePin: request.pinned,
+    });
+  };
+  let work;
+  if (needsAsyncInspection(s, opts.inspection, opts.fetchIfMissing)) {
+    work = resolveInputInspection(s, opts.inspection, { fetchIfMissing: !!opts.fetchIfMissing }).then(dispatch);
+  } else {
+    try {
+      work = dispatch(resolveSyncInspection(s, opts.inspection));
+    } catch (err) {
+      err.requestID ??= request.id;
+      err.delivery ??= "rejected";
+      work = Promise.reject(err);
+    }
+  }
+  request.pending = work.then((receipt) => {
+    release();
+    return receipt;
+  }, (err) => {
     if (uncertainSends.get(key) !== request) throw err;
-    if (!err.httpStatus || err.httpStatus >= 500) {
-      request.failedItem = item;
+    if (err?.code === "run_changed") {
+      markFocusedInspectionStale(s);
+      uncertainSends.delete(key);
+    } else if (isBlockedUncertainErr(err)) {
+      request.hadUncertain = true;
+      request.blockedError = err;
+      request.failedItem ||= item;
       request.expires = Date.now() + 240000;
-    } else {
+    } else if (isUncertainSendErr(err)) {
+      request.hadUncertain = true;
+      request.failedItem ||= item;
+      request.expires = Date.now() + 240000;
+    } else if (!request.hadUncertain) {
       uncertainSends.delete(key);
     }
     throw err;
@@ -1189,15 +1315,19 @@ export function sendSessionText(s, text, item) {
   return request.pending;
 }
 
-export function sessionMediaURL(s, filePath) {
-  if (!s || !sessionKey(s) || !filePath) return "";
-  return sessionPath(s, `/media?path=${encodeURIComponent(filePath)}`);
+export async function interruptSession(s, opts = {}) {
+  const info = await resolveInputInspection(s, opts.inspection, { fetchIfMissing: !!opts.fetchIfMissing });
+  try {
+    return await ax.interrupt(s, { ...opts, inspection: info, requirePin: !!(info && canPinRunInput(info, "interrupt")) });
+  } catch (err) {
+    if (err?.code === "run_changed") markFocusedInspectionStale(s);
+    throw err;
+  }
 }
 
 export function sessionRouteURL(s, mode = "") {
   const peer = sessionHost(s);
-  const key = sessionKey(s);
-  const rawId = peer && key.startsWith(peer + "/") ? key.slice(peer.length + 1) : (s?.id || key);
+  const rawId = sessionID(s);
   if (!rawId) return "/";
   const base = peer
     ? `/s/${encodeURIComponent(peer)}/${encodeURIComponent(rawId)}`
@@ -1223,11 +1353,13 @@ export function parseRouteURL(locObj = typeof window !== "undefined" ? window.lo
     const parts = pathname.slice(3).split("/").filter(Boolean).map((seg) => {
       try { return decodeURIComponent(seg); } catch { return seg; }
     });
+    if (parts.some(part => /[/\\\x00\r\n]/.test(part)) || (parts.length === 2 && parts[0] === "local")) return { kind: "picker" };
     if (parts.length === 1) {
       return { kind: "session", host: "", id: parts[0], key: parts[0], mode: params.get("mode") || "" };
     }
     if (parts.length === 2) {
-      return { kind: "session", host: parts[0], id: parts[1], key: `${parts[0]}/${parts[1]}`, mode: params.get("mode") || "" };
+      const [host, id] = parts;
+      return { kind: "session", host, id, key: sessionKey({ host, id }), mode: params.get("mode") || "" };
     }
   }
   if (pathname === "/target") {
@@ -1259,21 +1391,75 @@ export function syncBrowserURL(url, replace = false) {
   } catch {}
 }
 
+// An ordinary host can have no detected mux and still run supervised agents.
+export function isStatelessGateway() {
+  return S.snap?.mux === "none" && !S.snap.headless_launch;
+}
+
+export function autoSizeTextarea(ta) {
+  if (!ta) return;
+  if (!ta.value) {
+    ta.style.height = "";
+    return;
+  }
+  ta.style.height = "auto";
+  ta.style.height = ta.scrollHeight + "px";
+}
+
+export function requireWritable() {
+  if (!S.readOnly) return true;
+  flash("read-only mode", true);
+  return false;
+}
+
+export function hasSessionCtx(s) {
+  return Boolean(s && (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)));
+}
+
+export function yoloPendingLabel(mode) {
+  return mode === "off" ? "Disabling YOLO mode…" : "Activating YOLO mode…";
+}
+
+export function scrollItemIntoView(list, activeEl, idx, count, topOffset = 0) {
+  if (!list || !activeEl) return;
+  const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
+  if (idx <= 0) {
+    list.scrollTop = 0;
+    return;
+  }
+  if (idx >= count - 1) {
+    list.scrollTop = maxTop;
+    return;
+  }
+  const listRect = list.getBoundingClientRect();
+  const visTop = listRect.top + topOffset;
+  const visBottom = listRect.top + list.clientHeight;
+  const rowRect = activeEl.getBoundingClientRect();
+  if (rowRect.top < visTop) {
+    list.scrollTop = Math.max(0, list.scrollTop - Math.ceil(visTop - rowRect.top));
+  } else if (rowRect.bottom > visBottom) {
+    list.scrollTop = Math.min(maxTop, list.scrollTop + Math.ceil(rowRect.bottom - visBottom));
+  }
+}
+
+export function formatTurnStamp(ts, prevDay) {
+  if (!ts || ts === "0001-01-01T00:00:00Z") return { stamp: "", day: prevDay };
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return { stamp: "", day: prevDay };
+  const day = d.toISOString().slice(0, 10);
+  const hm = d.toTimeString().slice(0, 5);
+  return { stamp: day !== prevDay ? `${day.slice(5)} ${hm}` : hm, day };
+}
+
 export function isNonAgentPane(s) {
   return !!(s && s.non_agent);
 }
 
-export function canInteractSession(s) {
-  if (!sessionKey(s)) return false;
-  if (isNonAgentPane(s)) {
-    flash("Not an agent Session", true);
-    return false;
-  }
-  if (S.readOnly) {
-    flash("read-only mode", true);
-    return false;
-  }
-  return true;
+export function canInteractSession(s, operation = "send") {
+  if (!canMutateSession(s)) return false;
+  if (allows(s, operation)) return true;
+  flash("This Session does not allow this action", true);
+  return false;
 }
 
 export function canMutateSession(s) {
@@ -1293,7 +1479,7 @@ export function canMutateLocalSession(s) {
   if (!sessionKey(s)) return false;
   if (isNonAgentPane(s)) flash("Not an agent Session", true);
   else if (S.readOnly) flash("read-only mode", true);
-  else if (sessionHost(s)) flash("This action is only available for local multiplexer Sessions", true);
+  else if (sessionHost(s)) flash("This action is only available for local Sessions", true);
   else return true;
   return false;
 }
@@ -1316,8 +1502,23 @@ export function attentionLevel(s) {
   return needs ? 2 : 1;
 }
 
+// Rex uses typed UUIDs, including in unnamed Locations and composite
+// locators. Shorten only the displayed text, never a route or action value.
+export function rexLabel(text) {
+  return text?.replace(/\b(?:rex::?)?(session|window|block):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}([0-9a-f]{8})\b/gi,
+    (_, kind, suffix) => `${kind} ${suffix}`);
+}
+
+export function sessionLocationLabel(s) {
+  if (s.mux === "rex" || s.location_key?.startsWith("rex:") || s.locator?.startsWith("rex:block:")) {
+    return rexLabel(s.location_path || s.locator || "");
+  }
+  return isNonAgentPane(s) ? s.location_path || s.locator || "" : s.locator || s.location_path || "";
+}
+
 export function displayName(s) {
-  return s.name || s.title || "(no title)";
+  const title = s.name || s.title || "(no title)";
+  return s.mux === "rex" && s.non_agent ? rexLabel(title) : title;
 }
 
 export function harnessClass(h) {
@@ -1356,53 +1557,39 @@ export function statusHTML(s, context = "row") {
 }
 
 export function cellPlainText(colKey, s) {
-  if (isNonAgentPane(s)) {
-    switch (colKey) {
-      case "host": return s.host || "";
-      case "status":
-      case "lifecycle":
-      case "state": return "pane";
-      case "harness": return s.cmd || "pane";
-      case "name": return displayName(s);
-      case "age": return s.last ? ageOf(s.last) : "";
-      case "dir": return tildeTail(s.dir, 0);
-      case "win": return s.location_path || s.locator || "";
-      case "title": return s.title || s.cmd || "pane";
-      case "id": return (s.id || "").slice(0, 8);
-      default: return "";
-    }
-  }
+  const nonAgent = isNonAgentPane(s);
   switch (colKey) {
     case "host": return s.host || "";
-    case "status": return s.waiting || (s.failed ? "failed" : s.done ? "done" : s.activity === "working" ? "working" : s.state === "live" ? "idle" : s.state || "");
-    case "lifecycle": return s.display_phase || "";
+    case "name": return displayName(s);
+    case "dir": return tildeTail(s.dir, 0);
+    case "win": return sessionLocationLabel(s);
+    case "id": return (s.id || "").slice(0, 8);
+    case "title": return nonAgent ? (s.title || s.cmd || "pane") : (s.title || "(no title)");
+    case "age": return nonAgent ? (s.last ? ageOf(s.last) : "") : ageOf(s.last || s.created);
+    case "harness": return nonAgent ? (s.cmd || "pane") : (s.store ? s.harness + "·" + s.store : (s.harness || ""));
+    case "status": return nonAgent ? "pane" : (s.waiting || (s.failed ? "failed" : s.done ? "done" : s.activity === "working" ? "working" : s.state === "live" ? "idle" : s.state || ""));
+    case "lifecycle": return nonAgent ? "pane" : (s.display_phase || "");
+    case "state": return nonAgent ? "pane" : (s.state || "");
+    default: if (nonAgent) return "";
+  }
+  switch (colKey) {
     case "archived": return sessionArchived(s) ? "yes" : "";
-    case "harness": return s.store ? s.harness + "·" + s.store : (s.harness || "");
-    case "state": return s.state || "";
     case "spin": return cellTooltip("spin", s);
     case "activity": return s.waiting || s.activity || "";
     case "yolo": return (s.yolo || yoloPendingMode(s)) ? "yolo bypass" : "";
-    case "name": return displayName(s);
     case "run": return s.group || "";
     case "tags": return (s.labels || []).join(" ");
     case "model": return sessionModelLabel(s);
     case "effort": return s.effort || "";
     case "opened": return s.last_opened ? ageOf(s.last_opened) : "?";
-    case "age": return ageOf(s.last || s.created);
-    case "ctx": return (s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0)) ? (s.ctx_pct || 0) + "%" : "";
+    case "ctx": return hasSessionCtx(s) ? (s.ctx_pct || 0) + "%" : "";
     case "ctx_ratio": return (s.ctx_tok && s.ctx_window) ? `${humanTok(s.ctx_tok)}/${humanTok(s.ctx_window)}` : "";
     case "cost": return costStr(s);
     case "tokens": return (s.in_tok || s.out_tok) ? `${humanTok(s.in_tok)}/${humanTok(s.out_tok)}` : "-";
-    case "dir": return tildeTail(s.dir, 0);
-    case "win": return s.locator || s.location_path || "";
-    case "title": return s.title || "(no title)";
-    case "id": return (s.id || "").slice(0, 8);
     default:
       if (colKey.startsWith("tag:")) {
         const key = colKey.slice(4);
-        const eqPref = key + "=";
-        const colPref = key + ":";
-        const hit = (s.labels || []).find((l) => l.startsWith(eqPref) || l.startsWith(colPref));
+        const hit = (s.labels || []).find((l) => l.startsWith(key + "=") || l.startsWith(key + ":"));
         return hit ? hit.slice(key.length + 1) : "";
       }
       return "";
@@ -1410,44 +1597,39 @@ export function cellPlainText(colKey, s) {
 }
 
 export function cellHTML(colKey, s, w) {
-  if (isNonAgentPane(s)) {
-    switch (colKey) {
-      case "host": return `<span class="c-dim">${esc(s.host || "")}</span>`;
-      case "status":
-      case "lifecycle":
-      case "state": return `<span class="c-dimmer">pane</span>`;
-      case "harness": return `<span class="h-badge h-pane"><span class="h-name">${esc(s.cmd || "pane")}</span></span>`;
-      case "name": return esc(displayName(s));
-      case "age": return s.last ? `<span class="c-dimmer">${esc(ageOf(s.last))}</span>` : "";
-      case "dir": {
-        const d = tildeTail(s.dir, w);
-        if (s.dir && s.dir_exists === false) return `<span class="c-yellow-b">!${esc(d)}</span>`;
-        return `<span class="c-dim">${esc(d)}</span>`;
-      }
-      case "win": return `<span class="c-dim">${esc(s.location_path || s.locator || "")}</span>`;
-      case "title": return esc(s.title || s.cmd || "");
-      case "id": return `<span class="c-dim">${esc((s.id || "").slice(0, 8))}</span>`;
-      default: return "";
-    }
-  }
+  const nonAgent = isNonAgentPane(s);
   switch (colKey) {
     case "host": return `<span class="c-dim">${esc(s.host || "")}</span>`;
-    case "status": return statusHTML(s);
+    case "name": return esc(displayName(s));
+    case "dir": {
+      const d = tildeTail(s.dir, w);
+      return s.dir && s.dir_exists === false ? `<span class="c-yellow-b">!${esc(d)}</span>` : `<span class="c-dim">${esc(d)}</span>`;
+    }
+    case "win": return `<span class="c-dim">${esc(sessionLocationLabel(s))}</span>`;
+    case "id": return `<span class="c-dim">${esc((s.id || "").slice(0, 8))}</span>`;
+    case "title": return esc(nonAgent ? (s.title || s.cmd || "") : (s.title || ""));
+    case "status": return nonAgent ? `<span class="c-dimmer">pane</span>` : statusHTML(s);
     case "lifecycle": {
+      if (nonAgent) return `<span class="c-dimmer">pane</span>`;
       const p = s.display_phase || "";
       const cls = p.includes("working") ? "c-green" : p.includes("waiting") ? "c-yellow" : p === "crashed" ? "c-yellow-b" : "c-dim";
       return `<span class="${cls}">${esc(p)}</span>`;
     }
+    case "state":
+      if (nonAgent) return `<span class="c-dimmer">pane</span>`;
+      return s.state === "live" ? `<span class="c-green">live</span>` : s.state === "crash" ? `<span class="c-yellow-b">crash</span>` : "";
+    case "harness":
+      if (nonAgent) return `<span class="h-badge h-pane"><span class="h-name">${esc(s.cmd || "pane")}</span></span>`;
+      return `<span class="h-badge ${harnessClass(s.harness)}"><span class="h-name">${esc(s.harness || "")}</span>${s.store ? `<span class="h-store">·${esc(s.store)}</span>` : ""}</span>`;
+    case "age": {
+      if (nonAgent) return s.last ? `<span class="c-dimmer">${esc(ageOf(s.last))}</span>` : "";
+      const ts = s.last || s.created;
+      return `<span class="${ageClass(ts)}">${esc(ageOf(ts) || "?")}</span>`;
+    }
+    default: if (nonAgent) return "";
+  }
+  switch (colKey) {
     case "archived": return sessionArchived(s) ? `<span class="c-dim">yes</span>` : "";
-    case "harness": {
-      const st = s.store ? `<span class="h-store">·${esc(s.store)}</span>` : "";
-      return `<span class="h-badge ${harnessClass(s.harness)}"><span class="h-name">${esc(s.harness || "")}</span>${st}</span>`;
-    }
-    case "state": {
-      if (s.state === "live") return `<span class="c-green">live</span>`;
-      if (s.state === "crash") return `<span class="c-yellow-b">crash</span>`;
-      return "";
-    }
     case "spin": {
       const level = attentionLevel(s);
       if (level) return `<span class="attn-dot ${level === 2 ? "red" : "yellow"}"></span>`;
@@ -1461,7 +1643,6 @@ export function cellHTML(colKey, s, w) {
       if (pending) return `<span class="c-yolo is-pending">${yoloIconSVG("yolo-svg yolo-svg-cell")}</span>`;
       return s.yolo ? `<span class="c-yolo">${yoloIconSVG("yolo-svg yolo-svg-cell")}</span>` : "";
     }
-    case "name": return esc(displayName(s));
     case "run": return esc(s.group || "");
     case "tags": return (s.labels || []).map((l) => `<span class="pv-tag-chip">${esc(l)}</span>`).join(" ");
     case "model": {
@@ -1470,12 +1651,8 @@ export function cellHTML(colKey, s, w) {
     }
     case "effort": return esc(s.effort || "");
     case "opened": return `<span class="c-dim">${esc(s.last_opened ? ageOf(s.last_opened) : "?")}</span>`;
-    case "age": {
-      const ts = s.last || s.created;
-      return `<span class="${ageClass(ts)}">${esc(ageOf(ts) || "?")}</span>`;
-    }
     case "ctx": {
-      if (!(s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0))) return "";
+      if (!hasSessionCtx(s)) return "";
       const pct = s.ctx_pct || 0;
       const cls = pct >= 85 ? "c-red-b" : pct >= 60 ? "c-yellow" : "";
       return `<span class="${cls}">${pct}%</span>`;
@@ -1495,17 +1672,8 @@ export function cellHTML(colKey, s, w) {
       if (!s.in_tok && !s.out_tok) return `<span class="c-dim">-</span>`;
       return `<span class="c-dim">${humanTok(s.in_tok)}</span>/${humanTok(s.out_tok)}`;
     }
-    case "dir": {
-      const d = tildeTail(s.dir, w);
-      if (s.dir && s.dir_exists === false) return `<span class="c-yellow-b">!${esc(d)}</span>`;
-      return `<span class="c-dim">${esc(d)}</span>`;
-    }
-    case "win": return `<span class="c-dim">${esc(s.locator || s.location_path || "")}</span>`;
-    case "title": return esc(s.title || "");
-    case "id": return `<span class="c-dim">${esc((s.id || "").slice(0, 8))}</span>`;
     default:
-      if (colKey.startsWith("tag:")) return esc(cellPlainText(colKey, s));
-      return "";
+      return colKey.startsWith("tag:") ? esc(cellPlainText(colKey, s)) : "";
   }
 }
 
@@ -1529,8 +1697,8 @@ export function cellTooltip(colKey, s) {
       case "harness": return `Live non-agent process: ${s.cmd || "pane"}`;
       case "status":
       case "state":
-      case "lifecycle": return "Live non-agent mux pane (not an agent Session)";
-      case "win": return (s.location_path || s.locator) ? `Target Location: ${s.location_path || s.locator}` : "";
+      case "lifecycle": return "Live non-agent pane (not an agent Session)";
+      case "win": return (s.location_path || s.locator) ? `Location: ${s.location_path || s.locator}` : "";
       case "dir": return s.dir ? `Working directory: ${s.dir}` : "";
       case "name": return displayName(s);
       default: return "";
@@ -1555,8 +1723,7 @@ export function cellTooltip(colKey, s) {
     case "activity": return `Activity: ${cellPlainText("activity", s) || "idle"}`;
     case "yolo": {
       const pending = yoloPendingMode(s);
-      if (pending === "off") return "Disabling YOLO mode…";
-      if (pending) return "Activating YOLO mode…";
+      if (pending) return yoloPendingLabel(pending);
       return s.yolo ? "YOLO permission bypass enabled (press Y to toggle)" : "Standard permissions (press Y to toggle YOLO)";
     }
     case "name": return displayName(s) + (s.title && s.name && s.title !== s.name ? `\nTitle: ${s.title}` : "");
@@ -1564,14 +1731,14 @@ export function cellTooltip(colKey, s) {
     case "tags": return (s.labels && s.labels.length) ? `Tags: ${s.labels.join(", ")}` : "";
     case "model": return s.model_provider || s.model ? sessionModelLabel(s) : "Model unknown";
     case "effort": return s.effort ? `Reasoning effort: ${s.effort}` : "";
-    case "opened": return s.last_opened ? `Last opened: ${new Date(s.last_opened).toLocaleString()}` : "Never opened via ax";
+    case "opened": return s.last_opened ? `Last opened: ${new Date(s.last_opened).toLocaleString()}` : "Never opened via AgentSwitch";
     case "age": {
       const ts = s.last || s.created;
       return ts ? `Last activity: ${new Date(ts).toLocaleString()}` : "";
     }
     case "ctx":
     case "ctx_ratio": {
-      const hasCtx = Boolean(s.has_ctx || s.ctx_pct > 0 || (s.ctx_tok > 0 && s.ctx_window > 0));
+      const hasCtx = hasSessionCtx(s);
       if (!hasCtx && !s.ctx_tok) return "";
       const pct = hasCtx ? `${s.ctx_pct || 0}%` : "";
       return `Context window: ${pct}${s.ctx_tok && s.ctx_window ? ` (${humanTok(s.ctx_tok)} / ${humanTok(s.ctx_window)} tokens)` : ""}`.trim();
@@ -1579,7 +1746,7 @@ export function cellTooltip(colKey, s) {
     case "cost": return s.has_cost ? `Total cost: $${s.cost.toFixed(4)}` : "No cost reported";
     case "tokens": return (s.in_tok || s.out_tok) ? `Tokens: ${s.in_tok.toLocaleString()} in / ${s.out_tok.toLocaleString()} out` : "No token usage reported";
     case "dir": return s.dir ? `Directory: ${s.dir}${s.dir_exists === false ? " (missing on disk)" : ""}` : "";
-    case "win": return (s.location_path || s.locator) ? `Target Location: ${s.location_path || s.locator}` : "No active mux Target";
+    case "win": return (s.location_path || s.locator) ? `Location: ${s.location_path || s.locator}` : "No active Location";
     case "title": return s.title || "(no title)";
     case "id": return `Session ID: ${s.id || ""} (press y to copy)`;
     default: {
@@ -1598,54 +1765,26 @@ function renderMediaGallery(mediaRefs, sess, inlineSeen) {
   const refs = [...mediaRefs.values()].filter(r => !inlineSeen.has(r.path));
   if (!refs.length) return "";
   const cards = refs.map((r) => {
-    const url = sessionMediaURL(sess, r.path);
+    const url = ax.mediaURL(sess, r.path);
     if (!url) return "";
+    const ep = esc(r.path), en = esc(r.name), eu = esc(url);
+    const openAttrs = `data-media-open="1" data-media-src="${eu}" data-media-path="${ep}" data-media-kind="${r.kind}" data-media-name="${en}"`;
+    const copyBtn = `<button type="button" class="media-copy-btn" data-copy-path="${ep}" title="Copy path: ${ep}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>`;
+    const bar = (extra = "") => `<div class="media-card-bar"><span class="media-card-name" title="${ep}">${en}</span>${extra}${copyBtn}</div>`;
+    let inner = "";
     if (r.kind === "image") {
-      return `<div class="media-card media-card-img" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
-        <button type="button" class="media-thumb-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="image" data-media-name="${esc(r.name)}" title="Preview ${esc(r.name)}">
-          <img class="media-thumb-img" src="${esc(url)}&amp;thumbnail=1" alt="${esc(r.name)}" loading="lazy" decoding="async">
-        </button>
-        <div class="media-card-bar">
-          <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
-          <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
-        </div>
-      </div>`;
+      inner = `<button type="button" class="media-thumb-btn" ${openAttrs} title="Preview ${en}"><img class="media-thumb-img" src="${esc(thumbnailURL(url))}" alt="${en}" loading="lazy" decoding="async"></button>${bar()}`;
+    } else if (r.kind === "video") {
+      const expandBtn = `<button type="button" class="media-copy-btn" ${openAttrs} title="Expand video" aria-label="Expand">${MEDIA_EXPAND_SVG}</button>`;
+      inner = `<button type="button" class="media-thumb-btn media-video-thumb" ${openAttrs} aria-label="Play ${en}"><video class="media-video" src="${eu}#t=0.1" muted playsinline loading="lazy" preload="metadata" aria-hidden="true"></video><svg class="media-play" width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="17" fill="rgba(0,0,0,.65)"/><path d="M14 10l12 8-12 8z" fill="white"/></svg></button>${bar(expandBtn)}`;
+    } else if (r.kind === "audio") {
+      inner = `${bar()}<audio class="media-audio" src="${eu}" controls preload="metadata"></audio>`;
+    } else if (r.kind === "pdf") {
+      inner = `<button type="button" class="media-pdf-btn" ${openAttrs} title="Preview PDF: ${en}">${MEDIA_PDF_SVG}<span class="media-pdf-meta"><span class="media-card-name">${en}</span><span class="c-dimmer" style="font-size:10.5px">PDF · preview</span></span></button>${copyBtn}`;
+    } else {
+      return "";
     }
-    if (r.kind === "video") {
-      return `<div class="media-card media-card-video" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
-        <button type="button" class="media-thumb-btn media-video-thumb" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="video" data-media-name="${esc(r.name)}" aria-label="Play ${esc(r.name)}">
-          <video class="media-video" src="${esc(url)}#t=0.1" muted playsinline loading="lazy" preload="metadata" aria-hidden="true"></video>
-          <svg class="media-play" width="36" height="36" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="17" fill="rgba(0,0,0,.65)"/><path d="M14 10l12 8-12 8z" fill="white"/></svg>
-        </button>
-        <div class="media-card-bar">
-          <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
-          <button type="button" class="media-copy-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="video" data-media-name="${esc(r.name)}" title="Expand video" aria-label="Expand">${MEDIA_EXPAND_SVG}</button>
-          <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
-        </div>
-      </div>`;
-    }
-    if (r.kind === "audio") {
-      return `<div class="media-card media-card-audio" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
-        <div class="media-card-bar">
-          <span class="media-card-name" title="${esc(r.path)}">${esc(r.name)}</span>
-          <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
-        </div>
-        <audio class="media-audio" src="${esc(url)}" controls preload="metadata"></audio>
-      </div>`;
-    }
-    if (r.kind === "pdf") {
-      return `<div class="media-card media-card-pdf" data-media-card="1" data-media-path="${esc(r.path)}" data-media-name="${esc(r.name)}">
-        <button type="button" class="media-pdf-btn" data-media-open="1" data-media-src="${esc(url)}" data-media-path="${esc(r.path)}" data-media-kind="pdf" data-media-name="${esc(r.name)}" title="Preview PDF: ${esc(r.name)}">
-          ${MEDIA_PDF_SVG}
-          <span class="media-pdf-meta">
-            <span class="media-card-name">${esc(r.name)}</span>
-            <span class="c-dimmer" style="font-size:10.5px">PDF · preview</span>
-          </span>
-        </button>
-        <button type="button" class="media-copy-btn" data-copy-path="${esc(r.path)}" title="Copy path: ${esc(r.path)}" aria-label="Copy path">${MEDIA_COPY_SVG}</button>
-      </div>`;
-    }
-    return "";
+    return `<div class="media-card media-card-${r.kind === "image" ? "img" : r.kind}" data-media-card="1" data-media-path="${ep}" data-media-name="${en}">${inner}</div>`;
   }).filter(Boolean);
   return cards.length ? `<div class="media-gallery">${cards.join("")}</div>` : "";
 }
@@ -1653,7 +1792,7 @@ function renderMediaGallery(mediaRefs, sess, inlineSeen) {
 export function renderMarkdown(raw, highlightQ, sess = null) {
   if (window.AXMarkdown && typeof window.AXMarkdown.render === "function") {
     const opts = sess && sessionKey(sess)
-      ? { mediaURL: p => sessionMediaURL(sess, p), inlineSeen: new Set(), mediaRefs: new Map() }
+      ? { mediaURL: p => ax.mediaURL(sess, p), thumbnailURL, inlineSeen: new Set(), mediaRefs: new Map() }
       : null;
     const html = window.AXMarkdown.render(raw, highlightQ || "", opts);
     const gallery = opts ? renderMediaGallery(opts.mediaRefs, sess, opts.inlineSeen) : "";
@@ -1734,27 +1873,9 @@ export function patchKeyedList(container, entries) {
   return mutated;
 }
 
-export function serializeLocation(loc) {
-  if (!loc || typeof loc !== "object") return {};
-  const out = {};
-  if (loc.instance) out.instance = String(loc.instance);
-  if (loc.session_id) out.session_id = String(loc.session_id);
-  if (loc.session) out.session = String(loc.session);
-  if (loc.window_id) out.window_id = String(loc.window_id);
-  if (loc.window) out.window = String(loc.window);
-  return out;
-}
-
 export function isSafeAuthURL(u) {
   const s = String(u || "").trim();
   return /^https?:\/\//i.test(s) || /^\/(?!\/)/.test(s);
-}
-
-
-export function stripCompositeJS(v) {
-  const s = String(v || "");
-  const idx = s.indexOf("::");
-  return idx >= 0 ? s.slice(idx + 2) : s;
 }
 
 export function initThemeAndViewport(onMobileChange, onThemeChange) {

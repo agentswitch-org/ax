@@ -60,13 +60,13 @@ func windowActionPicker(t *testing.T, mx mux.Multiplexer) *picker {
 func TestPlacementHints(t *testing.T) {
 	p := mousePicker(t, "stacked")
 	p.sc.cols = 240 // Check omissions even when there is room for every hint.
-	if strings.Contains(view.StripANSI(p.hintLine()), "M move to target") {
+	if strings.Contains(view.StripANSI(p.hintLine()), "M move to location") {
 		t.Fatal("advertised move without a placement backend")
 	}
 	p.OnPlace = func(config.Config, []session.Session, []session.Session, mux.Location) (mux.Location, map[string]error) {
 		return mux.Location{}, nil
 	}
-	if line := view.StripANSI(p.hintLine()); !strings.Contains(line, "c new session") || !strings.Contains(line, "M move to target") {
+	if line := view.StripANSI(p.hintLine()); !strings.Contains(line, "c new session") || !strings.Contains(line, "M move to location") {
 		t.Fatalf("missing placement hints for an unmarked session: %q", line)
 	}
 	p.locations = locationSidebar{focused: true, scope: "tmux:fixture", visible: []locationRow{{}}}
@@ -98,7 +98,7 @@ func TestWindowActionsCursorFallback(t *testing.T) {
 	if len(openGot) != 1 || openGot[0].ID != "c" {
 		t.Fatalf("open fallback acted on %v, want just the cursor row c", ids(openGot))
 	}
-	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 1 target") {
+	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 1 location") {
 		t.Errorf("open notice = %q, want it to report 1 opened", notice)
 	}
 }
@@ -122,7 +122,7 @@ func TestOpenWindowsMarkedSet(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("open acted on %v, want the 2 marked sessions", ids(got))
 	}
-	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 2 targets") {
+	if notice := view.StripANSI(p.notice); !strings.Contains(notice, "opened 2 locations") {
 		t.Errorf("open notice = %q, want 2 opened", notice)
 	}
 }
@@ -176,7 +176,7 @@ func TestOpenWindowsReportsPartialFailureWithoutRescanning(t *testing.T) {
 		return 1, errors.New("c: fixture failure\nretry")
 	}
 	p.reopenWindows()
-	if got := view.StripANSI(p.notice); got != "opened 1 target; c: fixture failure; retry" {
+	if got := view.StripANSI(p.notice); got != "opened 1 location; c: fixture failure; retry" {
 		t.Fatalf("action result: %q", got)
 	}
 	if len(p.marks) != 0 || p.visual >= 0 {
@@ -191,34 +191,63 @@ func (*movePickerMux) Inventory() (mux.Inventory, error) {
 	return mux.Inventory{Scope: "tmux:test", Windows: map[string]mux.LocationRecord{}}, nil
 }
 
+func TestMoveFailureScrollKeepsSelection(t *testing.T) {
+	p, _, _ := sessionDropPicker(t, "stacked")
+	p.sc.cols, p.sc.rows = 48, 8
+	p.cursor = 3
+	p.OnPlace = func(_ config.Config, picked, _ []session.Session, _ mux.Location) (mux.Location, map[string]error) {
+		if len(picked) != 1 || picked[0].ID != "3" {
+			t.Fatalf("moved %v", ids(picked))
+		}
+		return mux.Location{}, map[string]error{"3": errors.New("destination already exists; select the live parent by ID")}
+	}
+	frame := runPopupEvs(t, p, ev{t: evRune, r: 'M'}, ev{t: evDown}, ev{t: evEnter}, ev{t: evDown}, ev{t: evCtrlC})
+	for _, want := range []string{"↑/↓ scroll", "live parent by ID", "Session: 3"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("missing %q after scrolling:\n%s", want, frame)
+		}
+	}
+	if p.cursorRef().sessionKey != "3" || !p.marks["3"] {
+		t.Fatalf("scroll moved the selection: %+v, %v", p.cursorRef(), p.marks)
+	}
+}
+
 func TestMoveWindowFailuresRemainVisible(t *testing.T) {
 	mx := &movePickerMux{}
 	p := windowActionPicker(t, mx)
 	p.reindexReady = nil
-	p.marks["a"], p.marks["c"] = true, true
+	const id = "12345678-1234-4321-9876-000000000001"
+	const cause = "destination already exists; select the live parent by ID"
+	p.Config.DefaultLocation = "all"
+	p.Sessions[0].ID = id
+	p.marks[id], p.marks["c"] = true, true
+	p.cursor = 1
+	before := p.cursorRef()
 	out, err := os.CreateTemp(t.TempDir(), "terminal")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer out.Close()
-	p.sc = &screen{rows: 24, cols: 100, out: out, events: make(chan ev, 8)}
-	for _, r := range "target" {
-		p.sc.events <- ev{t: evRune, r: r}
-	}
-	p.sc.events <- ev{t: evEnter}
+	p.sc = &screen{rows: 40, cols: 147, out: out, events: make(chan ev, 16)}
 	calls := 0
 	p.OnPlace = func(_ config.Config, sel, _ []session.Session, d mux.Location) (mux.Location, map[string]error) {
 		calls++
-		if len(sel) != 2 || sel[0].ID != "a" || sel[1].ID != "c" || d.Session != "target" || d.SessionID != "" {
+		if len(sel) != 2 || sel[0].ID != id || sel[1].ID != "c" || d.Session != "test" || d.SessionID != "" {
 			t.Fatalf("wrong selection or destination: %v %+v", sel, d)
 		}
-		return mux.Location{}, map[string]error{"a": errors.New("fixture move failure"), "c": errors.New("fixture move failure")}
+		return mux.Location{}, map[string]error{id: errors.New(cause), "c": errors.New("pane busy")}
 	}
-	p.moveSelected()
-	if calls != 1 || !p.marks["a"] || !p.marks["c"] {
-		t.Fatal("failed selections lost")
+	frame := runPopupEvs(t, p, ev{t: evRune, r: 'M'},
+		ev{t: evRune, r: 't'}, ev{t: evRune, r: 'e'}, ev{t: evRune, r: 's'}, ev{t: evRune, r: 't'}, ev{t: evEnter},
+		ev{t: evEnter}, ev{t: evRune, r: 'M'}, ev{t: evDown}, ev{t: evEsc})
+	if calls != 1 || !p.marks[id] || !p.marks["c"] || p.cursorRef() != before {
+		t.Fatalf("calls=%d marks=%v cursor=%+v, want %+v", calls, p.marks, p.cursorRef(), before)
 	}
-	if got := view.StripANSI(p.notice); got != "move: a: fixture move failure; c: fixture move failure" {
-		t.Fatalf("move failures were hidden: %q", got)
+	for _, want := range []string{"Move failed for 2 of 2 Sessions", cause, "Session: " + id, "pane busy", "Session: c", "Esc back"} {
+		pos := strings.Index(frame, want)
+		if pos < 0 {
+			t.Fatalf("missing or out of order %q:\n%s", want, frame)
+		}
+		frame = frame[pos+len(want):]
 	}
 }

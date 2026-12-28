@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,11 +44,7 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 		return c.encodeNativePi(format, records[0], now)
 	}
 	for _, m := range c.Messages {
-		at := m.Time
-		if at.IsZero() {
-			at = now
-			c.Notes["missing message timestamp replaced with conversion time"]++
-		}
+		at := c.messageTime(m, now, nil, nil)
 		stamp = at.Format(time.RFC3339Nano)
 		parts := c.encodeParts(format, m)
 		if len(parts) == 0 && m.Role != "tool" {
@@ -100,6 +97,7 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 				imported.Calls[p.ID] = importedCall{Custom: p.Custom, Namespace: p.Namespace}
 			}
 		}
+		hasCall := slices.ContainsFunc(m.Parts, func(p Part) bool { return p.Kind == "call" })
 		switch format {
 		case "claude":
 			record["type"], record["uuid"], record["parentUuid"] = m.Role, entry.String(), parent
@@ -107,10 +105,8 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 			if m.Role == "assistant" {
 				message["id"], message["type"], message["model"] = "msg_"+entry.String(), "message", cmp.Or(m.Model, "unknown")
 				message["stop_reason"] = "end_turn"
-				for _, p := range m.Parts {
-					if p.Kind == "call" {
-						message["stop_reason"] = "tool_use"
-					}
+				if hasCall {
+					message["stop_reason"] = "tool_use"
 				}
 			}
 			if m.Role == "tool" {
@@ -123,13 +119,11 @@ func (c Conversation) encode(format, id string, now time.Time) ([]byte, int, err
 			if m.Role == "assistant" {
 				message["api"], message["provider"], message["model"] = "ax-import", "ax-import", cmp.Or(m.Model, "unknown")
 				message["stopReason"] = "stop"
+				if hasCall {
+					message["stopReason"] = "toolUse"
+				}
 				message["usage"] = object{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": object{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
 				c.Notes["Pi requires numeric usage; imported counters are placeholders, not measured usage"]++
-				for _, p := range m.Parts {
-					if p.Kind == "call" {
-						message["stopReason"] = "toolUse"
-					}
-				}
 			}
 			if m.Role == "tool" {
 				message["role"], message["toolCallId"], message["toolName"], message["isError"] = "toolResult", m.CallID, m.Tool, m.Error
@@ -193,11 +187,7 @@ func (c Conversation) encodeParts(format string, m Message) []object {
 		case "image":
 			switch format {
 			case "codex":
-				url := p.URL
-				if p.Data != "" {
-					url = "data:" + p.MIME + ";base64," + p.Data
-				}
-				out = append(out, object{"type": "input_image", "image_url": url})
+				out = append(out, object{"type": "input_image", "image_url": imageDataURL(p)})
 			case "claude":
 				source := object{"type": "base64", "media_type": p.MIME, "data": p.Data}
 				if p.URL != "" {

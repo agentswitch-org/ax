@@ -37,14 +37,19 @@ func keyEvent(key string) (ev, bool) {
 	return ev{}, false
 }
 
+func hitLabeledSpan(plain string, x int, label string) bool {
+	if at := strings.Index(plain, label); at >= 0 {
+		left := view.Width(plain[:at])
+		return x >= left && x < left+view.Width(label)
+	}
+	return false
+}
+
 func controlHint(line string, controls []menuControl, x int) (int, bool) {
 	line = view.StripANSI(line)
 	for i, control := range controls {
-		if at := strings.Index(line, control.text); at >= 0 {
-			left := view.Width(line[:at])
-			if x >= left && x < left+view.Width(control.text) {
-				return i, true
-			}
+		if hitLabeledSpan(line, x, view.StripANSI(control.text)) {
+			return i, true
 		}
 	}
 	return 0, false
@@ -81,7 +86,7 @@ func (p *picker) hintAt(x, y int) (ev, bool) {
 		_, e, ok := p.hintBar(x - g.header.x)
 		return e, ok
 	}
-	if len(p.matches) == 0 && g.list.contains(x, y) {
+	if !p.inAXQL() && len(p.matches) == 0 && g.list.contains(x, y) {
 		lines := p.emptyStateLines()
 		row := y - g.list.y - max(0, (g.list.h-len(lines))/2)
 		if row >= 0 && row < len(lines) {
@@ -97,6 +102,9 @@ func (p *picker) hintAt(x, y int) (ev, bool) {
 }
 
 func (p *picker) activateHint(e ev) bool {
+	if e.t == evAction {
+		return p.dispatchAXQLControl(e.r)
+	}
 	p.previewFocused = false
 	if action := p.km.Lookup(evToKey(e)); action == keys.Help || action == keys.Quit {
 		return p.dispatch(action)

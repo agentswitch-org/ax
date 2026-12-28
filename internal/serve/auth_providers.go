@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -19,6 +20,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -26,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +36,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
+	"github.com/agentswitch-org/ax/internal/policy"
 )
 
 const (
@@ -63,18 +67,62 @@ var (
 	dummyPasswordHash = sync.OnceValue(func() string {
 		salt := make([]byte, pbkdf2SaltLen)
 		dk, _ := pbkdf2.Key(sha256.New, "dummy-password", salt, pbkdf2DefaultIter, pbkdf2KeyLen)
-		return fmt.Sprintf("%s$%d$%s$%s",
-			pbkdf2Algorithm,
-			pbkdf2DefaultIter,
-			base64.RawStdEncoding.EncodeToString(salt),
-			base64.RawStdEncoding.EncodeToString(dk),
-		)
+		return formatPBKDF2Hash(pbkdf2DefaultIter, salt, dk)
 	})
 )
+
+func formatPBKDF2Hash(iter int, salt, dk []byte) string {
+	return fmt.Sprintf("%s$%d$%s$%s", pbkdf2Algorithm, iter,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(dk))
+}
 
 func credentialFingerprint(kind, secret string) string {
 	sum := sha256.Sum256([]byte(kind + ":" + secret))
 	return hex.EncodeToString(sum[:8])
+}
+
+func setAuthCookie(w http.ResponseWriter, r *http.Request, proxy *ProxyPolicy, name, value, path string, maxAge int, sameSite http.SameSite) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     path,
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		SameSite: sameSite,
+		Secure:   proxy.IsSecureRequest(r),
+	})
+}
+
+func parseHTTPOrigin(clean string, allowPath bool) (origin string, ok bool) {
+	u, err := url.Parse(clean)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (!allowPath && u.Path != "") {
+		return "", false
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), true
+}
+
+func loadOrCreateHexSecret(filename, label string, minBytes int, decodeHex bool) (string, []byte, error) {
+	path := filepath.Join(axdir.State(""), filename)
+	if b, err := os.ReadFile(path); err == nil {
+		if tok := strings.TrimSpace(string(b)); len(tok) >= minBytes*2 {
+			if !decodeHex {
+				return tok, nil, nil
+			}
+			if raw, err := hex.DecodeString(tok); err == nil && len(raw) >= minBytes {
+				return tok, raw, nil
+			}
+		}
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", nil, fmt.Errorf("generate %s: %w", label, err)
+	}
+	tok := hex.EncodeToString(raw)
+	if err := axdir.WriteFileAtomic(path, []byte(tok+"\n"), 0o600); err != nil {
+		return "", nil, fmt.Errorf("save %s: %w", label, err)
+	}
+	return tok, raw, nil
 }
 
 // ProxyPolicy controls when reverse-proxy headers (X-Forwarded-Proto,
@@ -96,21 +144,24 @@ func DefaultProxyPolicy() *ProxyPolicy {
 	return p
 }
 
+func trimNonEmpty(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 // NewProxyPolicy compiles CIDR/IP proxy allowlists and optional public/trusted
 // origins. When trustedProxies is empty, only loopback (127.0.0.1/32, ::1/128)
 // and Unix domain sockets are trusted for X-Forwarded-* metadata (and
 // explicitProxies remains false so TrustedHeaderAuthenticator stays fail-closed).
 func NewProxyPolicy(trustedProxies []string, publicURL string, trustedOrigins []string) (*ProxyPolicy, error) {
-	explicit := false
-	rawProxies := make([]string, 0, len(trustedProxies))
-	for _, raw := range trustedProxies {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			rawProxies = append(rawProxies, trimmed)
-		}
-	}
-	if len(rawProxies) > 0 {
-		explicit = true
-	} else {
+	rawProxies := trimNonEmpty(trustedProxies)
+	explicit := len(rawProxies) > 0
+	if !explicit {
 		rawProxies = []string{"127.0.0.1/32", "::1/128"}
 	}
 	prefixes := make([]netip.Prefix, 0, len(rawProxies))
@@ -132,23 +183,22 @@ func NewProxyPolicy(trustedProxies []string, publicURL string, trustedOrigins []
 		trustedOrigins:  map[string]bool{},
 	}
 	if pu := strings.TrimRight(strings.TrimSpace(publicURL), "/"); pu != "" {
-		u, err := url.Parse(pu)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		origin, ok := parseHTTPOrigin(pu, true)
+		if !ok {
 			return nil, fmt.Errorf("serve: invalid public_url %q", publicURL)
 		}
-		p.publicURL = pu
-		p.publicOrigin = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		p.publicURL, p.publicOrigin = pu, origin
 	}
 	for _, raw := range trustedOrigins {
 		orig := strings.TrimRight(strings.TrimSpace(raw), "/")
 		if orig == "" {
 			continue
 		}
-		u, err := url.Parse(orig)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" {
+		origin, ok := parseHTTPOrigin(orig, false)
+		if !ok {
 			return nil, fmt.Errorf("serve: invalid trusted_origin %q", raw)
 		}
-		p.trustedOrigins[strings.ToLower(u.Scheme)+"://"+strings.ToLower(u.Host)] = true
+		p.trustedOrigins[origin] = true
 	}
 	return p, nil
 }
@@ -335,20 +385,8 @@ func (p *ProxyPolicy) SameOrigin(r *http.Request) bool {
 // LoadOrCreateSessionKey loads or creates a persistent 256-bit HMAC signing key
 // for browser session cookies under AX's state directory (mode 0600).
 func LoadOrCreateSessionKey() ([]byte, error) {
-	path := filepath.Join(axdir.State(""), "serve-session-key")
-	if b, err := os.ReadFile(path); err == nil {
-		if raw, err := hex.DecodeString(strings.TrimSpace(string(b))); err == nil && len(raw) >= 32 {
-			return raw, nil
-		}
-	}
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return nil, fmt.Errorf("generate serve session key: %w", err)
-	}
-	if err := axdir.WriteFileAtomic(path, []byte(hex.EncodeToString(raw)+"\n"), 0o600); err != nil {
-		return nil, fmt.Errorf("save serve session key: %w", err)
-	}
-	return raw, nil
+	_, raw, err := loadOrCreateHexSecret("serve-session-key", "serve session key", 32, true)
+	return raw, err
 }
 
 // DefaultRevokedFile returns the state file used to persist revoked cookie
@@ -377,12 +415,13 @@ type SessionCookies struct {
 }
 
 type sessionCookiePayload struct {
-	Nonce       string `json:"n"`
-	Subject     string `json:"s"`
-	Provider    string `json:"p"`
-	ReadOnly    bool   `json:"r,omitempty"`
-	Fingerprint string `json:"f,omitempty"`
-	Exp         int64  `json:"e"`
+	Nonce       string   `json:"n"`
+	Subject     string   `json:"s"`
+	Provider    string   `json:"p"`
+	ReadOnly    bool     `json:"r,omitempty"`
+	Scopes      []string `json:"sc,omitempty"`
+	Fingerprint string   `json:"f,omitempty"`
+	Exp         int64    `json:"e"`
 }
 
 // NewSessionCookies constructs a cookie signer using key (or a fresh random key
@@ -444,6 +483,14 @@ func readRevocations(path string) (map[string]int64, error) {
 	return disk, nil
 }
 
+func pruneRevokedMap(m map[string]int64, now int64) {
+	for k, exp := range m {
+		if exp <= now {
+			delete(m, k)
+		}
+	}
+}
+
 func (sc *SessionCookies) persistRevokedLocked() error {
 	path := sc.revokedPath
 	if path == "" {
@@ -455,11 +502,7 @@ func (sc *SessionCookies) persistRevokedLocked() error {
 			return err
 		}
 		now := sc.now().Unix()
-		for k, exp := range merged {
-			if exp <= now {
-				delete(merged, k)
-			}
-		}
+		pruneRevokedMap(merged, now)
 		for k, exp := range sc.revoked {
 			if exp > now {
 				merged[k] = exp
@@ -540,6 +583,7 @@ func (sc *SessionCookies) encodeSession(id Identity, fingerprint string) string 
 		Subject:     id.Subject,
 		Provider:    id.Provider,
 		ReadOnly:    id.ReadOnly,
+		Scopes:      slices.Clone(id.Scopes),
 		Fingerprint: fingerprint,
 		Exp:         sc.now().Add(sc.ttl).Unix(),
 	}
@@ -583,15 +627,7 @@ func (sc *SessionCookies) Issue(w http.ResponseWriter, r *http.Request, id Ident
 // IssueWithFingerprint sets a signed session cookie bound to a credential
 // fingerprint so rotating tokens or passwords immediately invalidates older cookies.
 func (sc *SessionCookies) IssueWithFingerprint(w http.ResponseWriter, r *http.Request, id Identity, fingerprint string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     authCookieName,
-		Value:    sc.encodeSession(id, fingerprint),
-		Path:     "/",
-		MaxAge:   int(sc.ttl.Seconds()),
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   sc.proxy.IsSecureRequest(r),
-	})
+	setAuthCookie(w, r, sc.proxy, authCookieName, sc.encodeSession(id, fingerprint), "/", int(sc.ttl.Seconds()), http.SameSiteStrictMode)
 }
 
 // Authenticate validates the ax_session cookie on r and returns its Identity.
@@ -618,6 +654,7 @@ func (sc *SessionCookies) AuthenticateWithMeta(r *http.Request) (Identity, strin
 		Subject:      p.Subject,
 		Provider:     p.Provider,
 		ReadOnly:     p.ReadOnly,
+		Scopes:       slices.Clone(p.Scopes),
 		SessionNonce: p.Nonce,
 	}, p.Fingerprint, true
 }
@@ -632,11 +669,7 @@ func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) error {
 			if p, ok := sc.decodeSession(c.Value); ok {
 				now := sc.now().Unix()
 				sc.mu.Lock()
-				for k, exp := range sc.revoked {
-					if exp <= now {
-						delete(sc.revoked, k)
-					}
-				}
+				pruneRevokedMap(sc.revoked, now)
 				sc.revoked[p.Nonce] = p.Exp
 				streams := sc.streams[p.Nonce]
 				delete(sc.streams, p.Nonce)
@@ -650,15 +683,7 @@ func (sc *SessionCookies) Clear(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     authCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   sc.proxy.IsSecureRequest(r),
-	})
+	setAuthCookie(w, r, sc.proxy, authCookieName, "", "/", -1, http.SameSiteStrictMode)
 	return persistErr
 }
 
@@ -676,12 +701,7 @@ func HashPassword(password string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("derive password key: %w", err)
 	}
-	return fmt.Sprintf("%s$%d$%s$%s",
-		pbkdf2Algorithm,
-		pbkdf2DefaultIter,
-		base64.RawStdEncoding.EncodeToString(salt),
-		base64.RawStdEncoding.EncodeToString(dk),
-	), nil
+	return formatPBKDF2Hash(pbkdf2DefaultIter, salt, dk), nil
 }
 
 // ValidatePasswordHash parses and validates a PBKDF2-SHA256 hash string at
@@ -725,6 +745,7 @@ type PasswordUser struct {
 	Username     string
 	PasswordHash string
 	ReadOnly     bool
+	Scopes       []string
 }
 
 // PasswordAuthenticator authenticates local users via PBKDF2-SHA256 password
@@ -753,6 +774,10 @@ func NewPasswordAuthenticator(users []PasswordUser, cookies *SessionCookies) (*P
 		if _, _, _, err := ValidatePasswordHash(hash); err != nil {
 			return nil, fmt.Errorf("serve: user %q: %w", name, err)
 		}
+		parsedScopes, err := policy.ParseScopes(u.Scopes)
+		if err != nil {
+			return nil, fmt.Errorf("serve: user %q scopes: %w", name, err)
+		}
 		key := strings.ToLower(name)
 		if _, dup := index[key]; dup {
 			return nil, fmt.Errorf("serve: duplicate password user %q", name)
@@ -761,6 +786,7 @@ func NewPasswordAuthenticator(users []PasswordUser, cookies *SessionCookies) (*P
 			Username:     name,
 			PasswordHash: hash,
 			ReadOnly:     u.ReadOnly,
+			Scopes:       parsedScopes,
 		}
 	}
 	return &PasswordAuthenticator{users: index, cookies: cookies}, nil
@@ -786,6 +812,7 @@ func (a *PasswordAuthenticator) Authenticate(r *http.Request) (Identity, bool) {
 		Subject:      u.Username,
 		Provider:     "password",
 		ReadOnly:     u.ReadOnly,
+		Scopes:       slices.Clone(u.Scopes),
 		SessionNonce: id.SessionNonce,
 	}, true
 }
@@ -813,6 +840,7 @@ func (a *PasswordAuthenticator) Login(w http.ResponseWriter, r *http.Request, cr
 		Subject:  u.Username,
 		Provider: "password",
 		ReadOnly: u.ReadOnly,
+		Scopes:   slices.Clone(u.Scopes),
 	}
 	a.cookies.IssueWithFingerprint(w, r, id, credentialFingerprint("pw", u.PasswordHash))
 	return id, nil
@@ -834,19 +862,56 @@ type TrustedHeaderConfig struct {
 	LoginURL      string
 	AllowedUsers  []string
 	ReadOnlyUsers []string
+	UserScopes    map[string][]string
 	Proxy         *ProxyPolicy
+}
+
+type userACL struct {
+	allowed    map[string]bool
+	readOnly   map[string]bool
+	userScopes map[string][]string
+}
+
+func newUserACL(allowed, readOnly []string, userScopes map[string][]string) (userACL, error) {
+	acl := userACL{allowed: lowerSet(allowed), readOnly: lowerSet(readOnly)}
+	if len(userScopes) > 0 {
+		acl.userScopes = make(map[string][]string, len(userScopes))
+		for _, rawUser := range slices.Sorted(maps.Keys(userScopes)) {
+			user := strings.TrimSpace(rawUser)
+			if user == "" {
+				return userACL{}, errors.New("serve: sso user_scopes must not contain an empty user key")
+			}
+			lower := strings.ToLower(user)
+			if _, dup := acl.userScopes[lower]; dup {
+				return userACL{}, fmt.Errorf("serve: duplicate sso user_scopes entry for %q", user)
+			}
+			parsed, err := policy.ParseScopes(userScopes[rawUser])
+			if err != nil {
+				return userACL{}, fmt.Errorf("serve: sso user_scopes[%q]: %w", user, err)
+			}
+			acl.userScopes[lower] = parsed
+		}
+	}
+	return acl, nil
+}
+
+func (a userACL) check(user string) (readOnly bool, scopes []string, ok bool) {
+	lower := strings.ToLower(user)
+	if len(a.allowed) > 0 && !a.allowed[lower] {
+		return false, nil, false
+	}
+	return a.readOnly[lower], slices.Clone(a.userScopes[lower]), true
 }
 
 // TrustedHeaderAuthenticator authenticates requests carrying a reverse-proxy
 // identity header exclusively when trusted_proxies were configured explicitly
 // and RemoteAddr matches one of those CIDRs/IPs (or a mode-0600 Unix socket).
 type TrustedHeaderAuthenticator struct {
-	header        string
-	label         string
-	loginURL      string
-	allowedUsers  map[string]bool
-	readOnlyUsers map[string]bool
-	proxy         *ProxyPolicy
+	header   string
+	label    string
+	loginURL string
+	acl      userACL
+	proxy    *ProxyPolicy
 }
 
 // NewTrustedHeaderAuthenticator validates cfg and builds a proxy-header authenticator.
@@ -862,13 +927,16 @@ func NewTrustedHeaderAuthenticator(cfg TrustedHeaderConfig) (*TrustedHeaderAuthe
 	if label == "" {
 		label = "SSO"
 	}
+	acl, err := newUserACL(cfg.AllowedUsers, cfg.ReadOnlyUsers, cfg.UserScopes)
+	if err != nil {
+		return nil, err
+	}
 	return &TrustedHeaderAuthenticator{
-		header:        hdr,
-		label:         label,
-		loginURL:      strings.TrimSpace(cfg.LoginURL),
-		allowedUsers:  lowerSet(cfg.AllowedUsers),
-		readOnlyUsers: lowerSet(cfg.ReadOnlyUsers),
-		proxy:         cfg.Proxy,
+		header:   hdr,
+		label:    label,
+		loginURL: strings.TrimSpace(cfg.LoginURL),
+		acl:      acl,
+		proxy:    cfg.Proxy,
 	}, nil
 }
 
@@ -887,25 +955,17 @@ func (a *TrustedHeaderAuthenticator) Authenticate(r *http.Request) (Identity, bo
 	if user == "" {
 		return Identity{}, false
 	}
-	lower := strings.ToLower(user)
-	if len(a.allowedUsers) > 0 && !a.allowedUsers[lower] {
+	ro, scopes, ok := a.acl.check(user)
+	if !ok {
 		return Identity{}, false
 	}
-	return Identity{
-		Subject:  user,
-		Provider: "header",
-		ReadOnly: a.readOnlyUsers[lower],
-	}, true
+	return Identity{Subject: user, Provider: "header", ReadOnly: ro, Scopes: scopes}, true
 }
 
 func (a *TrustedHeaderAuthenticator) Login(http.ResponseWriter, *http.Request, AuthCredentials) (Identity, error) {
 	return Identity{}, ErrUnsupportedAuthMethod
 }
-
-func (a *TrustedHeaderAuthenticator) Logout(http.ResponseWriter, *http.Request) error {
-	return nil
-}
-
+func (a *TrustedHeaderAuthenticator) Logout(http.ResponseWriter, *http.Request) error { return nil }
 func (a *TrustedHeaderAuthenticator) HandleQueryLogin(http.ResponseWriter, *http.Request) bool {
 	return false
 }
@@ -926,6 +986,7 @@ type OIDCConfig struct {
 	Scopes          []string
 	AllowedUsers    []string
 	ReadOnlyUsers   []string
+	UserScopes      map[string][]string
 	Proxy           *ProxyPolicy
 	Cookies         *SessionCookies
 	HTTPClient      *http.Client
@@ -964,18 +1025,17 @@ type jwkKey struct {
 // (S256) callback flow with JWS RS256/ES256 signature verification, strict
 // issuer/audience/expiry/nonce checks, and revocable AX session cookies.
 type OIDCAuthenticator struct {
-	label         string
-	issuerURL     string
-	staticEP      oidcEndpoints
-	clientID      string
-	clientSecret  string
-	callbackURL   string
-	scopes        []string
-	allowedUsers  map[string]bool
-	readOnlyUsers map[string]bool
-	proxy         *ProxyPolicy
-	cookies       *SessionCookies
-	httpClient    *http.Client
+	label        string
+	issuerURL    string
+	staticEP     oidcEndpoints
+	clientID     string
+	clientSecret string
+	callbackURL  string
+	scopes       []string
+	acl          userACL
+	proxy        *ProxyPolicy
+	cookies      *SessionCookies
+	httpClient   *http.Client
 
 	mu            sync.RWMutex
 	resolved      *oidcEndpoints
@@ -1036,12 +1096,7 @@ func NewOIDCAuthenticator(cfg OIDCConfig) (*OIDCAuthenticator, error) {
 	if label == "" {
 		label = "SSO"
 	}
-	scopes := make([]string, 0, len(cfg.Scopes))
-	for _, s := range cfg.Scopes {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			scopes = append(scopes, trimmed)
-		}
-	}
+	scopes := trimNonEmpty(cfg.Scopes)
 	if len(scopes) == 0 {
 		scopes = []string{"openid", "profile", "email"}
 	}
@@ -1053,18 +1108,17 @@ func NewOIDCAuthenticator(cfg OIDCConfig) (*OIDCAuthenticator, error) {
 	if cookies == nil {
 		cookies = NewSessionCookies(nil, proxy, 0)
 	}
-	var client *http.Client
+	client := &http.Client{Timeout: 15 * time.Second}
 	if cfg.HTTPClient != nil {
 		c := *cfg.HTTPClient
-		if c.CheckRedirect == nil {
-			c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		}
 		client = &c
-	} else {
-		client = &http.Client{
-			Timeout:       15 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+	}
+	if client.CheckRedirect == nil {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	acl, err := newUserACL(cfg.AllowedUsers, cfg.ReadOnlyUsers, cfg.UserScopes)
+	if err != nil {
+		return nil, err
 	}
 	return &OIDCAuthenticator{
 		label:     label,
@@ -1076,15 +1130,14 @@ func NewOIDCAuthenticator(cfg OIDCConfig) (*OIDCAuthenticator, error) {
 			UserInfoURL:  uiURL,
 			JWKSURL:      jwksURL,
 		},
-		clientID:      clientID,
-		clientSecret:  secret,
-		callbackURL:   strings.TrimSpace(cfg.CallbackURL),
-		scopes:        scopes,
-		allowedUsers:  lowerSet(cfg.AllowedUsers),
-		readOnlyUsers: lowerSet(cfg.ReadOnlyUsers),
-		proxy:         proxy,
-		cookies:       cookies,
-		httpClient:    client,
+		clientID:     clientID,
+		clientSecret: secret,
+		callbackURL:  strings.TrimSpace(cfg.CallbackURL),
+		scopes:       scopes,
+		acl:          acl,
+		proxy:        proxy,
+		cookies:      cookies,
+		httpClient:   client,
 	}, nil
 }
 
@@ -1101,29 +1154,20 @@ func (a *OIDCAuthenticator) Authenticate(r *http.Request) (Identity, bool) {
 	if !ok || id.Provider != "oidc" {
 		return Identity{}, false
 	}
-	lower := strings.ToLower(id.Subject)
-	if len(a.allowedUsers) > 0 && !a.allowedUsers[lower] {
+	ro, scopes, ok := a.acl.check(id.Subject)
+	if !ok {
 		return Identity{}, false
 	}
-	return Identity{
-		Subject:      id.Subject,
-		Provider:     "oidc",
-		ReadOnly:     a.readOnlyUsers[lower],
-		SessionNonce: id.SessionNonce,
-	}, true
+	return Identity{Subject: id.Subject, Provider: "oidc", ReadOnly: ro, Scopes: scopes, SessionNonce: id.SessionNonce}, true
 }
 
 func (a *OIDCAuthenticator) Login(http.ResponseWriter, *http.Request, AuthCredentials) (Identity, error) {
 	return Identity{}, ErrUnsupportedAuthMethod
 }
-
 func (a *OIDCAuthenticator) Logout(w http.ResponseWriter, r *http.Request) error {
 	return a.cookies.Clear(w, r)
 }
-
-func (a *OIDCAuthenticator) HandleQueryLogin(http.ResponseWriter, *http.Request) bool {
-	return false
-}
+func (a *OIDCAuthenticator) HandleQueryLogin(http.ResponseWriter, *http.Request) bool { return false }
 
 func (a *OIDCAuthenticator) resolveEndpoints(ctx context.Context) (oidcEndpoints, error) {
 	a.mu.RLock()
@@ -1157,24 +1201,24 @@ func (a *OIDCAuthenticator) resolveEndpoints(ctx context.Context) (oidcEndpoints
 		if err := json.NewDecoder(io.LimitReader(resp.Body, oidcMaxResponseBytes)).Decode(&disc); err != nil {
 			return oidcEndpoints{}, fmt.Errorf("decode OIDC discovery: %w", err)
 		}
-		discIssuer := strings.TrimRight(strings.TrimSpace(disc.Issuer), "/")
-		if discIssuer != "" {
+		if discIssuer := strings.TrimRight(strings.TrimSpace(disc.Issuer), "/"); discIssuer != "" {
 			if !issuerMatchesConfigured(a.issuerURL, discIssuer) {
 				return oidcEndpoints{}, fmt.Errorf("OIDC discovery issuer %q does not match configured issuer %q", discIssuer, a.issuerURL)
 			}
 			ep.Issuer = discIssuer
 		}
-		if ep.AuthorizeURL == "" {
-			ep.AuthorizeURL = strings.TrimSpace(disc.AuthorizeURL)
-		}
-		if ep.TokenURL == "" {
-			ep.TokenURL = strings.TrimSpace(disc.TokenURL)
-		}
-		if ep.UserInfoURL == "" {
-			ep.UserInfoURL = strings.TrimSpace(disc.UserInfoURL)
-		}
-		if ep.JWKSURL == "" {
-			ep.JWKSURL = strings.TrimSpace(disc.JWKSURL)
+		for _, pair := range []struct {
+			dst *string
+			src string
+		}{
+			{&ep.AuthorizeURL, disc.AuthorizeURL},
+			{&ep.TokenURL, disc.TokenURL},
+			{&ep.UserInfoURL, disc.UserInfoURL},
+			{&ep.JWKSURL, disc.JWKSURL},
+		} {
+			if *pair.dst == "" {
+				*pair.dst = strings.TrimSpace(pair.src)
+			}
 		}
 	}
 	for _, pair := range []struct {
@@ -1275,15 +1319,8 @@ func (a *OIDCAuthenticator) HandleStart(w http.ResponseWriter, r *http.Request) 
 		Next:        safeRelativeReturnPath(r.URL.Query().Get("next")),
 		Exp:         time.Now().Add(oauthStateTTL).Unix(),
 	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     oauthStateCookieName,
-		Value:    a.cookies.SignBlob("ax-oauth-state-v1", stPayload),
-		Path:     "/api/v1/auth/callback",
-		MaxAge:   int(oauthStateTTL.Seconds()),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   a.proxy.IsSecureRequest(r),
-	})
+	setAuthCookie(w, r, a.proxy, oauthStateCookieName, a.cookies.SignBlob("ax-oauth-state-v1", stPayload),
+		"/api/v1/auth/callback", int(oauthStateTTL.Seconds()), http.SameSiteLaxMode)
 
 	u, err := url.Parse(ep.AuthorizeURL)
 	if err != nil {
@@ -1304,24 +1341,12 @@ func (a *OIDCAuthenticator) HandleStart(w http.ResponseWriter, r *http.Request) 
 	http.Redirect(w, r, u.String(), http.StatusFound)
 }
 
-func (a *OIDCAuthenticator) clearStateCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     oauthStateCookieName,
-		Value:    "",
-		Path:     "/api/v1/auth/callback",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   a.proxy.IsSecureRequest(r),
-	})
-}
-
 // HandleCallback completes the OAuth2/OIDC Authorization Code + PKCE callback
 // (`GET /api/v1/auth/callback`), verifies state, JWS signature, claims, and
 // user authorization, and issues a revocable SameSite=Strict ax_session cookie.
 func (a *OIDCAuthenticator) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	a.clearStateCookie(w, r)
+	setAuthCookie(w, r, a.proxy, oauthStateCookieName, "", "/api/v1/auth/callback", -1, http.SameSiteLaxMode)
 
 	q := r.URL.Query()
 	if idpErr := strings.TrimSpace(q.Get("error")); idpErr != "" {
@@ -1329,8 +1354,7 @@ func (a *OIDCAuthenticator) HandleCallback(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusUnauthorized, "SSO authentication was denied by identity provider")
 		return
 	}
-	code := strings.TrimSpace(q.Get("code"))
-	state := strings.TrimSpace(q.Get("state"))
+	code, state := strings.TrimSpace(q.Get("code")), strings.TrimSpace(q.Get("state"))
 	if code == "" || state == "" {
 		writeError(w, http.StatusBadRequest, "missing OAuth code or state")
 		return
@@ -1405,33 +1429,25 @@ func (a *OIDCAuthenticator) HandleCallback(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusUnauthorized, "SSO identity verification failed")
 		return
 	}
-	lower := strings.ToLower(subject)
-	if len(a.allowedUsers) > 0 && !a.allowedUsers[lower] {
+	ro, scopes, ok := a.acl.check(subject)
+	if !ok {
 		writeError(w, http.StatusForbidden, "authenticated SSO user is not authorized")
 		return
 	}
-	a.cookies.Issue(w, r, Identity{
-		Subject:  subject,
-		Provider: "oidc",
-		ReadOnly: a.readOnlyUsers[lower],
-	})
+	a.cookies.Issue(w, r, Identity{Subject: subject, Provider: "oidc", ReadOnly: ro, Scopes: scopes})
 	http.Redirect(w, r, safeRelativeReturnPath(st.Next), http.StatusSeeOther)
 }
 
 func (a *OIDCAuthenticator) resolveSubject(ctx context.Context, ep oidcEndpoints, idToken, accessToken, expectedNonce string) (string, error) {
-	var (
-		idTokenSub   string
-		idTokenEmail string
-	)
+	var idTokenSub string
 	if idToken != "" {
 		claims, err := a.verifyIDToken(ctx, ep, idToken, expectedNonce)
 		if err != nil {
 			return "", err
 		}
 		idTokenSub = firstNonEmptyClaim(claims, "sub")
-		idTokenEmail = firstNonEmptyClaim(claims, "email", "preferred_username", "upn")
-		if idTokenEmail != "" {
-			return idTokenEmail, nil
+		if email := firstNonEmptyClaim(claims, "email", "preferred_username", "upn"); email != "" {
+			return email, nil
 		}
 	}
 	if ep.UserInfoURL != "" && accessToken != "" {
@@ -1525,10 +1541,7 @@ func (a *OIDCAuthenticator) verifyIDToken(ctx context.Context, ep oidcEndpoints,
 	if nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(expectedNonce)) != 1 {
 		return nil, errors.New("OIDC id_token missing or mismatched nonce claim")
 	}
-	expectedIssuer := ep.Issuer
-	if expectedIssuer == "" {
-		expectedIssuer = a.issuerURL
-	}
+	expectedIssuer := cmp.Or(ep.Issuer, a.issuerURL)
 	if expectedIssuer != "" {
 		iss := strings.TrimRight(strings.TrimSpace(firstNonEmptyClaim(claims, "iss")), "/")
 		if iss == "" || !tokenIssuerMatches(expectedIssuer, iss, firstNonEmptyClaim(claims, "tid")) {
@@ -1677,17 +1690,11 @@ func verifySingleJWK(k jwkKey, alg string, signingInput, sig []byte) bool {
 		if err1 != nil || err2 != nil || len(xb) == 0 || len(yb) == 0 {
 			return false
 		}
-		pub := &ecdsa.PublicKey{
-			Curve: curve,
-			X:     new(big.Int).SetBytes(xb),
-			Y:     new(big.Int).SetBytes(yb),
-		}
+		pub := &ecdsa.PublicKey{Curve: curve, X: new(big.Int).SetBytes(xb), Y: new(big.Int).SetBytes(yb)}
 		_, hFn := jwsHash(alg)
 		h := hFn()
 		h.Write(signingInput)
-		rInt := new(big.Int).SetBytes(sig[:keyBytes])
-		sInt := new(big.Int).SetBytes(sig[keyBytes:])
-		return ecdsa.Verify(pub, h.Sum(nil), rInt, sInt)
+		return ecdsa.Verify(pub, h.Sum(nil), new(big.Int).SetBytes(sig[:keyBytes]), new(big.Int).SetBytes(sig[keyBytes:]))
 	default:
 		return false
 	}
@@ -1782,6 +1789,16 @@ func newLoginRateLimiter(limit int, window time.Duration) *loginRateLimiter {
 	}
 }
 
+func (b *loginAttemptBucket) prune(cutoff time.Time) {
+	kept := b.failures[:0]
+	for _, ts := range b.failures {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	b.failures = kept
+}
+
 // Acquire atomically checks the per-IP failure rate limit and in-flight
 // concurrency cap, returning a release function that records whether the
 // attempt succeeded or failed.
@@ -1796,14 +1813,8 @@ func (l *loginRateLimiter) Acquire(key string) (done func(failed bool), allowed 
 
 	b, ok := l.buckets[key]
 	if ok {
-		kept := b.failures[:0]
-		for _, ts := range b.failures {
-			if ts.After(cutoff) {
-				kept = append(kept, ts)
-			}
-		}
-		b.failures = kept
-		if len(kept) >= l.limit || b.inFlight >= loginMaxInFlightPerIP {
+		b.prune(cutoff)
+		if len(b.failures) >= l.limit || b.inFlight >= loginMaxInFlightPerIP {
 			return nil, false
 		}
 		b.inFlight++
@@ -1822,10 +1833,7 @@ func (l *loginRateLimiter) Acquire(key string) (done func(failed bool), allowed 
 			ts := l.now()
 			l.mu.Lock()
 			defer l.mu.Unlock()
-			b.inFlight--
-			if b.inFlight < 0 {
-				b.inFlight = 0
-			}
+			b.inFlight = max(0, b.inFlight-1)
 			b.lastSeen = ts
 			if failed {
 				b.failures = append(b.failures, ts)
@@ -1841,14 +1849,8 @@ func (l *loginRateLimiter) Acquire(key string) (done func(failed bool), allowed 
 
 func (l *loginRateLimiter) evictLocked(cutoff time.Time) {
 	for k, b := range l.buckets {
-		kept := b.failures[:0]
-		for _, ts := range b.failures {
-			if ts.After(cutoff) {
-				kept = append(kept, ts)
-			}
-		}
-		b.failures = kept
-		if len(kept) == 0 && b.inFlight == 0 {
+		b.prune(cutoff)
+		if len(b.failures) == 0 && b.inFlight == 0 {
 			delete(l.buckets, k)
 		}
 	}

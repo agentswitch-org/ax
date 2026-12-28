@@ -54,7 +54,7 @@ func BuiltinNames() []string {
 	factoryMu.RLock()
 	extra := slices.Clone(factoryOrder)
 	factoryMu.RUnlock()
-	out := []string{"tmux", "zellij", "herdr", "herdr-app", "tern", "none"}
+	out := []string{"tmux", "zellij", "herdr", "herdr-app", "tern", "rex", "none"}
 	for _, name := range extra {
 		if !slices.Contains(out, name) {
 			out = append(out, name)
@@ -68,7 +68,7 @@ func BuiltinNames() []string {
 func SetConfiguredAdapters(adapters []config.Adapter) {
 	extAdaptersMu.Lock()
 	extAdaptersSet = true
-	extAdaptersList = slices.Clone(adapters)
+	extAdaptersList = config.CloneAdapters(adapters)
 	extAdaptersMu.Unlock()
 }
 
@@ -83,6 +83,17 @@ func ClearConfiguredAdapters() {
 	extControlsMu.Unlock()
 }
 
+func resolveMuxAdapter(name string, cfg *config.Config) (config.Adapter, bool) {
+	if cfg != nil {
+		a, ok := cfg.AdapterByName(adapter.KindMux, name)
+		if !ok {
+			return config.Adapter{}, false
+		}
+		return a.Clone(), true
+	}
+	return lookupMuxAdapter(name)
+}
+
 func lookupMuxAdapter(name string) (config.Adapter, bool) {
 	extAdaptersMu.RLock()
 	set := extAdaptersSet
@@ -91,7 +102,7 @@ func lookupMuxAdapter(name string) (config.Adapter, bool) {
 	if set {
 		for _, a := range list {
 			if a.IsEnabled() && a.Kind == adapter.KindMux && a.Name == name {
-				return a, true
+				return a.Clone(), true
 			}
 		}
 		return config.Adapter{}, false
@@ -111,13 +122,33 @@ func externalLocationControls(backend string) (LocationControls, bool) {
 		return ctrl, true
 	}
 	if _, ok := lookupMuxAdapter(backend); ok {
-		return LocationControls{
-			ParentName: "Location",
-			ChildName:  "Target",
-			Restore:    true,
-		}, true
+		return defaultExternalLocationControls(), true
 	}
 	return LocationControls{}, false
+}
+
+func defaultExternalLocationControls() LocationControls {
+	return LocationControls{
+		ParentName: "parent Location",
+		ChildName:  "child Location",
+		Restore:    true,
+	}
+}
+
+func findExternalMuxMember(m Multiplexer, backend string) *externalMux {
+	switch cur := m.(type) {
+	case *externalMux:
+		if cur.adapter.Name == backend {
+			return cur
+		}
+	case *compositeMux:
+		for _, member := range cur.members {
+			if ext, ok := member.backend.(*externalMux); ok && ext.adapter.Name == backend {
+				return ext
+			}
+		}
+	}
+	return nil
 }
 
 // externalMux drives an explicitly configured [[adapter]] kind = "mux" plugin
@@ -125,6 +156,12 @@ func externalLocationControls(backend string) (LocationControls, bool) {
 type externalMux struct {
 	adapter config.Adapter
 	client  *adapter.Client
+	cfg     config.Config
+	hasCfg  bool
+
+	controlsMu  sync.RWMutex
+	controlsSet bool
+	controls    LocationControls
 }
 
 var (
@@ -137,8 +174,9 @@ var (
 	_ locationManager = (*externalMux)(nil)
 )
 
-func newExternalMux(a config.Adapter) *externalMux {
-	return &externalMux{
+func newExternalMux(a config.Adapter, cfg *config.Config) *externalMux {
+	a = a.Clone()
+	em := &externalMux{
 		adapter: a,
 		client: adapter.GetClient(adapter.Spec{
 			Name:    a.Name,
@@ -147,6 +185,24 @@ func newExternalMux(a config.Adapter) *externalMux {
 			Timeout: time.Duration(a.TimeoutMS) * time.Millisecond,
 		}),
 	}
+	if cfg != nil {
+		em.cfg = config.Config{
+			Harnesses: slices.Clone(cfg.Harnesses),
+			Adapters:  config.CloneAdapters(cfg.Adapters),
+		}
+		em.hasCfg = true
+	}
+	return em
+}
+
+func (e *externalMux) locationControls() LocationControls {
+	e.controlsMu.RLock()
+	ctrl, set := e.controls, e.controlsSet
+	e.controlsMu.RUnlock()
+	if set {
+		return ctrl
+	}
+	return defaultExternalLocationControls()
 }
 
 func (e *externalMux) hasCap(want adapter.Capability) bool {
@@ -160,7 +216,7 @@ func (e *externalMux) hasCap(want adapter.Capability) bool {
 func (e *externalMux) Active() bool {
 	var resp adapter.ProbeResponse
 	if err := e.client.Call(context.Background(), adapter.MethodProbe, nil, &resp); err != nil {
-		axlog.Printf("mux adapter %q probe: %v", e.adapter.Name, err)
+		axlog.Printf("Client adapter %q probe: %v", e.adapter.Name, err)
 		return false
 	}
 	return resp.Available
@@ -190,19 +246,27 @@ func (e *externalMux) Open(dir, title, cmd, sessionID, target string, focus bool
 	}, nil)
 }
 
-func (e *externalMux) Inventory() (Inventory, error) {
+func (e *externalMux) Inventory() (Inventory, error) { return managedInventory(e) }
+
+func (e *externalMux) nativeInventory() (Inventory, error) {
 	var resp adapter.MuxInventoryResponse
 	if err := e.client.Call(context.Background(), adapter.MethodMuxInventory, nil, &resp); err != nil {
 		return Inventory{}, err
 	}
 	ctrl := LocationControls{
-		ParentName: cmp.Or(resp.ParentName, "Location"),
-		ChildName:  cmp.Or(resp.ChildName, "Target"),
+		ParentName: cmp.Or(resp.ParentName, "parent Location"),
+		ChildName:  cmp.Or(resp.ChildName, "child Location"),
 		Restore:    e.hasCap(adapter.CapPlace),
 	}
-	extControlsMu.Lock()
-	extControls[e.adapter.Name] = ctrl
-	extControlsMu.Unlock()
+	e.controlsMu.Lock()
+	e.controls = ctrl
+	e.controlsSet = true
+	e.controlsMu.Unlock()
+	if !e.hasCfg {
+		extControlsMu.Lock()
+		extControls[e.adapter.Name] = ctrl
+		extControlsMu.Unlock()
+	}
 
 	inv := Inventory{
 		Complete:   resp.Complete,
@@ -241,15 +305,19 @@ func (e *externalMux) Inventory() (Inventory, error) {
 			OutputAt:       p.OutputAt,
 		})
 	}
-	cfg, _ := config.Load()
-	inv.Finalize(panes, cfg.HarnessNames(), cfg.Harnesses)
+	if e.hasCfg {
+		inv.FinalizeForConfig(panes, e.cfg)
+	} else {
+		cfg, _ := config.Load()
+		inv.Finalize(panes, cfg.HarnessNames(), cfg.Harnesses)
+	}
 	return inv, nil
 }
 
 func (e *externalMux) Panes() []Pane {
 	inv, err := e.Inventory()
 	if err != nil {
-		axlog.Printf("mux adapter %q inventory: %v", e.adapter.Name, err)
+		axlog.Printf("Client adapter %q inventory: %v", e.adapter.Name, err)
 		return nil
 	}
 	return inv.Panes
@@ -322,7 +390,11 @@ func (e *externalMux) resolveChecked(sessionID, expectedSessionID string, verify
 		return Pane{}, fmt.Errorf("session %q: pane foreground is a shell (%s), not the harness; refusing to type into it", cmp.Or(expectedSessionID, sessionID), p.Cmd)
 	}
 	effectiveExpected := effectiveExpectedSessionID(p, sessionID, expectedSessionID)
-	if err := verifyPaneOwner(p, effectiveExpected, loadHarnessNamesForSend(), verify); err != nil {
+	harnessNames := loadHarnessNamesForSend()
+	if e.hasCfg {
+		harnessNames = e.cfg.HarnessNames()
+	}
+	if err := verifyPaneOwner(p, effectiveExpected, harnessNames, verify); err != nil {
 		return Pane{}, err
 	}
 	return p, nil

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -27,6 +28,7 @@ type MediaSyncSummary struct {
 }
 
 type mediaSyncOptions struct {
+	Config      config.Config
 	ID          string
 	Sessions    []session.Session
 	LiveIDs     map[string]bool
@@ -35,15 +37,11 @@ type mediaSyncOptions struct {
 }
 
 func (a App) Media(args []string) {
-	if len(args) == 0 {
-		exitf(2, "usage: ax media sync [id] [--json]")
-		return
-	}
-	if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		fmt.Println("usage: ax media sync [id] [--json]")
 		return
 	}
-	if args[0] != "sync" {
+	if len(args) == 0 || args[0] != "sync" {
 		exitf(2, "usage: ax media sync [id] [--json]")
 		return
 	}
@@ -65,19 +63,14 @@ func (a App) Media(args []string) {
 	}
 
 	cfg := loadConfig()
-	sessions := session.Index(cfg)
 	liveIDs := map[string]bool{}
 	for id, entry := range live.Snapshot() {
 		if live.Running(entry) {
 			liveIDs[id] = true
 		}
 	}
-
 	summary, err := syncLocalSessionMedia(mediaSyncOptions{
-		ID:       targetID,
-		Sessions: sessions,
-		LiveIDs:  liveIDs,
-		Now:      time.Now(),
+		Config: cfg, ID: targetID, Sessions: session.Index(cfg), LiveIDs: liveIDs, Now: time.Now(),
 	})
 	exitOnError(err, 1, "ax media sync:")
 
@@ -85,15 +78,14 @@ func (a App) Media(args []string) {
 		exitOnError(json.NewEncoder(os.Stdout).Encode(summary), 1, "ax media sync:")
 		return
 	}
-	fileWord := "files"
-	if summary.Staged == 1 {
-		fileWord = "file"
+	pluralSuffix := func(n int) string {
+		if n == 1 {
+			return ""
+		}
+		return "s"
 	}
-	sessWord := "sessions"
-	if summary.Sessions == 1 {
-		sessWord = "session"
-	}
-	fmt.Printf("staged %d media %s (%d unchanged) across %d %s\n", summary.Staged, fileWord, summary.Skipped, summary.Sessions, sessWord)
+	fmt.Printf("staged %d media file%s (%d unchanged) across %d session%s\n",
+		summary.Staged, pluralSuffix(summary.Staged), summary.Skipped, summary.Sessions, pluralSuffix(summary.Sessions))
 }
 
 func syncLocalSessionMedia(opts mediaSyncOptions) (MediaSyncSummary, error) {
@@ -130,7 +122,7 @@ func syncLocalSessionMedia(opts mediaSyncOptions) (MediaSyncSummary, error) {
 			if !isProtected(s.Dir) {
 				continue
 			}
-			if !opts.LiveIDs[s.ID] && (s.Last.IsZero() || s.Last.Before(cutoff)) {
+			if !s.Managed && !opts.LiveIDs[s.ID] && (s.Last.IsZero() || s.Last.Before(cutoff)) {
 				continue
 			}
 			targets = append(targets, s)
@@ -145,7 +137,7 @@ func syncLocalSessionMedia(opts mediaSyncOptions) (MediaSyncSummary, error) {
 
 	for i, sess := range targets {
 		summary.Sessions++
-		turns := service.RecentNormTurns(sess, turnLimit)
+		turns := service.RecentNormTurns(opts.Config, sess, turnLimit)
 		if len(turns) == 0 {
 			continue
 		}
@@ -165,25 +157,13 @@ func syncLocalSessionMedia(opts mediaSyncOptions) (MediaSyncSummary, error) {
 }
 
 func resolveLocalMediaSyncSession(id string, sessions []session.Session) (session.Session, error) {
-	var matched session.Session
-	count := 0
-	for _, s := range sessions {
-		if s.Host != "" {
-			continue
-		}
-		if s.ID == id {
-			return s, nil
-		}
-		if strings.HasPrefix(s.ID, id) {
-			matched = s
-			count++
-		}
-	}
-	if count == 1 {
+	matched, count := resolveLocalSession(id, sessions)
+	switch {
+	case count == 1:
 		return matched, nil
-	}
-	if count > 1 {
+	case count > 1:
 		return session.Session{}, fmt.Errorf("session id %q is ambiguous (%d sessions match); use more characters", id, count)
+	default:
+		return session.Session{}, fmt.Errorf("session %q not found", id)
 	}
-	return session.Session{}, fmt.Errorf("session %q not found", id)
 }

@@ -22,8 +22,11 @@ func runPrompt(label, prefix, initial string, backdrop []string) (string, error)
 }
 
 func (sc *screen) editText(text string, render func(string) []string) (string, bool) {
+	inPaste := false
 	for {
-		sc.render(render(text))
+		if !inPaste {
+			sc.render(render(text))
+		}
 		e, ok := <-sc.events
 		if !ok || e.t == evEOF {
 			return "", false
@@ -31,9 +34,26 @@ func (sc *screen) editText(text string, render func(string) []string) (string, b
 		if sc.acceptResize(e) {
 			continue
 		}
+		if inPaste {
+			switch e.t {
+			case evCtrlC:
+				return "", false
+			case evPasteEnd:
+				inPaste = false
+			case evRune:
+				if !isUnsafeTerminalRune(e.r) {
+					text += string(e.r)
+				}
+			}
+			continue
+		}
 		switch e.t {
+		case evPasteStart:
+			inPaste = true
 		case evRune:
-			text += string(e.r)
+			if !isUnsafeTerminalRune(e.r) {
+				text += string(e.r)
+			}
 		case evBack:
 			text = dropLastRune(text)
 		case evCtrl:

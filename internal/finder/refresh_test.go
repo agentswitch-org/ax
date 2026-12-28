@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,40 +19,50 @@ import (
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
-type refreshMux struct {
-	fakeMux
-	panes []mux.Pane
-}
-
-func (m *refreshMux) Active() bool      { return true }
-func (m *refreshMux) Panes() []mux.Pane { return m.panes }
-
 func TestRefreshRecognizesHarnessExecutable(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("process start matching requires ps")
-	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "10000000-0000-4000-8000-000000000042"
+	cfg := config.Default()
 	dir := t.TempDir()
-	p := newTestPicker([]session.Session{{Details: session.Details{
-		ID: "conversation", Harness: "antigravity", Dir: dir,
-	}, Created: time.Now()}}, nil)
-	p.Config = config.Default()
-	p.mx = &refreshMux{panes: []mux.Pane{{Locator: "%42", Cwd: dir, Cmd: "agy", PID: os.Getpid()}}}
-	p.Reindex = func() HostUpdate {
-		return HostUpdate{Config: p.Config, Sessions: []session.Session{{Details: session.Details{
-			ID: "discovered", Harness: "antigravity", Dir: dir,
-		}, Created: time.Now()}}}
-	}
-	p.reindexReady = make(chan HostUpdate, 1)
-	p.kickReindex()
-	select {
-	case update := <-p.reindexReady:
-		rows := update.Meta
-		if got := rows["discovered"].Locator; got != "%42" {
-			t.Fatalf("refreshed locator = %q, want %%42", got)
+	saved := session.Session{Details: session.Details{ID: id, Harness: "antigravity", Dir: dir}, Created: time.Now()}
+	dst := mux.Location{Instance: "fixture", SessionID: "$1", WindowID: "@1"}
+	refresh := func(start string) HostUpdate {
+		t.Helper()
+		p := newTestPicker(nil, nil)
+		p.Config, p.mx = cfg, &catalogMux{}
+		p.Reindex = func() HostUpdate {
+			// A mux without a foreground PID can identify an explicit resume,
+			// but the executable and directory alone cannot identify a Session.
+			inv := mux.Inventory{Complete: true, Windows: map[string]mux.LocationRecord{dst.Key(): {Location: dst}}}
+			inv.FinalizeForConfig([]mux.Pane{{ID: "%42", Locator: "%42", Location: dst, Cwd: dir, Cmd: "agy", Start: start}}, cfg)
+			return HostUpdate{Config: cfg, Sessions: []session.Session{saved}, Inventory: &inv}
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("metadata refresh did not complete")
+		p.reindexReady = make(chan HostUpdate, 1)
+		p.kickReindex()
+		select {
+		case update := <-p.reindexReady:
+			if len(update.Targets.Keys[id]) != 0 {
+				t.Fatalf("startup command granted a verified Target: %v", update.Targets.Keys)
+			}
+			return update
+		case <-time.After(3 * time.Second):
+			t.Fatal("metadata refresh did not complete")
+			return HostUpdate{}
+		}
+	}
+
+	linked := refresh("agy --conversation " + id)
+	if row := linked.Meta[id]; row.Locator != "%42" || row.LocationKey != dst.Key() || row.State != state.Live {
+		t.Fatalf("refreshed Antigravity Session = %+v, want live at %%42", row)
+	}
+	unlinked := refresh("agy")
+	if row, ok := unlinked.Meta[id]; !ok || row.Locator != "" || row.State == state.Live {
+		t.Fatalf("unlinked agy pane claimed saved Session: %+v", unlinked.Meta)
+	}
+	if !slices.ContainsFunc(unlinked.Sessions, func(s session.Session) bool {
+		return s.LivePane == "%42" && s.Harness == "agy" && unlinked.Meta[s.ID].Locator == "%42"
+	}) {
+		t.Fatalf("missing native agy pane: %+v", unlinked.Sessions)
 	}
 }
 
@@ -102,8 +112,8 @@ func TestStateSelection(t *testing.T) {
 		ids   string
 		live  int
 	}{
-		{"All", "work need idle dead", 3},
-		{"Live", "work need idle", 3},
+		{"Top-level", "work need idle dead", 3},
+		{"Live top-level", "work need idle", 3},
 		{"Needs you", "need worker", 2},
 		{"Working", "work remote", 2},
 		{"Idle", "idle sub", 2},
@@ -136,7 +146,7 @@ func TestDelegationRefreshKeepsVisibleSelection(t *testing.T) {
 		"worker": {Runtime: state.Runtime{State: state.Live}},
 		"root":   {Runtime: state.Runtime{State: state.Live}},
 	})
-	chooseViewForTest(t, p, keys.Scope, "Live")
+	chooseViewForTest(t, p, keys.Scope, "Live top-level")
 	p.marks["worker"], p.marks["root"] = true, true
 	p.toggleVisual()
 	refresh := func(label string) {
@@ -148,8 +158,8 @@ func TestDelegationRefreshKeepsVisibleSelection(t *testing.T) {
 		p.applyReindex(HostUpdate{Config: p.Config, Sessions: next, Meta: p.Meta, metadataApplied: true})
 	}
 	refresh("ax.parent=one")
-	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "Live" || p.visual != -1 || !p.marks["worker"] || !p.marks["root"] {
-		t.Fatalf("stale Live selection: current=%s marks=%v visual=%d", cur.ID, p.marks, p.visual)
+	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "Live top-level" || p.visual != -1 || !p.marks["worker"] || !p.marks["root"] {
+		t.Fatalf("stale Live top-level selection: current=%s marks=%v visual=%d", cur.ID, p.marks, p.visual)
 	}
 	chooseViewForTest(t, p, keys.Scope, "Subagents")
 	if cur, ok := p.cur(); !ok || cur.ID != "worker" || cur.Subagent || cur.Parent != "fork-source" || len(p.selection()) != 2 {
@@ -163,9 +173,9 @@ func TestDelegationRefreshKeepsVisibleSelection(t *testing.T) {
 	if _, ok := p.cur(); ok || len(p.matches) != 0 || len(p.selection()) != 2 {
 		t.Fatal("removing the label should clear the child cursor but keep explicit marks")
 	}
-	chooseViewForTest(t, p, keys.Scope, "Live")
+	chooseViewForTest(t, p, keys.Scope, "Live top-level")
 	if p.summary.Sessions != 2 || p.matchIndexOf("worker") < 0 {
-		t.Fatal("former worker did not return to Live")
+		t.Fatal("former worker did not return to Live top-level")
 	}
 }
 
@@ -374,12 +384,12 @@ func TestArchiveFilterCycle(t *testing.T) {
 	if got := ids(); len(got) != 1 || got[0] != "archived" {
 		t.Fatalf("archived-only filter should show archived row, got %v", got)
 	}
-	chooseViewForTest(t, p, keys.Archive, "All")
+	chooseViewForTest(t, p, keys.Archive, "Top-level")
 	if p.archive != retention.ActiveOnly {
-		t.Fatalf("returning to All should restore active-only filter, got %v", p.archive)
+		t.Fatalf("returning to Top-level should restore active-only filter, got %v", p.archive)
 	}
 	if got := ids(); len(got) != 1 || got[0] != "active" {
-		t.Fatalf("All should show active row only, got %v", got)
+		t.Fatalf("Top-level should show active row only, got %v", got)
 	}
 }
 
@@ -650,7 +660,8 @@ func TestArchiveSelectionSkipsCollapsedGroupHeaders(t *testing.T) {
 	}
 }
 
-func TestToggleArchivedFailedArchiveKeepsRowVisible(t *testing.T) {
+func TestToggleArchivedFailedArchiveHidesLocally(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	p := newTestPicker([]session.Session{{Details: session.Details{ID: "live"}}}, map[string]view.RowMeta{"live": {Runtime: state.Runtime{State: state.Live}}})
 	p.confirmFn = rejectArchivePrompt(t)
 	p.OnArchive = func([]ArchiveChange) map[string]error {
@@ -661,15 +672,20 @@ func TestToggleArchivedFailedArchiveKeepsRowVisible(t *testing.T) {
 	if p.Sessions[0].Archived || p.Meta["live"].Archived {
 		t.Fatalf("failed archive changed picker state: session=%+v meta=%+v", p.Sessions[0], p.Meta["live"])
 	}
-	if ids := testMatchIDs(p); len(ids) != 1 || ids[0] != "live" {
-		t.Fatalf("failed archive should keep row in active view, got %v", ids)
+	p.applyReindex(HostUpdate{Sessions: slices.Clone(p.Sessions), Config: p.Config})
+	if ids := testMatchIDs(p); len(ids) != 0 {
+		t.Fatalf("failed archive resurfaced after refresh: %v", ids)
 	}
 	if got := view.StripANSI(p.notice); !strings.Contains(got, "failed 1: metadata: permission denied") {
 		t.Fatalf("notice = %q, want failure detail", got)
 	}
+	p.resetView()
+	if ids := testMatchIDs(p); !slices.Equal(ids, []string{"live"}) {
+		t.Fatalf("reset lost locally hidden row: %v", ids)
+	}
 }
 
-func TestToggleArchivedMixedFailureKeepsFailedRowsVisible(t *testing.T) {
+func TestToggleArchivedMixedFailureHidesEntireSelection(t *testing.T) {
 	p := newTestPicker([]session.Session{
 		{Details: session.Details{ID: "live"}},
 		{Details: session.Details{ID: "done"}},
@@ -683,8 +699,8 @@ func TestToggleArchivedMixedFailureKeepsFailedRowsVisible(t *testing.T) {
 
 	p.dispatch(keys.ToggleArchived)
 
-	if ids := testMatchIDs(p); len(ids) != 1 || ids[0] != "live" {
-		t.Fatalf("only the failed row should remain visible, got %v", ids)
+	if ids := testMatchIDs(p); len(ids) != 0 {
+		t.Fatalf("selection resurfaced after partial failure: %v", ids)
 	}
 	if p.Sessions[0].Archived {
 		t.Fatalf("failed live row should not be archived: %+v", p.Sessions[0])

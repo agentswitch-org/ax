@@ -15,7 +15,26 @@ func chord(key string) (string, bool) {
 	return FormatHerdrChord(c)
 }
 
-func mappingLimit(target, sourceAction string) string {
+func mappingLimit(target string, b Binding) string {
+	sourceAction := b.Action
+	if target == "rex" {
+		if limit := rexTmuxLimits[b.Signature]; limit != "" {
+			return limit
+		}
+		switch sourceAction {
+		case "session tree":
+			return "Rex session switcher, not tmux tree commands"
+		case "window tree":
+			return "Rex Go to Anything, not tmux tree commands"
+		case "tmux command prompt":
+			return "Rex command palette, not tmux commands"
+		case "which-key creation menu":
+			return "session and window creation chords only"
+		}
+		if validNavigator(sourceAction) {
+			return "editor pass-through requires a foreground Vim, Neovim or fzf process"
+		}
+	}
 	if target == "tern" {
 		switch sourceAction {
 		case "session tree":
@@ -26,6 +45,9 @@ func mappingLimit(target, sourceAction string) string {
 		if validNavigator(sourceAction) {
 			return "editor pass-through requires a reported Vim, Neovim or fzf command"
 		}
+	}
+	if (target == "herdr-app" || target == "zellij") && validNavigator(sourceAction) {
+		return "pane focus only, without editor pass-through"
 	}
 	if (target == "herdr-app" || target == "tern") && sourceAction == "which-key creation menu" {
 		return "session and window creation chords only"
@@ -54,8 +76,8 @@ func mapping(target, prefix string, b Binding) (string, bool) {
 			return "", false
 		}
 	}
-	c, ok := ParseTmuxChord(b.Key)
-	if !ok {
+	c, ok := parseBindingChord(b.Key)
+	if !ok || c.Super && target != "rex" && target != "herdr-app" && target != "zellij" {
 		return "", false
 	}
 	if target == "herdr" {
@@ -74,16 +96,26 @@ func mapping(target, prefix string, b Binding) (string, bool) {
 	if b.Table == "prefix" && b.Key == "a" && b.Action != "ax pick" && (target == "herdr" || target == "herdr-app" && prefix == "C-s") {
 		return "", false
 	}
+	if target == "rex" {
+		if b.Table == "prefix" && b.Key == "a" && b.Action != "ax pick" {
+			return "", false
+		}
+		if b.Action == "which-key creation menu" {
+			return "session.new / client.tab.new", false
+		}
+		action := rexAction(b.Action).Action
+		return action, action != "" && mappingLimit(target, b) == ""
+	}
 	if target == "tern" {
 		if ternChord(b.Key) == "" || b.Table == "prefix" && (ternChord(prefix) == "" || b.Key == "a" && b.Action != "ax pick") {
 			return "", false
 		}
 		action := ternAction(b.Action)
-		return action, action != "" && mappingLimit(target, b.Action) == ""
+		return action, action != "" && mappingLimit(target, b) == ""
 	}
 	if spec, ok := canonicalActions[b.Action]; ok {
 		action := targetActionFor(target, spec)
-		return action, action != "" && mappingLimit(target, b.Action) == ""
+		return action, action != "" && mappingLimit(target, b) == ""
 	}
 	if target == "herdr-app" && b.Action == "which-key creation menu" {
 		return "space.new / tab.new", false
@@ -91,8 +123,11 @@ func mapping(target, prefix string, b Binding) (string, bool) {
 	if b.Action == "ax pick" || b.Action == "ax new" {
 		return b.Action, true
 	}
-	if (target == "herdr" || target == "tmux") && validNavigator(b.Action) {
-		return b.Action, true
+	if validNavigator(b.Action) {
+		if target == "herdr" || target == "tmux" {
+			return b.Action, true
+		}
+		return targetActionFor(target, canonicalActions["select-pane -"+strings.Fields(b.Action)[2]]), false
 	}
 	if n, ok := selectWindowIndex(b.Action); ok {
 		digit := string(rune('0' + n))
@@ -127,7 +162,7 @@ func validNavigator(action string) bool {
 func Apply(target string, h History) error {
 	b, ok := LookupBackend(target)
 	if !ok || b.Apply == nil {
-		return fmt.Errorf("open ax inside a supported destination multiplexer (%s) to apply bindings", strings.Join(SupportedBackends(), ", "))
+		return fmt.Errorf("open ax inside a supported destination Client (%s) to apply bindings", strings.Join(SupportedBackends(), ", "))
 	}
 	if len(h.bindings()) == 0 {
 		src := cmp.Or(h.Source, "tmux")

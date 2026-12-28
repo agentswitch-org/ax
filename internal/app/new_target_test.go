@@ -17,9 +17,10 @@ import (
 
 type targetDialog struct {
 	finder.Finder
-	t     *testing.T
-	steps []string
-	dir   string
+	t          *testing.T
+	steps      []string
+	dir        string
+	childLabel string
 }
 
 func (f *targetDialog) step() string {
@@ -57,7 +58,7 @@ func (f *targetDialog) Choose(_, heading string, items, _ []string) (string, str
 		}
 	}
 	if items[0] == finder.NewTargetLabel || (want == "Orchard / seed" && actions != 1) {
-		f.t.Fatal("expected one New Target after the regular choices", items)
+		f.t.Fatal("expected one New Location after the regular choices", items)
 	}
 	return response, "", nil
 }
@@ -68,7 +69,11 @@ func (f *targetDialog) PromptPath(label, prefix string) (string, error) {
 	if first, value, ok := strings.Cut(r, "|"); ok {
 		expect, r = first, value
 	}
-	if prefix != expect || (label != "tab name" && label != "space name" && label != "space name (Enter for Orchard)") || (prefix == "❯ ") != strings.HasPrefix(label, "space name") {
+	child := f.childLabel
+	if child == "" {
+		child = "tab"
+	}
+	if prefix != expect || (label != child+" name" && label != "space name" && label != "space name (Enter for Orchard)") || (prefix == "❯ ") != strings.HasPrefix(label, "space name") {
 		f.t.Fatal(label, prefix, expect)
 	}
 	if r == "cancel" {
@@ -116,8 +121,17 @@ func TestNewTargetNeverGuessesBetweenSpacesWithTheSameName(t *testing.T) {
 	}
 }
 
+func TestRexDestinationDoesNotResolveLabelsAcrossMuxes(t *testing.T) {
+	other := mux.Location{Instance: "tmux::socket", SessionID: "$1", Session: "work"}
+	d := sessionDestination{Location: mux.Location{Instance: "rex::rex:server"}, owners: []mux.Location{other}}
+	dst, err := d.resolveOwner("work")
+	if err != nil || dst.Instance != d.Instance || dst.SessionID != "" || dst.Session != "work" {
+		t.Fatalf("new Rex parent routed to another mux: %+v, %v", dst, err)
+	}
+}
+
 func TestSessionTargetDialogDefersNamedLaunch(t *testing.T) {
-	const action = "seed|New Target"
+	const action = "seed|New Location"
 	for _, tc := range []struct {
 		name  string
 		multi bool

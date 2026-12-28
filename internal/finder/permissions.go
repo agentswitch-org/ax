@@ -1,15 +1,11 @@
 package finder
 
 import (
-	"slices"
-	"strings"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/adapter"
-	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -23,6 +19,21 @@ type modeChange struct {
 	startedAt        time.Time
 	until            time.Time
 	bypassAt         time.Time
+}
+
+func yoloModeName(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
+}
+
+func (p *picker) flashYoloMode(on bool) {
+	if on {
+		p.flash("YOLO mode activated")
+	} else {
+		p.flash("YOLO mode disabled")
+	}
 }
 
 func (p *picker) rememberMode(s session.Session, on, ack bool) {
@@ -44,12 +55,9 @@ func (p *picker) rememberMode(s session.Session, on, ack bool) {
 	}
 	m := p.Meta[key]
 	if ack {
-		m.Yolo = on
-		m.YoloPending = ""
-	} else if on {
-		m.YoloPending = "on"
+		m.Yolo, m.YoloPending = on, ""
 	} else {
-		m.YoloPending = "off"
+		m.YoloPending = yoloModeName(on)
 	}
 	p.Meta[key] = m
 	p.kickReindex()
@@ -94,22 +102,14 @@ func (p *picker) reconcileModes() {
 			}
 			if m.Yolo == change.on {
 				delete(p.modeChanges, key)
-				if change.on {
-					p.flash("YOLO mode activated")
-				} else {
-					p.flash("YOLO mode disabled")
-				}
+				p.flashYoloMode(change.on)
 				continue
 			}
 			if time.Now().After(change.until) {
 				delete(p.modeChanges, key)
 				continue
 			}
-			if change.on {
-				m.YoloPending = "on"
-			} else {
-				m.YoloPending = "off"
-			}
+			m.YoloPending = yoloModeName(change.on)
 			p.Meta[key] = m
 			continue
 		}
@@ -137,75 +137,35 @@ func (p *picker) choosePermissions() bool {
 		p.flash("Not an agent Session")
 		return false
 	}
-	if s.Host != "" || s.Subagent {
-		p.notice = "Change permissions on the host running the top-level Session"
-		return false
-	}
-	i := slices.IndexFunc(p.Config.Harnesses, func(h config.Harness) bool { return h.Name == s.Harness })
-	if i < 0 {
-		p.notice = "Unknown harness"
-		return false
-	}
-	h := p.Config.Harnesses[i]
-	if h.AlwaysYOLO && h.GuardedPermissions == "" {
-		p.notice = h.Name + ": ☠︎ no built-in approval gate; there is nothing to toggle"
-		return false
-	}
-	extPerm := strings.HasPrefix(h.Format, "adapter:") && harness.ExternalHasCapability(p.Config, h, adapter.CapPermissionMode)
-	if !extPerm && (h.SkipPermissions == "" || len(h.ResumeArgv) == 0) {
-		p.notice = h.Name + " has no configured YOLO on/off modes"
-		return false
-	}
-	if s.LivePane != "" {
-		if h.Format == "opencode" {
-			p.notice = h.Name + ": this client hasn’t reported its conversation ID (run `ax hook install opencode` or launch via `ax opencode`)"
-		} else {
-			p.notice = h.Name + ": this client hasn’t reported its conversation ID; no permissions changed"
-		}
-		return false
-	}
 	key := session.Key(s)
 	m := p.Meta[key]
-	if c, ok := p.modeChanges[key]; (ok && time.Now().Before(c.until) && !c.acknowledged) || live.PermissionRestartPending(s.ID) {
+	if c, ok := p.modeChanges[key]; ok && time.Now().Before(c.until) && !c.acknowledged {
 		p.notice = "Permission restart already in progress"
 		return false
 	}
 	on := !m.Yolo
-	mode := "off"
-	if on {
-		mode = "on"
+	mode := yoloModeName(on)
+	var pane mux.Pane
+	if p.Inventory != nil {
+		pane = p.Inventory.LiveSessions[key]
 	}
-	if h.Format == "codex" && p.CodexPermissions != nil {
-		loaded, err := p.CodexPermissions(h, s, mode)
-		if err != nil {
-			p.reportError("Codex control: ", err)
-			return false
-		}
-		if loaded {
-			p.rememberMode(s, on, true)
-			if on {
-				p.flash("YOLO mode activated")
-			} else {
-				p.flash("YOLO mode disabled")
-			}
-			return false
-		}
+	target, applied, err := service.SelectPermissions(p.Config, s, mode, m.State == state.Live, pane, p.CodexPermissions)
+	if err != nil {
+		p.reportError("", err)
+		return false
 	}
-	c := Choice{Picked: []session.Session{s}, Permissions: mode}
-	if m.State == state.Live {
-		var pane mux.Pane
-		if p.Inventory != nil {
-			pane = p.Inventory.LiveSessions[key]
+	if applied {
+		p.rememberMode(s, on, true)
+		p.flashYoloMode(on)
+		return false
+	}
+	c := Choice{Picked: []session.Session{s}, Permissions: mode, OwnerPID: target.PID, OwnerStart: target.Start}
+	if target.Location.IsTarget() {
+		c.ResumeLocations = map[string]mux.Location{key: target.Location}
+	} else if target.PID == 0 {
+		if rows := p.locations.distinctRecoveryWindows(p.locations.rememberedWindows(key)); len(rows) == 1 {
+			c.ResumeLocations = map[string]mux.Location{key: rows[0].Location}
 		}
-		owner := live.PermissionOwner(h, s.ID, pane.PID)
-		if !live.Running(owner) || !pane.Location.IsTarget() {
-			p.notice = "Cannot verify this Session’s running process and Target; nothing restarted"
-			return false
-		}
-		c.OwnerPID, c.OwnerStart = owner.PID, owner.StartToken
-		c.ResumeLocations = map[string]mux.Location{key: pane.Location}
-	} else if rows := p.locations.distinctRecoveryWindows(p.locations.rememberedWindows(key)); len(rows) == 1 {
-		c.ResumeLocations = map[string]mux.Location{key: rows[0].Location}
 	}
 	// No destination dialog or implicit move: a stopped Session with ambiguous
 	// history follows the ordinary default launch route, never another live pane.

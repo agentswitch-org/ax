@@ -102,6 +102,39 @@ func TestRecentTextAcrossLongRecords(t *testing.T) {
 	}
 }
 
+func TestRecentOMPContinuationAcrossPartialRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	const turn = `{"type":"message","message":{"role":"assistant","content":"reply"}}` + "\n"
+	tool := `{"type":"message","message":{"role":"toolResult","content":"` + strings.Repeat("x", 600000) + `"}}` + "\n"
+	complete := strings.Repeat(turn, 40) + tool + turn
+	partial := turn[:len(turn)-5]
+	if err := os.WriteFile(path, []byte(complete+partial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	history, offset, err := RecentJSONLText("omp", path, 24)
+	if err != nil || len(history) != 24 || history[23].Text != "reply" || offset != int64(len(complete)) {
+		t.Fatalf("tail: %d turns, offset %d, %v", len(history), offset, err)
+	}
+	if turns, _, next := TurnsFromOffset("omp", path, 0, offset); len(turns) != 0 || next != offset {
+		t.Fatal("partial record consumed or history replayed")
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(turn[len(partial):] + turn); err != nil {
+		t.Fatal(err)
+	}
+	fresh, cursor, next := TurnsFromOffset("omp", path, 0, offset)
+	if len(fresh) != 2 || fresh[0].Text != "reply" || fresh[1].Text != "reply" || next != offset+int64(2*len(turn)) {
+		t.Fatalf("lost or replayed an identical reply: %+v at %d", fresh, next)
+	}
+	if turns, _, _ := TurnsFromOffset("omp", path, cursor, next); len(turns) != 0 {
+		t.Fatal("completed records replayed")
+	}
+}
+
 func BenchmarkRecentCodexHistory(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "history.jsonl")
 	msg := `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"` + strings.Repeat("A", 1024) + `"}}` + "\n"

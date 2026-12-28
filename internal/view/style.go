@@ -16,24 +16,28 @@ func backgroundIsLight(value string) bool {
 	return err == nil && (n == 7 || n == 15 || n >= 250 && n <= 255)
 }
 
+var lightPalette = map[string]string{
+	"38;5;215": "38;5;130",
+	"38;5;140": "38;5;91",
+	"38;5;114": "38;5;28",
+	"38;5;75":  "38;5;25",
+	"38;5;210": "38;5;125",
+	"38;5;80":  "38;5;30",
+	"38;5;244": "38;5;242",
+}
+
 func paletteCode(code string) string {
 	if !colorEnabled {
 		return colorlessCode(code)
 	}
 	if lightBackground {
-		switch code {
-		case "38;5;215":
-			return "38;5;130"
-		case "38;5;140":
-			return "38;5;91"
-		case "38;5;114":
-			return "38;5;28"
-		case "38;5;75":
-			return "38;5;25"
-		case "38;5;210":
-			return "38;5;125"
-		case "38;5;80":
-			return "38;5;30"
+		if mapped, ok := lightPalette[code]; ok {
+			return mapped
+		}
+		if idx := strings.Index(code, "38;5;"); idx > 0 {
+			if mapped, ok := lightPalette[code[idx:]]; ok {
+				return code[:idx] + mapped
+			}
 		}
 	}
 	return code
@@ -80,32 +84,26 @@ func nonAgentStyleCode() string {
 	return "2;38;5;240"
 }
 
-func HighlightRow(s string, width int, focused bool) string {
-	code := "48;5;235;38;5;252"
-	if focused {
-		code = "1;48;5;237;38;5;255"
-	}
+func pickStyle(focused bool, darkBlur, darkFocus, lightBlur, lightFocus string) string {
 	if lightBackground {
-		code = "48;5;254;38;5;235"
 		if focused {
-			code = "1;48;5;252;38;5;232"
+			return lightFocus
 		}
+		return lightBlur
 	}
-	prefix := stylePrefix(code)
+	if focused {
+		return darkFocus
+	}
+	return darkBlur
+}
+
+func HighlightRow(s string, width int, focused bool) string {
+	prefix := stylePrefix(pickStyle(focused, "48;5;235;38;5;252", "1;48;5;237;38;5;255", "48;5;254;38;5;235", "1;48;5;252;38;5;232"))
 	if !colorEnabled && prefix == "" {
 		prefix = "\x1b[7m"
 	}
 	if naPrefix := stylePrefix(nonAgentStyleCode()); naPrefix != "" && strings.Contains(s, naPrefix) {
-		hlCode := "38;5;249"
-		if !focused {
-			hlCode = "38;5;246"
-		}
-		if lightBackground {
-			hlCode = "38;5;240"
-			if !focused {
-				hlCode = "38;5;243"
-			}
-		}
+		hlCode := pickStyle(focused, "38;5;246", "38;5;249", "38;5;243", "38;5;240")
 		s = strings.ReplaceAll(s, naPrefix, stylePrefix(hlCode))
 	}
 	s = prefix + strings.ReplaceAll(s, "\x1b[0m", "\x1b[0m"+prefix)

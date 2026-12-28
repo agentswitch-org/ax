@@ -51,6 +51,10 @@ jobs:
             exit 1
           fi
 
+      - name: Web and SDK tests
+        if: runner.os == 'Linux'
+        run: make check-web
+
       - name: test (race)
         run: go test -race ./...
 

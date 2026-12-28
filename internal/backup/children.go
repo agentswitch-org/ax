@@ -103,10 +103,24 @@ func grokRelationship(parent session.Session, childID string) (NativeFile, error
 			Child  string `json:"child_session_id"`
 		}
 		if json.Unmarshal(raw, &link) == nil && link.Parent == parent.ID && link.Child == childID {
-			return NativeFile{Path: "subagents/" + filepath.ToSlash(rel), ContentBase64: base64.StdEncoding.EncodeToString(raw)}, nil
+			return encodeNativeFile("subagents/"+filepath.ToSlash(rel), raw), nil
 		}
 	}
 	return NativeFile{}, fmt.Errorf("missing Grok parent record for %s", childID)
+}
+
+func patchJSONMap(raw []byte, fields map[string]string) ([]byte, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("invalid JSON object")
+	}
+	for k, v := range fields {
+		obj[k], _ = json.Marshal(v)
+	}
+	return json.Marshal(obj)
 }
 
 func stageChild(h config.Harness, rec SessionRecord, parent *ImportResult, res *ImportResult, root, stage string) error {
@@ -124,13 +138,7 @@ func stageChild(h config.Harness, rec SessionRecord, parent *ImportResult, res *
 		if err != nil {
 			return err
 		}
-		var summary map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &summary); err != nil {
-			return err
-		}
-		summary["parent_session_id"], _ = json.Marshal(parent.RestoredID)
-		raw, err = json.Marshal(summary)
-		if err != nil {
+		if raw, err = patchJSONMap(raw, map[string]string{"parent_session_id": parent.RestoredID}); err != nil {
 			return err
 		}
 		if err := os.WriteFile(summaryPath, raw, 0600); err != nil {
@@ -149,18 +157,11 @@ func stageChild(h config.Harness, rec SessionRecord, parent *ImportResult, res *
 			if err != nil {
 				return err
 			}
-			var link map[string]json.RawMessage
-			if json.Unmarshal(raw, &link) != nil || link == nil {
+			if raw, err = patchJSONMap(raw, map[string]string{"parent_session_id": parent.RestoredID, "child_session_id": res.RestoredID}); err != nil {
 				return fmt.Errorf("invalid Grok link")
 			}
-			link["parent_session_id"], _ = json.Marshal(parent.RestoredID)
-			link["child_session_id"], _ = json.Marshal(res.RestoredID)
 			if res.RestoredID != rec.Origin.SessionID {
 				name = res.RestoredID
-			}
-			raw, err = json.Marshal(link)
-			if err != nil {
-				return err
 			}
 			dir := filepath.Join(stage, filepath.Dir(rel), "subagents", name)
 			if err := os.MkdirAll(dir, 0700); err != nil {

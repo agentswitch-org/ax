@@ -4,14 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"sync"
+	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/gorilla/websocket"
 )
 
 type targetControlReq struct {
+	ClientID string                       `json:"client_id,omitempty"`
 	ReqID    int64                        `json:"req_id"`
 	Op       string                       `json:"op"`
 	Action   *service.TargetActionOptions `json:"action,omitempty"`
@@ -37,7 +39,29 @@ func (s *Server) dispatchTargetControlMessage(ctx context.Context, raw []byte) t
 		if req.Action == nil {
 			return targetControlResp{ReqID: req.ReqID, OK: false, Error: "missing action payload"}
 		}
-		lay, err := s.svc.TargetAction(rctx, *req.Action)
+		caps, ok := service.CapabilitiesFromContext(rctx)
+		if !ok {
+			if id, idOK := IdentityFromContext(rctx); idOK {
+				caps = s.effectiveCapabilities(id)
+			} else {
+				caps = s.caps
+			}
+		}
+		scopes, validAction := service.TargetActionRequiredScopes(*req.Action)
+		if !validAction {
+			return targetControlResp{ReqID: req.ReqID, OK: false, Error: "unknown target action"}
+		}
+		for _, scope := range scopes {
+			if !caps.Has(scope) {
+				s.telemetry.recordAuthFailure("forbidden")
+				return targetControlResp{ReqID: req.ReqID, OK: false, Error: "forbidden: requires " + scope + " scope"}
+			}
+		}
+		if (strings.Contains(req.Action.SessionID, "/") || s.locationIsRemote(rctx, req.Action.Location.ToMux())) && !caps.Has(service.ScopeRemoteWrite) {
+			s.telemetry.recordAuthFailure("forbidden")
+			return targetControlResp{ReqID: req.ReqID, OK: false, Error: "forbidden: requires " + service.ScopeRemoteWrite + " scope"}
+		}
+		lay, err := s.svc.TargetAction(caller.HTTP(rctx, req.ClientID), *req.Action)
 		if err != nil {
 			return targetControlResp{ReqID: req.ReqID, OK: false, Error: err.Error()}
 		}
@@ -57,9 +81,14 @@ func (s *Server) dispatchTargetControlMessage(ctx context.Context, raw []byte) t
 }
 
 func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
-	id, _ := IdentityFromContext(r.Context())
-	if s.readOnly || id.ReadOnly {
-		writeError(w, http.StatusForbidden, "server is running in read-only mode")
+	caps := s.callerCapabilities(r)
+	if !caps.Has(service.ScopeSessionInteract) {
+		id, _ := IdentityFromContext(r.Context())
+		if s.readOnly || id.ReadOnly {
+			writeError(w, http.StatusForbidden, "server is running in read-only mode")
+		} else {
+			writeError(w, http.StatusForbidden, "forbidden: requires "+service.ScopeSessionInteract+" scope")
+		}
 		return
 	}
 	if !s.sameOrigin(r) {
@@ -76,10 +105,8 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(64 * 1024)
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	unregister := s.cookies.RegisterStream(id.SessionNonce, cancel)
-	defer unregister()
+	ctx, cancel, cleanup := s.registerStreamCtx(r)
+	defer cleanup()
 	context.AfterFunc(ctx, func() { _ = conn.Close() })
 	if ctx.Err() != nil {
 		return
@@ -89,43 +116,27 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 	if pingEvery <= 0 {
 		pingEvery = 25 * time.Second
 	}
-	readTimeout := pingEvery * 3
-	if readTimeout < 75*time.Second {
-		readTimeout = 75 * time.Second
-	}
+	readTimeout := max(pingEvery*3, 75*time.Second)
 	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(readTimeout))
 	})
 
-	isWriteAuthorized := func() bool {
-		if s.readOnly {
-			return false
+	authCaps := func() (Identity, service.Capabilities, bool) {
+		if !s.caps.Has(service.ScopeSessionInteract) {
+			return Identity{}, service.Capabilities{}, false
 		}
 		cur, ok := s.authenticate(r)
-		if !ok || cur.ReadOnly {
-			return false
+		if !ok {
+			return Identity{}, service.Capabilities{}, false
 		}
-		return true
-	}
-
-	var writeMu sync.Mutex
-	writeJSONMsg := func(v any) error {
-		data, mErr := json.Marshal(v)
-		if mErr != nil {
-			return mErr
+		curCaps := s.effectiveCapabilities(cur)
+		if !curCaps.Has(service.ScopeSessionInteract) {
+			return Identity{}, service.Capabilities{}, false
 		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.TextMessage, data)
+		return cur, curCaps, true
 	}
-	writeControlPing := func() error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return conn.WriteMessage(websocket.PingMessage, nil)
-	}
+	writer := &frameWriter{conn: conn}
 
 	go func() {
 		ticker := time.NewTicker(pingEvery)
@@ -135,7 +146,7 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if !isWriteAuthorized() || writeControlPing() != nil {
+				if _, _, ok := authCaps(); !ok || writer.write(websocket.PingMessage, nil) != nil {
 					cancel()
 					return
 				}
@@ -152,12 +163,13 @@ func (s *Server) handleTargetControl(w http.ResponseWriter, r *http.Request) {
 		if msgType != websocket.TextMessage {
 			continue
 		}
-		if !isWriteAuthorized() {
-			_ = writeJSONMsg(targetControlResp{OK: false, Error: "authentication expired"})
+		cur, curCaps, ok := authCaps()
+		if !ok {
+			_ = writer.text(targetControlResp{OK: false, Error: "authentication expired"})
 			return
 		}
-		resp := s.dispatchTargetControlMessage(ctx, data)
-		if writeJSONMsg(resp) != nil {
+		msgCtx := service.WithCapabilities(withIdentity(ctx, cur), curCaps)
+		if writer.text(s.dispatchTargetControlMessage(msgCtx, data)) != nil {
 			return
 		}
 	}

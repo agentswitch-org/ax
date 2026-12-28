@@ -8,7 +8,7 @@ DATE   := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 PKG    := github.com/agentswitch-org/ax/internal/build
 LDFLAGS := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT)$(DIRTY) -X $(PKG).Date=$(DATE)
 
-.PHONY: build install clean models linux deploy check check-portable check-harness-acceptance release-check canary dev
+.PHONY: build install clean models linux deploy check check-portable check-harness-acceptance check-terminal-parity check-omp-parity check-web release-check canary dev
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/ax
@@ -48,15 +48,34 @@ check-portable:
 	done
 
 check-harness-acceptance:
+	go test -count=1 ./internal/app ./internal/service ./internal/mux ./internal/broker -run '^Test(Census.*|NativeOMPJournal|RestoredTernPickerAndList|OMPSavedViewTracksCurrentWriter|ConcurrentTernOMPObservations|PiBeforeFirstSave|ManagedTargetReports|IdentitySwitchGapAndReacquire|InspectObservationFollowsPeerRefresh)$$'
 	go test -count=1 -v ./internal/backup
 	go test -count=1 -v ./internal/adapter ./adapters/...
 
-release-check: check-portable check-harness-acceptance
+check-terminal-parity:
+	go test -count=1 -v ./internal/broker -run '^TestTerminalParity'
+	go test -count=1 ./internal/broker -run '^Test(Mouse|OSC8|SoftWrap|WrapTracker|TTYCaps|Zoom|SplitPaint|Terminal[A-OQ-Z])'
+
+check-omp-parity:
+	@if ! command -v python3 >/dev/null 2>&1; then \
+		echo "SKIP [omp-terminal-parity]: missing prerequisite(s): python3"; \
+		exit 0; \
+	fi; \
+	python3 -B scripts/omp-terminal-parity.py --check-prereqs; rc=$$?; \
+	if [ "$$rc" -eq 77 ]; then exit 0; fi; \
+	if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
+	tmp=$$(mktemp -d) || exit 1; trap 'rm -rf "$$tmp"' EXIT; \
+	go build -trimpath -ldflags "$(LDFLAGS)" -o "$$tmp/ax" ./cmd/ax && \
+	python3 -B scripts/omp-terminal-parity.py --ax "$$tmp/ax" --require-prereqs
+
+check-web:
+	node --test internal/serve/ui_test.mjs internal/serve/ui/js/sdk.test.mjs
+
+release-check: check-portable check-harness-acceptance check-terminal-parity check-omp-parity check-web
 	node scripts/check-emoji.mjs
 	go vet ./...
 	@files=$$(git ls-files '*.go' | xargs gofmt -l); \
 	if [ -n "$$files" ]; then echo "gofmt: $$files"; exit 1; fi
-	node --test internal/serve/ui_test.mjs
 
 canary:
 	AX_TEST_CANARY=1 go test -count=1 -v ./internal/harness -run TestHarnessCanary

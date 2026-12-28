@@ -175,8 +175,17 @@ func recordLivePaneOccupancy(inv *mux.Inventory, sessions []session.Session, run
 			byKey[session.Key(s)] = s
 		}
 	}
+	// The representative fits in LiveSessions, but every verified viewer
+	// owns a distinct occupancy record.
+	for _, pane := range inv.Panes {
+		if pane.Managed && pane.SessionVerified && !pane.Dead && pane.Location.IsTarget() {
+			if s, ok := byKey[pane.SessionID]; ok && s.Managed {
+				inv.RecordPaneBinding(pane, s.ID, s.Harness, runtimes[s.ID].Yolo, now)
+			}
+		}
+	}
 	for key, pane := range inv.LiveSessions {
-		if !pane.Location.IsTarget() || adopt.IsNativeID(key) {
+		if pane.Managed || !pane.Location.IsTarget() || adopt.IsNativeID(key) {
 			continue
 		}
 		var hName string
@@ -211,7 +220,7 @@ func (s *Service) SnapshotOccupancy(ctx context.Context) (SnapshotOccupancyResul
 		return SnapshotOccupancyResult{}, err
 	}
 	if m == nil || !m.Active() {
-		return SnapshotOccupancyResult{}, fmt.Errorf("%w: no active multiplexer", ErrInvalidInput)
+		return SnapshotOccupancyResult{}, fmt.Errorf("%w: no active Client", ErrInvalidInput)
 	}
 	sessions := s.indexFn(cfg)
 	sessions, locators, inv, invErr := adopt.Discover(m, sessions, cfg.HarnessNames())
@@ -219,7 +228,7 @@ func (s *Service) SnapshotOccupancy(ctx context.Context) (SnapshotOccupancyResul
 		return SnapshotOccupancyResult{}, invErr
 	}
 	if inv == nil || inv.Scope == "" {
-		return SnapshotOccupancyResult{}, fmt.Errorf("%w: multiplexer inventory unavailable", ErrInvalidInput)
+		return SnapshotOccupancyResult{}, fmt.Errorf("%w: Client inventory unavailable", ErrInvalidInput)
 	}
 	panePIDs := map[string]int{}
 	for id, p := range inv.LiveSessions {
@@ -227,7 +236,7 @@ func (s *Service) SnapshotOccupancy(ctx context.Context) (SnapshotOccupancyResul
 			panePIDs[id] = p.PID
 		}
 	}
-	runtimes := state.ComputeWithOwners(sessions, locators, panePIDs)
+	runtimes := state.ComputeWithConfig(cfg, sessions, locators, panePIDs)
 	recordLivePaneOccupancy(inv, sessions, runtimes)
 	if _, err := mux.RememberLocations(*inv); err != nil {
 		return SnapshotOccupancyResult{}, err
@@ -261,7 +270,7 @@ func (s *Service) PlanRestore(ctx context.Context, opts RestoreOptions) (Restore
 		// when CreateMissing is enabled.
 		m = mux.EnsureForLaunch(m, cfg)
 		if m == nil {
-			return plan, fmt.Errorf("%w: no multiplexer available", ErrInvalidInput)
+			return plan, fmt.Errorf("%w: no Client available", ErrInvalidInput)
 		}
 		plan.Mux = mux.BackendName(m, cfg)
 	}
@@ -367,6 +376,7 @@ func (s *Service) ensureRemotePeerHostForRestore(ctx context.Context, cfg config
 		if err != nil || rep.SchemaVersion < wire.MinSchemaVersion || rep.SchemaVersion > wire.SchemaVersion {
 			return nil, false
 		}
+		s.recordSSHContact(cfg, target, rep, time.Now())
 		unpacked, _, _ := unpackPeerReport(target.Name, rep)
 		return unpacked, true
 	}
@@ -387,7 +397,52 @@ func isKnownBuiltinHarnessFormat(name string) bool {
 	return false
 }
 
+func buildHarnessAndHostMaps(cfg config.Config) (map[string]config.Harness, map[string]config.Host) {
+	harnessByName := make(map[string]config.Harness, len(cfg.Harnesses))
+	for _, h := range cfg.Harnesses {
+		harnessByName[h.Name] = h
+	}
+	hostByName := map[string]config.Host{}
+	for _, h := range hostreg.Merge(cfg.Hosts) {
+		hostByName[h.Name] = h
+	}
+	return harnessByName, hostByName
+}
+
+func lookupHarnessByMap(cfg config.Config, byName map[string]config.Harness, name string) (config.Harness, bool) {
+	if h, ok := byName[name]; ok {
+		return h, true
+	}
+	return harness.LookupConfig(cfg.Harnesses, name)
+}
+
+func peerAttachExecCommand(hc config.Host, args ...string) (cmd, dir, endpoint string, err error) {
+	if mux.HostTransportUsesRelativePaths(hc) {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil || wd == "" {
+			return "", "", "", fmt.Errorf("resolve working directory for remote host %q: %w", hc.Name, wdErr)
+		}
+		dir = wd
+	}
+	fields, endpoint, ok := mux.ResolveHostTransport(hc, dir)
+	if !ok {
+		if _, _, tErr := hc.TransportFields(true); tErr != nil {
+			return "", "", "", tErr
+		}
+		return "", "", "", fmt.Errorf("invalid transport for remote host %q", hc.Name)
+	}
+	words := hc.AXWords(args...)
+	if len(args) > 0 && (args[0] == "attach" || args[0] == "new") {
+		words = hc.SSHPeerAXWords(fields, args...)
+	}
+	argv := append(slices.Clone(fields), words...)
+	return renderExecArgv(argv), dir, endpoint, nil
+}
+
 func remoteSessionResumeSupported(cfg config.Config, harnessByName map[string]config.Harness, sess session.Session) error {
+	if sess.ObservedOnly {
+		return ErrObservedOnly
+	}
 	if format := strings.TrimSpace(sess.Format); format != "" {
 		return harness.ResumeSupported(config.Harness{Name: cmp.Or(sess.Harness, format), Format: format}, sess)
 	}
@@ -407,12 +462,7 @@ func remoteSessionResumeSupported(cfg config.Config, harnessByName map[string]co
 		}
 		return nil
 	}
-	hc, ok := harnessByName[hName]
-	if !ok {
-		if looked, found := harness.LookupConfig(cfg.Harnesses, hName); found {
-			hc, ok = looked, true
-		}
-	}
+	hc, ok := lookupHarnessByMap(cfg, harnessByName, hName)
 	if !ok {
 		if isKnownBuiltinHarnessFormat(hName) {
 			hc = config.Harness{Name: hName, Format: strings.ToLower(hName)}
@@ -423,6 +473,571 @@ func remoteSessionResumeSupported(cfg config.Config, harnessByName map[string]co
 		}
 	}
 	return harness.ResumeSupported(hc, sess)
+}
+
+type restoreScopeFilter struct {
+	scope       string
+	sessionName string
+	targetSess  string
+	targetWin   string
+	origin      mux.Location
+}
+
+func parseRestoreScope(opts RestoreOptions, origin mux.Location) (restoreScopeFilter, error) {
+	scope := strings.ToLower(strings.TrimSpace(opts.Scope))
+	if scope == "" {
+		switch {
+		case strings.TrimSpace(opts.Target) != "":
+			scope = "target"
+		case strings.TrimSpace(opts.SessionName) != "":
+			scope = "session"
+		default:
+			scope = "all"
+		}
+	}
+	switch scope {
+	case "all":
+	case "here":
+		if !origin.IsTarget() {
+			return restoreScopeFilter{}, fmt.Errorf("%w: --here requires running inside a live Location", ErrInvalidInput)
+		}
+	case "session":
+		if strings.TrimSpace(opts.SessionName) == "" {
+			return restoreScopeFilter{}, fmt.Errorf("%w: session scope requires session_name", ErrInvalidInput)
+		}
+	case "target":
+		if strings.TrimSpace(opts.Target) == "" {
+			return restoreScopeFilter{}, fmt.Errorf("%w: target scope requires target", ErrInvalidInput)
+		}
+	default:
+		return restoreScopeFilter{}, fmt.Errorf("%w: unknown restore scope %q", ErrInvalidInput, scope)
+	}
+	targetSess, targetWin := parseTargetFilter(opts.Target)
+	return restoreScopeFilter{
+		scope:       scope,
+		sessionName: strings.TrimSpace(opts.SessionName),
+		targetSess:  targetSess,
+		targetWin:   targetWin,
+		origin:      origin,
+	}, nil
+}
+
+func (f restoreScopeFilter) matches(loc mux.Location, winIdx int) bool {
+	switch f.scope {
+	case "all":
+		return true
+	case "here":
+		return loc.Key() == f.origin.Key()
+	case "session":
+		if strings.HasPrefix(f.sessionName, "session:") {
+			return loc.SessionID == f.sessionName
+		}
+		return strings.EqualFold(loc.Session, f.sessionName)
+	case "target":
+		if strings.HasPrefix(f.targetSess, "session:") || strings.HasPrefix(f.targetWin, "window:") {
+			return strings.HasPrefix(loc.Instance, "rex:") &&
+				(f.targetSess == "" || loc.SessionID == f.targetSess) &&
+				(f.targetWin == "" || loc.WindowID == f.targetWin)
+		}
+		if !strings.EqualFold(loc.Session, f.targetSess) {
+			return false
+		}
+		if f.targetWin == "" {
+			return true
+		}
+		if strings.EqualFold(loc.Window, f.targetWin) {
+			return true
+		}
+		if idx, err := strconv.Atoi(f.targetWin); err == nil && idx == winIdx {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+type validatedRestoreCandidate struct {
+	sess     session.Session
+	isRemote bool
+	hostCfg  config.Host
+	title    string
+	dir      string
+	subagent bool
+	parentID string
+}
+
+type pendingRestorePane struct {
+	pr   mux.PaneRecord
+	cand validatedRestoreCandidate
+	yolo bool
+}
+
+type restorePlanner struct {
+	ctx                    context.Context
+	s                      *Service
+	cfg                    config.Config
+	m                      mux.Multiplexer
+	inv                    *mux.Inventory
+	opts                   RestoreOptions
+	scopeFilter            restoreScopeFilter
+	includeInfer           bool
+	createMissing          bool
+	preserveYolo           bool
+	includeRemote          bool
+	includeSubagents       bool
+	sessionByKey           map[string]session.Session
+	remoteSessions         map[string]session.Session
+	verifiedRemoteHosts    map[string]bool
+	attemptedRemoteRefresh map[string]bool
+	harnessByName          map[string]config.Harness
+	harnessNames           map[string]bool
+	hostByName             map[string]config.Host
+	selectedFilter         map[string]bool
+	confirmedBySession     map[string]RestoreConfirmation
+	confirmedPaneIDs       map[string]bool
+	liveKeys               map[string]bool
+	paneSessionsByLocator  map[string][]string
+	panesByTarget          map[string][]mux.Pane
+	deadPanesByTarget      map[string][]mux.Pane
+	claimedSessions        map[string]bool
+	claimedPanes           map[string]bool
+	tier1Targets           map[string]bool
+	plan                   *RestorePlan
+}
+
+func (p *restorePlanner) recordHasOnlyForeignEndpoint(rec mux.LocationRecord, id string) bool {
+	hostName, _, isRem := strings.Cut(id, "/")
+	if !isRem || hostName == "" {
+		return false
+	}
+	hc, hasHost := p.hostByName[hostName]
+	sawForID := false
+	for _, pr := range rec.Panes {
+		if pr.SessionID != id {
+			continue
+		}
+		sawForID = true
+		if pr.Endpoint == "" {
+			return false
+		}
+		if hasHost && mux.RemoteEndpointTagMatches(hc, pr.Endpoint, pr.Cwd) {
+			return false
+		}
+	}
+	if eps := rec.AgentEndpoints[id]; len(eps) > 0 {
+		sawForID = true
+		for _, ep := range eps {
+			if ep == "" {
+				return false
+			}
+			if hasHost && mux.RemoteEndpointTagMatches(hc, ep, rec.Dirs...) {
+				return false
+			}
+		}
+	}
+	return sawForID
+}
+
+func checkRestoreSessionEligible(
+	cfg config.Config,
+	harnessByName map[string]config.Harness,
+	sess session.Session,
+	recordedHarness string,
+	includeSubagents bool,
+	isRemote bool,
+) string {
+	if !isRemote && sess.ObservedOnly {
+		return ErrObservedOnly.Error()
+	}
+	if sess.Subagent && !includeSubagents {
+		return "subagent excluded"
+	}
+	if sess.Archived {
+		return "session is archived"
+	}
+	if isRemote {
+		if rErr := remoteSessionResumeSupported(cfg, harnessByName, sess); rErr != nil {
+			return rErr.Error()
+		}
+		return ""
+	}
+	if sess.Dir != "" && !config.DirExists(sess.Dir) {
+		return fmt.Sprintf("directory does not exist: %s", sess.Dir)
+	}
+	hName := cmp.Or(sess.Harness, recordedHarness)
+	hc, ok := lookupHarnessByMap(cfg, harnessByName, hName)
+	if !ok {
+		return fmt.Sprintf("unknown harness %q", hName)
+	}
+	if err := harness.ResumeSupported(hc, sess); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func (p *restorePlanner) validateCandidate(sessionID, recordedHarness, recordedEndpoint, recordedCwd string) (validatedRestoreCandidate, string) {
+	var out validatedRestoreCandidate
+	if p.liveKeys[sessionID] || p.s.wasRecentlyOpened(sessionID) {
+		return out, "already live"
+	}
+	if p.claimedSessions[sessionID] {
+		return out, "already scheduled"
+	}
+	if hostName, remoteID, ok := strings.Cut(sessionID, "/"); ok && hostName != "" && remoteID != "" {
+		out.isRemote = true
+		out.title = sessionID
+		if !p.includeRemote {
+			return out, "remote session excluded"
+		}
+		hc, found := p.hostByName[hostName]
+		if !found {
+			return out, fmt.Sprintf("unknown remote host %q", hostName)
+		}
+		if recordedEndpoint != "" {
+			if curTag := mux.RemoteEndpointTag(hc); curTag != "" && !mux.RemoteEndpointTagMatches(hc, recordedEndpoint, recordedCwd) {
+				return out, "remote host endpoint changed"
+			}
+		}
+		if !p.verifiedRemoteHosts[hostName] && !p.opts.SkipRemoteRefresh && !p.attemptedRemoteRefresh[hostName] {
+			p.attemptedRemoteRefresh[hostName] = true
+			if peerSess, ok := p.s.ensureRemotePeerHostForRestore(p.ctx, p.cfg, p.hostByName, hostName, true); ok {
+				p.verifiedRemoteHosts[hostName] = true
+				for _, ps := range peerSess {
+					if ps.LivePane == "" && ps.Host != "" {
+						p.remoteSessions[session.Key(ps)] = ps
+					}
+				}
+			}
+		}
+		if !p.verifiedRemoteHosts[hostName] {
+			return out, "remote host unavailable; cannot verify subagent status"
+		}
+		remSess, foundRem := p.remoteSessions[sessionID]
+		if !foundRem {
+			return out, "remote session not found on host"
+		}
+		out.sess = remSess
+		out.title = cmp.Or(remSess.Name, remSess.Title, sessionID)
+		out.dir = remSess.Dir
+		if remSess.Subagent {
+			out.subagent, out.parentID = true, remSess.Parent
+		}
+		if reason := checkRestoreSessionEligible(p.cfg, p.harnessByName, remSess, "", p.includeSubagents, true); reason != "" {
+			return out, reason
+		}
+		out.hostCfg = hc
+		return out, ""
+	}
+	found, ok := p.sessionByKey[sessionID]
+	if !ok {
+		out.title = sessionID
+		return out, "session transcript not found"
+	}
+	out.sess = found
+	out.title = cmp.Or(found.Name, found.Title, found.ID)
+	out.dir = found.Dir
+	out.subagent = found.Subagent
+	out.parentID = found.Parent
+	if reason := checkRestoreSessionEligible(p.cfg, p.harnessByName, found, recordedHarness, p.includeSubagents, false); reason != "" {
+		return out, reason
+	}
+	return out, ""
+}
+
+func (p *restorePlanner) addEntry(
+	sessionID, harnessName string,
+	cand validatedRestoreCandidate,
+	yolo bool,
+	action RestoreActionKind,
+	conf RestoreConfidence,
+	reason string,
+	target, saved TargetLocation,
+	pane *mux.Pane,
+	paneIdx int,
+	priorInstance string,
+) {
+	hostName, remoteEndpoint := p.remoteMeta(sessionID, cand)
+	entry := RestoreEntry{
+		SessionID:      sessionID,
+		Harness:        cmp.Or(cand.sess.Harness, harnessName),
+		Title:          cand.title,
+		Dir:            cand.dir,
+		Host:           hostName,
+		RemoteEndpoint: remoteEndpoint,
+		Yolo:           yolo,
+		Subagent:       cand.subagent,
+		Parent:         cand.parentID,
+		Action:         action,
+		Confidence:     conf,
+		Reason:         reason,
+		Target:         target,
+		PaneIndex:      paneIdx,
+		SavedLocation:  saved,
+		PriorInstance:  priorInstance,
+	}
+	if pane != nil {
+		entry.PaneID = pane.ID
+		entry.PaneIndex = pane.PaneIndex
+		entry.PanePID = pane.PID
+		p.claimedPanes[pane.Target()] = true
+	}
+	p.claimedSessions[sessionID] = true
+	p.plan.Restorable = append(p.plan.Restorable, entry)
+}
+
+func (p *restorePlanner) appendSkip(sessionID, harnessName, title string, target TargetLocation, paneID, reason string) {
+	if reason == "already live" || reason == "already scheduled" {
+		return
+	}
+	p.plan.Skipped = append(p.plan.Skipped, RestoreSkipped{
+		SessionID: sessionID,
+		Harness:   harnessName,
+		Title:     title,
+		Target:    target,
+		PaneID:    paneID,
+		Reason:    reason,
+	})
+}
+
+func (p *restorePlanner) remoteMeta(sessionID string, cand validatedRestoreCandidate) (hostName, remoteEndpoint string) {
+	if !cand.isRemote {
+		return "", ""
+	}
+	hostName, _, _ = strings.Cut(sessionID, "/")
+	return hostName, remoteEndpointFingerprint(cand.hostCfg)
+}
+
+func (p *restorePlanner) selectDeadPaneForUnmatched(
+	sessionID, wantDir string,
+	liveTarget mux.LocationRecord,
+	deadTargetPanes []mux.Pane,
+) (mux.Pane, bool) {
+	conf, hasConf := p.confirmedBySession[sessionID]
+	sameTarget := hasConf && conf.Target.SessionID == liveTarget.SessionID && conf.Target.WindowID == liveTarget.WindowID
+	if sameTarget && conf.Action == RestoreSplitTarget {
+		return mux.Pane{}, false
+	}
+	if sameTarget && conf.Action == RestoreInPlace && conf.PaneID != "" {
+		for _, dp := range deadTargetPanes {
+			if !p.claimedPanes[dp.Target()] && dp.ID == conf.PaneID {
+				return dp, true
+			}
+		}
+	}
+	if wantDir != "" {
+		for _, dp := range deadTargetPanes {
+			if !p.claimedPanes[dp.Target()] && sameCleanPath(dp.Cwd, wantDir) {
+				return dp, true
+			}
+		}
+	}
+	for _, dp := range deadTargetPanes {
+		if !p.claimedPanes[dp.Target()] {
+			return dp, true
+		}
+	}
+	return mux.Pane{}, false
+}
+
+func (p *restorePlanner) planTier1LiveTarget(saved, liveTarget mux.LocationRecord, seenCurrent map[string]bool) {
+	targetLoc := toTargetLocation(liveTarget.Location)
+	savedLoc := toTargetLocation(saved.Location)
+	targetPanes := p.panesByTarget[liveTarget.Key()]
+	deadTargetPanes := p.deadPanesByTarget[liveTarget.Key()]
+	var unmatched []pendingRestorePane
+
+	for _, pr := range saved.Panes {
+		if seenCurrent[pr.SessionID] && !p.liveKeys[pr.SessionID] {
+			continue
+		}
+		if len(p.selectedFilter) > 0 && !p.selectedFilter[pr.SessionID] && strings.Contains(pr.SessionID, "/") {
+			if !p.liveKeys[pr.SessionID] {
+				for _, dp := range deadTargetPanes {
+					if dp.PaneIndex == pr.PaneIndex && !p.claimedPanes[dp.Target()] && !p.confirmedPaneIDs[dp.ID] {
+						p.claimedPanes[dp.Target()] = true
+						break
+					}
+				}
+			}
+			continue
+		}
+		cand, skipReason := p.validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Cwd)
+		if skipReason != "" {
+			p.appendSkip(pr.SessionID, cmp.Or(cand.sess.Harness, pr.Harness), cand.title, targetLoc, "", skipReason)
+			continue
+		}
+		useYolo := pr.Yolo && p.preserveYolo
+		if dp, ok := findPaneByIndex(deadTargetPanes, pr.PaneIndex); ok && !p.claimedPanes[dp.Target()] {
+			p.addEntry(pr.SessionID, pr.Harness, cand, useYolo, RestoreInPlace, RestoreExact, "exact pane match", targetLoc, savedLoc, &dp, dp.PaneIndex, saved.Instance)
+			continue
+		}
+		if lp, ok := findPaneByIndex(targetPanes, pr.PaneIndex); ok {
+			if !lp.Shell() && !paneOccupiedByRestoredSibling(lp, pr.SessionID, saved, p.inv, p.paneSessionsByLocator, p.harnessNames, p.harnessByName, p.sessionByKey, p.hostByName) {
+				reason := fmt.Sprintf("pane busy (running %s)", cmp.Or(lp.Cmd, "process"))
+				p.appendSkip(pr.SessionID, cmp.Or(cand.sess.Harness, pr.Harness), cand.title, targetLoc, lp.ID, reason)
+				continue
+			}
+		}
+		unmatched = append(unmatched, pendingRestorePane{pr: pr, cand: cand, yolo: useYolo})
+	}
+
+	for _, up := range unmatched {
+		if p.claimedSessions[up.pr.SessionID] {
+			continue
+		}
+		wantDir := cmp.Or(up.pr.Cwd, up.cand.dir)
+		if matchedPane, ok := p.selectDeadPaneForUnmatched(up.pr.SessionID, wantDir, liveTarget, deadTargetPanes); ok {
+			p.addEntry(up.pr.SessionID, up.pr.Harness, up.cand, up.yolo, RestoreInPlace, RestoreExact, "matched dead pane in Location", targetLoc, savedLoc, &matchedPane, matchedPane.PaneIndex, saved.Instance)
+		} else if p.createMissing && mux.CanRestoreSplit(p.m, liveTarget.Location) {
+			p.addEntry(up.pr.SessionID, up.pr.Harness, up.cand, up.yolo, RestoreSplitTarget, RestoreExact, "split pane in Location", targetLoc, savedLoc, nil, up.pr.PaneIndex, saved.Instance)
+		} else {
+			reason := "no dead pane available in Location; preserving live panes"
+			if p.createMissing {
+				reason = "Client does not support splitting live Locations for restore"
+			}
+			p.appendSkip(up.pr.SessionID, cmp.Or(up.cand.sess.Harness, up.pr.Harness), up.cand.title, targetLoc, "", reason)
+		}
+	}
+}
+
+func (p *restorePlanner) planTier1MissingTarget(owner string, saved mux.LocationRecord, seenCurrent map[string]bool) {
+	savedLoc := toTargetLocation(saved.Location)
+	for _, pr := range saved.Panes {
+		if seenCurrent[pr.SessionID] && !p.liveKeys[pr.SessionID] {
+			continue
+		}
+		if len(p.selectedFilter) > 0 && !p.selectedFilter[pr.SessionID] && strings.Contains(pr.SessionID, "/") {
+			continue
+		}
+		cand, skipReason := p.validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Cwd)
+		if skipReason != "" {
+			p.appendSkip(pr.SessionID, cmp.Or(cand.sess.Harness, pr.Harness), cand.title, savedLoc, "", skipReason)
+			continue
+		}
+		if owner == "rex" {
+			p.appendSkip(pr.SessionID, pr.Harness, cand.title, savedLoc, "", "original Rex window is no longer live")
+			continue
+		}
+		if !p.createMissing {
+			p.appendSkip(pr.SessionID, cmp.Or(cand.sess.Harness, pr.Harness), cand.title, savedLoc, "", "Location not present in this Client")
+			continue
+		}
+		p.addEntry(pr.SessionID, pr.Harness, cand, pr.Yolo && p.preserveYolo, RestoreNewWindow, RestoreExact, "recreate missing Location", savedLoc, savedLoc, nil, pr.PaneIndex, saved.Instance)
+	}
+}
+
+func (p *restorePlanner) planTier2Inference(
+	liveTargets []mux.LocationRecord,
+	priorInstances map[string][]mux.LocationRecord,
+	seenCurrent map[string]bool,
+) {
+	var inferPanes []mux.Pane
+	for _, lt := range liveTargets {
+		if !p.scopeFilter.matches(lt.Location, lt.WindowIndex) {
+			continue
+		}
+		for _, dp := range p.deadPanesByTarget[lt.Key()] {
+			if !p.claimedPanes[dp.Target()] {
+				inferPanes = append(inferPanes, dp)
+			}
+		}
+		if p.createMissing && mux.CanRestoreSplit(p.m, lt.Location) {
+			for _, lp := range p.panesByTarget[lt.Key()] {
+				if lp.Shell() && lp.SessionID == "" && lp.Agent == "" && !p.claimedPanes[lp.Target()] {
+					inferPanes = append(inferPanes, lp)
+				}
+			}
+		}
+	}
+	if len(inferPanes) == 0 {
+		return
+	}
+
+	scrollbacks := readPaneScrollbacks(p.m, inferPanes)
+	allPriorRecs := flattenPriorRecords(priorInstances)
+
+	inferMatchesConfirmed := func(matchedID string, lp mux.Pane) bool {
+		conf, hasConf := p.confirmedBySession[matchedID]
+		if !hasConf {
+			return true
+		}
+		if conf.Action == RestoreInPlace {
+			return lp.Dead && (conf.PaneID == "" || conf.PaneID == lp.ID)
+		}
+		if conf.Action == RestoreSplitTarget {
+			return !lp.Dead && conf.Target.SessionID == lp.Location.SessionID && conf.Target.WindowID == lp.Location.WindowID
+		}
+		return true
+	}
+	scheduleInferred := func(lp mux.Pane, pKey, matchedID, reason string) {
+		cand, skipReason := p.validateCandidate(matchedID, "", "", lp.Cwd)
+		target := toTargetLocation(lp.Location)
+		if skipReason != "" {
+			p.appendSkip(matchedID, cand.sess.Harness, cand.title, target, lp.ID, skipReason)
+			return
+		}
+		if lp.Dead {
+			p.addEntry(matchedID, "", cand, false, RestoreInPlace, RestoreInferred, reason, target, TargetLocation{}, &lp, lp.PaneIndex, "")
+		} else {
+			p.claimedPanes[pKey] = true
+			p.addEntry(matchedID, "", cand, false, RestoreSplitTarget, RestoreInferred, reason, target, target, nil, lp.PaneIndex, "")
+		}
+	}
+
+	for _, lp := range inferPanes {
+		pKey := lp.Target()
+		if p.claimedPanes[pKey] {
+			continue
+		}
+		if sb := scrollbacks[pKey]; sb != "" {
+			matchedID, reason, stopFallback := matchSessionFromScrollback(sb, lp.Cwd, p.sessionByKey)
+			if matchedID != "" {
+				if seenCurrent[matchedID] && !p.liveKeys[matchedID] {
+					continue
+				}
+				if !inferMatchesConfirmed(matchedID, lp) {
+					continue
+				}
+				scheduleInferred(lp, pKey, matchedID, reason)
+				continue
+			}
+			if stopFallback {
+				continue
+			}
+		}
+		if p.tier1Targets[lp.Location.Key()] || lp.Cwd == "" {
+			continue
+		}
+		if matchedID, skipMsg := matchLegacyLatestForPane(lp, allPriorRecs, p.sessionByKey, p.liveKeys, p.claimedSessions, seenCurrent); matchedID != "" {
+			if !inferMatchesConfirmed(matchedID, lp) {
+				continue
+			}
+			scheduleInferred(lp, pKey, matchedID, "last session in Location matching directory")
+		} else if skipMsg != "" {
+			p.appendSkip("", "", "", toTargetLocation(lp.Location), lp.ID, skipMsg)
+		}
+	}
+}
+
+func findPaneByIndex(panes []mux.Pane, paneIdx int) (mux.Pane, bool) {
+	for _, p := range panes {
+		if p.PaneIndex == paneIdx {
+			return p, true
+		}
+	}
+	return mux.Pane{}, false
+}
+
+func sortLocationRecords(recs []mux.LocationRecord) {
+	slices.SortFunc(recs, func(a, b mux.LocationRecord) int {
+		return cmp.Or(
+			strings.Compare(a.Session, b.Session),
+			cmp.Compare(a.WindowIndex, b.WindowIndex),
+			strings.Compare(a.Window, b.Window),
+			strings.Compare(a.Key(), b.Key()),
+		)
+	})
 }
 
 // PlanRestoreFrom computes a RestorePlan using an already-fetched mux inventory
@@ -451,185 +1066,146 @@ func (s *Service) PlanRestoreFrom(
 	if err != nil {
 		return plan, err
 	}
-
-	includeInfer := optBool(opts.IncludeInfer, true)
-	createMissing := optBool(opts.CreateMissing, true)
-	preserveYolo := optBool(opts.PreserveYolo, true)
-	includeRemote := optBool(opts.IncludeRemote, true)
-	includeSubagents := optBool(opts.IncludeSubagents, false)
-
-	scope := strings.ToLower(strings.TrimSpace(opts.Scope))
-	if scope == "" {
-		switch {
-		case strings.TrimSpace(opts.Target) != "":
-			scope = "target"
-		case strings.TrimSpace(opts.SessionName) != "":
-			scope = "session"
-		default:
-			scope = "all"
-		}
+	scopeFilter, err := parseRestoreScope(opts, inv.Origin)
+	if err != nil {
+		return plan, err
 	}
-	switch scope {
-	case "all":
-	case "here":
-		if !inv.Origin.IsTarget() {
-			return plan, fmt.Errorf("%w: --here requires running inside a live mux Target", ErrInvalidInput)
-		}
-	case "session":
-		if strings.TrimSpace(opts.SessionName) == "" {
-			return plan, fmt.Errorf("%w: session scope requires session_name", ErrInvalidInput)
-		}
-	case "target":
-		if strings.TrimSpace(opts.Target) == "" {
-			return plan, fmt.Errorf("%w: target scope requires target", ErrInvalidInput)
-		}
-	default:
-		return plan, fmt.Errorf("%w: unknown restore scope %q", ErrInvalidInput, scope)
-	}
-	targetSessFilter, targetWinFilter := parseTargetFilter(opts.Target)
 
-	// Build session index and live sets.
-	sessionByKey := make(map[string]session.Session, len(sessions))
-	remoteSessions := map[string]session.Session{}
-	verifiedRemoteHosts := map[string]bool{}
+	harnessByName, hostByName := buildHarnessAndHostMaps(cfg)
+	planner := &restorePlanner{
+		ctx:                    ctx,
+		s:                      s,
+		cfg:                    cfg,
+		m:                      m,
+		inv:                    inv,
+		opts:                   opts,
+		scopeFilter:            scopeFilter,
+		includeInfer:           optBool(opts.IncludeInfer, true),
+		createMissing:          optBool(opts.CreateMissing, true),
+		preserveYolo:           optBool(opts.PreserveYolo, true),
+		includeRemote:          optBool(opts.IncludeRemote, true),
+		includeSubagents:       optBool(opts.IncludeSubagents, false),
+		sessionByKey:           make(map[string]session.Session, len(sessions)),
+		remoteSessions:         map[string]session.Session{},
+		verifiedRemoteHosts:    map[string]bool{},
+		attemptedRemoteRefresh: map[string]bool{},
+		harnessByName:          harnessByName,
+		harnessNames:           cfg.HarnessNames(),
+		hostByName:             hostByName,
+		selectedFilter:         map[string]bool{},
+		confirmedBySession:     map[string]RestoreConfirmation{},
+		confirmedPaneIDs:       map[string]bool{},
+		liveKeys:               map[string]bool{},
+		paneSessionsByLocator:  map[string][]string{},
+		panesByTarget:          map[string][]mux.Pane{},
+		deadPanesByTarget:      map[string][]mux.Pane{},
+		claimedSessions:        map[string]bool{},
+		claimedPanes:           map[string]bool{},
+		tier1Targets:           map[string]bool{},
+		plan:                   &plan,
+	}
+
 	for hostName, ok := range opts.VerifiedRemoteHosts {
 		if ok && hostName != "" {
-			verifiedRemoteHosts[hostName] = true
+			planner.verifiedRemoteHosts[hostName] = true
 		}
 	}
 	if onlinePeers, cachedPeerSessions := s.onlinePeerState(cfg); len(onlinePeers) > 0 {
 		for hostName := range onlinePeers {
-			verifiedRemoteHosts[hostName] = true
+			planner.verifiedRemoteHosts[hostName] = true
 		}
 		for _, sess := range cachedPeerSessions {
 			if sess.LivePane == "" && sess.Host != "" {
-				remoteSessions[session.Key(sess)] = sess
+				planner.remoteSessions[session.Key(sess)] = sess
 			}
 		}
-	}
-	harnessByName := make(map[string]config.Harness, len(cfg.Harnesses))
-	harnessNames := cfg.HarnessNames()
-	for _, h := range cfg.Harnesses {
-		harnessByName[h.Name] = h
 	}
 	for _, sess := range sessions {
 		if sess.LivePane != "" {
 			continue
 		}
 		if sess.Host != "" {
-			verifiedRemoteHosts[sess.Host] = true
-			remoteSessions[session.Key(sess)] = sess
+			planner.verifiedRemoteHosts[sess.Host] = true
+			planner.remoteSessions[session.Key(sess)] = sess
 			continue
 		}
-		sessionByKey[session.Key(sess)] = sess
+		planner.sessionByKey[session.Key(sess)] = sess
 	}
-	hostByName := map[string]config.Host{}
-	for _, h := range hostreg.Merge(cfg.Hosts) {
-		hostByName[h.Name] = h
-	}
-	selectedFilter := map[string]bool{}
 	for _, id := range opts.SessionIDs {
 		if id = strings.TrimSpace(id); id != "" {
-			selectedFilter[id] = true
+			planner.selectedFilter[id] = true
 		}
 	}
-	confirmedBySession := map[string]RestoreConfirmation{}
-	confirmedPaneIDs := map[string]bool{}
 	if opts.Confirmed != nil {
 		for _, c := range opts.Confirmed {
 			if id := strings.TrimSpace(c.SessionID); id != "" {
 				if len(opts.SessionIDs) == 0 {
-					selectedFilter[id] = true
+					planner.selectedFilter[id] = true
 				}
-				confirmedBySession[id] = c
+				planner.confirmedBySession[id] = c
 				if c.PaneID != "" {
-					confirmedPaneIDs[c.PaneID] = true
+					planner.confirmedPaneIDs[c.PaneID] = true
 				}
 			}
 		}
 	}
-	attemptedRemoteRefresh := map[string]bool{}
 
-	liveKeys := map[string]bool{}
-	paneSessionsByLocator := map[string][]string{}
 	for k := range inv.LiveSessions {
-		liveKeys[k] = true
+		planner.liveKeys[k] = true
 	}
 	for k, loc := range locators {
 		if loc != "" {
-			liveKeys[k] = true
-			paneSessionsByLocator[loc] = append(paneSessionsByLocator[loc], k)
+			planner.liveKeys[k] = true
+			planner.paneSessionsByLocator[loc] = append(planner.paneSessionsByLocator[loc], k)
 		}
 	}
 	for k := range live.LiveIDs() {
-		liveKeys[k] = true
+		planner.liveKeys[k] = true
 	}
-
-	// Group live windows and panes by mux owner (supports both standalone tmux
-	// and composite multi-mux setups).
-	liveTargetsByOwner := map[string][]mux.LocationRecord{}
-	liveInstancesByOwner := map[string]map[string]bool{}
-	seenInCurrentByOwner := map[string]map[string]bool{}
-	panesByTarget := map[string][]mux.Pane{}
-	deadPanesByTarget := map[string][]mux.Pane{}
+	for key, sess := range planner.sessionByKey {
+		if sess.Managed {
+			planner.liveKeys[key] = true
+		}
+	}
 
 	for _, p := range inv.Panes {
 		if p.Location.IsTarget() {
 			k := p.Location.Key()
-			panesByTarget[k] = append(panesByTarget[k], p)
+			planner.panesByTarget[k] = append(planner.panesByTarget[k], p)
 		}
 	}
 	for _, p := range inv.DeadPanes {
 		if p.Location.IsTarget() {
 			p.Dead = true
 			k := p.Location.Key()
-			deadPanesByTarget[k] = append(deadPanesByTarget[k], p)
+			planner.deadPanesByTarget[k] = append(planner.deadPanesByTarget[k], p)
 		}
 	}
-	for k := range panesByTarget {
-		slices.SortFunc(panesByTarget[k], func(a, b mux.Pane) int {
-			return cmp.Or(cmp.Compare(a.PaneIndex, b.PaneIndex), strings.Compare(a.ID, b.ID))
-		})
+	sortPanes := func(m map[string][]mux.Pane) {
+		for k := range m {
+			slices.SortFunc(m[k], func(a, b mux.Pane) int {
+				return cmp.Or(cmp.Compare(a.PaneIndex, b.PaneIndex), strings.Compare(a.ID, b.ID))
+			})
+		}
 	}
-	for k := range deadPanesByTarget {
-		slices.SortFunc(deadPanesByTarget[k], func(a, b mux.Pane) int {
-			return cmp.Or(cmp.Compare(a.PaneIndex, b.PaneIndex), strings.Compare(a.ID, b.ID))
-		})
-	}
+	sortPanes(planner.panesByTarget)
+	sortPanes(planner.deadPanesByTarget)
 
-	recordHasOnlyForeignEndpoint := func(rec mux.LocationRecord, id string) bool {
-		hostName, _, isRem := strings.Cut(id, "/")
-		if !isRem || hostName == "" {
-			return false
+	// Group live windows and persisted records by mux owner (supports both
+	// standalone tmux and composite multi-mux setups).
+	liveTargetsByOwner := map[string][]mux.LocationRecord{}
+	liveInstancesByOwner := map[string]map[string]bool{}
+	seenInCurrentByOwner := map[string]map[string]bool{}
+	markSeen := func(owner string, rec mux.LocationRecord, ids []string) {
+		if seenInCurrentByOwner[owner] == nil {
+			seenInCurrentByOwner[owner] = map[string]bool{}
 		}
-		hc, hasHost := hostByName[hostName]
-		sawForID := false
-		for _, pr := range rec.Panes {
-			if pr.SessionID != id {
-				continue
-			}
-			sawForID = true
-			if pr.Endpoint == "" {
-				return false
-			}
-			if hasHost && mux.RemoteEndpointTagMatches(hc, pr.Endpoint, pr.Cwd) {
-				return false
+		for _, id := range ids {
+			if !planner.recordHasOnlyForeignEndpoint(rec, id) {
+				seenInCurrentByOwner[owner][id] = true
 			}
 		}
-		if eps := rec.AgentEndpoints[id]; len(eps) > 0 {
-			sawForID = true
-			for _, ep := range eps {
-				if ep == "" {
-					return false
-				}
-				if hasHost && mux.RemoteEndpointTagMatches(hc, ep, rec.Dirs...) {
-					return false
-				}
-			}
-		}
-		return sawForID
 	}
-
 	for _, rec := range inv.Windows {
 		if !rec.IsTarget() {
 			continue
@@ -642,21 +1218,10 @@ func (s *Service) PlanRestoreFrom(
 		if rec.Instance != "" {
 			liveInstancesByOwner[owner][rec.Instance] = true
 		}
-		if seenInCurrentByOwner[owner] == nil {
-			seenInCurrentByOwner[owner] = map[string]bool{}
-		}
-		for _, id := range rec.Agents {
-			if !recordHasOnlyForeignEndpoint(rec, id) {
-				seenInCurrentByOwner[owner][id] = true
-			}
-		}
-		for _, id := range rec.Latest {
-			if !recordHasOnlyForeignEndpoint(rec, id) {
-				seenInCurrentByOwner[owner][id] = true
-			}
-		}
+		markSeen(owner, rec, rec.Agents)
+		markSeen(owner, rec, rec.Latest)
 		for _, pr := range rec.Panes {
-			if !recordHasOnlyForeignEndpoint(rec, pr.SessionID) {
+			if !planner.recordHasOnlyForeignEndpoint(rec, pr.SessionID) {
 				seenInCurrentByOwner[owner][pr.SessionID] = true
 			}
 		}
@@ -664,29 +1229,6 @@ func (s *Service) PlanRestoreFrom(
 	// Also include persisted records from the current instance in seenInCurrent
 	// so sessions that ran and cleanly exited on the current instance are never
 	// re-offered from a previous dead instance.
-	for _, rec := range records {
-		if !rec.IsTarget() || rec.Instance == "" {
-			continue
-		}
-		owner := muxOwnerOf(inv.Scope, rec.Location)
-		if liveInstancesByOwner[owner][rec.Instance] {
-			if seenInCurrentByOwner[owner] == nil {
-				seenInCurrentByOwner[owner] = map[string]bool{}
-			}
-			for _, id := range rec.Agents {
-				if !recordHasOnlyForeignEndpoint(rec, id) {
-					seenInCurrentByOwner[owner][id] = true
-				}
-			}
-			for _, id := range rec.Latest {
-				if !recordHasOnlyForeignEndpoint(rec, id) {
-					seenInCurrentByOwner[owner][id] = true
-				}
-			}
-		}
-	}
-
-	// Group persisted records from prior instances by owner -> instance.
 	priorByOwner := map[string]map[string][]mux.LocationRecord{}
 	for _, rec := range records {
 		if !rec.IsTarget() || rec.Instance == "" {
@@ -694,6 +1236,8 @@ func (s *Service) PlanRestoreFrom(
 		}
 		owner := muxOwnerOf(inv.Scope, rec.Location)
 		if liveInstancesByOwner[owner][rec.Instance] {
+			markSeen(owner, rec, rec.Agents)
+			markSeen(owner, rec, rec.Latest)
 			continue
 		}
 		if priorByOwner[owner] == nil {
@@ -707,7 +1251,7 @@ func (s *Service) PlanRestoreFrom(
 	for owner := range liveTargetsByOwner {
 		ownerSet[owner] = true
 	}
-	if !opts.ActiveMuxOnly && createMissing {
+	if !opts.ActiveMuxOnly && planner.createMissing {
 		for owner := range priorByOwner {
 			ownerSet[owner] = true
 		}
@@ -718,131 +1262,9 @@ func (s *Service) PlanRestoreFrom(
 	}
 	slices.Sort(owners)
 
-	claimedSessions := map[string]bool{}
-	claimedPanes := map[string]bool{}
-	tier1Targets := map[string]bool{}
-
-	matchesScope := func(loc mux.Location, winIdx int) bool {
-		switch scope {
-		case "all":
-			return true
-		case "here":
-			return loc.Key() == inv.Origin.Key()
-		case "session":
-			return strings.EqualFold(loc.Session, strings.TrimSpace(opts.SessionName))
-		case "target":
-			if !strings.EqualFold(loc.Session, targetSessFilter) {
-				return false
-			}
-			if targetWinFilter == "" {
-				return true
-			}
-			if strings.EqualFold(loc.Window, targetWinFilter) {
-				return true
-			}
-			if idx, err := strconv.Atoi(targetWinFilter); err == nil && idx == winIdx {
-				return true
-			}
-			return false
-		default:
-			return false
-		}
-	}
-
-	validateCandidate := func(sessionID, recordedHarness, recordedEndpoint, recordedCwd string, recordedYolo bool) (sess session.Session, h config.Harness, isRemote bool, hostCfg config.Host, title, dir string, isSubagent bool, parentID string, skipReason string) {
-		if liveKeys[sessionID] || s.wasRecentlyOpened(sessionID) {
-			return sess, h, false, hostCfg, "", "", false, "", "already live"
-		}
-		if claimedSessions[sessionID] {
-			return sess, h, false, hostCfg, "", "", false, "", "already scheduled"
-		}
-		if hostName, remoteID, ok := strings.Cut(sessionID, "/"); ok && hostName != "" && remoteID != "" {
-			if !includeRemote {
-				return sess, h, true, hostCfg, sessionID, "", false, "", "remote session excluded"
-			}
-			hc, found := hostByName[hostName]
-			if !found {
-				return sess, h, true, hostCfg, sessionID, "", false, "", fmt.Sprintf("unknown remote host %q", hostName)
-			}
-			if recordedEndpoint != "" {
-				if curTag := mux.RemoteEndpointTag(hc); curTag != "" && !mux.RemoteEndpointTagMatches(hc, recordedEndpoint, recordedCwd) {
-					return sess, h, true, hostCfg, sessionID, "", false, "", "remote host endpoint changed"
-				}
-			}
-			if !verifiedRemoteHosts[hostName] && !opts.SkipRemoteRefresh && !attemptedRemoteRefresh[hostName] {
-				attemptedRemoteRefresh[hostName] = true
-				if peerSess, ok := s.ensureRemotePeerHostForRestore(ctx, cfg, hostByName, hostName, true); ok {
-					verifiedRemoteHosts[hostName] = true
-					for _, ps := range peerSess {
-						if ps.LivePane == "" && ps.Host != "" {
-							remoteSessions[session.Key(ps)] = ps
-						}
-					}
-				}
-			}
-			if !verifiedRemoteHosts[hostName] {
-				return sess, h, true, hostCfg, sessionID, "", false, "", "remote host unavailable; cannot verify subagent status"
-			}
-			remSess, foundRem := remoteSessions[sessionID]
-			if !foundRem {
-				return sess, h, true, hostCfg, sessionID, "", false, "", "remote session not found on host"
-			}
-			title = cmp.Or(remSess.Name, remSess.Title, sessionID)
-			if remSess.Subagent {
-				isSubagent, parentID = true, remSess.Parent
-				if !includeSubagents {
-					return remSess, h, true, hostCfg, title, remSess.Dir, true, remSess.Parent, "subagent excluded"
-				}
-			}
-			if remSess.Archived {
-				return remSess, h, true, hostCfg, title, remSess.Dir, isSubagent, parentID, "session is archived"
-			}
-			if rErr := remoteSessionResumeSupported(cfg, harnessByName, remSess); rErr != nil {
-				return remSess, h, true, hostCfg, title, remSess.Dir, isSubagent, parentID, rErr.Error()
-			}
-			return remSess, h, true, hc, title, remSess.Dir, isSubagent, parentID, ""
-		}
-		found, ok := sessionByKey[sessionID]
-		if !ok {
-			return sess, h, false, hostCfg, sessionID, "", false, "", "session transcript not found"
-		}
-		title = cmp.Or(found.Name, found.Title, found.ID)
-		dir = found.Dir
-		if found.Subagent && !includeSubagents {
-			return found, h, false, hostCfg, title, dir, true, found.Parent, "subagent excluded"
-		}
-		if found.Archived {
-			return found, h, false, hostCfg, title, dir, found.Subagent, found.Parent, "session is archived"
-		}
-		if dir != "" && !config.DirExists(dir) {
-			return found, h, false, hostCfg, title, dir, found.Subagent, found.Parent, fmt.Sprintf("directory does not exist: %s", dir)
-		}
-		hName := cmp.Or(found.Harness, recordedHarness)
-		hc, ok := harnessByName[hName]
-		if !ok {
-			if looked, foundH := harness.LookupConfig(cfg.Harnesses, hName); foundH {
-				hc, ok = looked, true
-			}
-		}
-		if !ok {
-			return found, h, false, hostCfg, title, dir, found.Subagent, found.Parent, fmt.Sprintf("unknown harness %q", hName)
-		}
-		if err := harness.ResumeSupported(hc, found); err != nil {
-			return found, hc, false, hostCfg, title, dir, found.Subagent, found.Parent, err.Error()
-		}
-		return found, hc, false, hostCfg, title, dir, found.Subagent, found.Parent, ""
-	}
-
 	for _, owner := range owners {
 		liveTargets := liveTargetsByOwner[owner]
-		slices.SortFunc(liveTargets, func(a, b mux.LocationRecord) int {
-			return cmp.Or(
-				strings.Compare(a.Session, b.Session),
-				cmp.Compare(a.WindowIndex, b.WindowIndex),
-				strings.Compare(a.Window, b.Window),
-				strings.Compare(a.Key(), b.Key()),
-			)
-		})
+		sortLocationRecords(liveTargets)
 		if plan.CurrentInstance == "" {
 			for inst := range liveInstancesByOwner[owner] {
 				plan.CurrentInstance = inst
@@ -858,443 +1280,32 @@ func (s *Service) PlanRestoreFrom(
 		seenCurrent := seenInCurrentByOwner[owner]
 
 		// --- Tier 1: Exact pane-level occupancy from prior Instance ---
-		slices.SortFunc(bestRecs, func(a, b mux.LocationRecord) int {
-			return cmp.Or(
-				strings.Compare(a.Session, b.Session),
-				cmp.Compare(a.WindowIndex, b.WindowIndex),
-				strings.Compare(a.Window, b.Window),
-				strings.Compare(a.Key(), b.Key()),
-			)
-		})
+		sortLocationRecords(bestRecs)
 		matchedLiveTarget := map[string]bool{}
-
 		for _, saved := range bestRecs {
 			if len(saved.Panes) == 0 {
 				continue
 			}
-			liveTarget, hasLiveTarget := matchLiveTarget(saved, liveTargets, matchedLiveTarget)
-			if hasLiveTarget {
-				if !matchesScope(liveTarget.Location, liveTarget.WindowIndex) {
+			if liveTarget, hasLiveTarget := matchLiveTarget(saved, liveTargets, matchedLiveTarget); hasLiveTarget {
+				if !scopeFilter.matches(liveTarget.Location, liveTarget.WindowIndex) {
 					continue
 				}
 				matchedLiveTarget[liveTarget.Key()] = true
-				tier1Targets[liveTarget.Key()] = true
-				targetPanes := panesByTarget[liveTarget.Key()]
-				deadTargetPanes := deadPanesByTarget[liveTarget.Key()]
-
-				type pendingPane struct {
-					pr       mux.PaneRecord
-					sess     session.Session
-					isRem    bool
-					hostCfg  config.Host
-					title    string
-					dir      string
-					yolo     bool
-					subagent bool
-					parent   string
-				}
-				var unmatched []pendingPane
-
-				for _, pr := range saved.Panes {
-					if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
-						continue
-					}
-					if len(selectedFilter) > 0 && !selectedFilter[pr.SessionID] && strings.Contains(pr.SessionID, "/") {
-						if !liveKeys[pr.SessionID] {
-							for _, dp := range deadTargetPanes {
-								if dp.PaneIndex == pr.PaneIndex && !claimedPanes[dp.Target()] && !confirmedPaneIDs[dp.ID] {
-									claimedPanes[dp.Target()] = true
-									break
-								}
-							}
-						}
-						continue
-					}
-					sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Cwd, pr.Yolo)
-					if skipReason != "" {
-						if skipReason != "already live" && skipReason != "already scheduled" {
-							plan.Skipped = append(plan.Skipped, RestoreSkipped{
-								SessionID: pr.SessionID,
-								Harness:   cmp.Or(sess.Harness, pr.Harness),
-								Title:     title,
-								Target:    toTargetLocation(liveTarget.Location),
-								Reason:    skipReason,
-							})
-						}
-						continue
-					}
-					useYolo := pr.Yolo && preserveYolo
-					var hostName, remoteEndpoint string
-					if isRem {
-						hostName, _, _ = strings.Cut(pr.SessionID, "/")
-						remoteEndpoint = remoteEndpointFingerprint(hostCfg)
-					}
-					deadIdx := -1
-					for i, dp := range deadTargetPanes {
-						if dp.PaneIndex == pr.PaneIndex {
-							deadIdx = i
-							break
-						}
-					}
-					if deadIdx >= 0 {
-						dp := deadTargetPanes[deadIdx]
-						pKey := dp.Target()
-						if !claimedPanes[pKey] {
-							claimedPanes[pKey] = true
-							claimedSessions[pr.SessionID] = true
-							plan.Restorable = append(plan.Restorable, RestoreEntry{
-								SessionID:      pr.SessionID,
-								Harness:        cmp.Or(sess.Harness, pr.Harness),
-								Title:          title,
-								Dir:            dir,
-								Host:           hostName,
-								RemoteEndpoint: remoteEndpoint,
-								Yolo:           useYolo,
-								Subagent:       isSub,
-								Parent:         parentID,
-								Action:         RestoreInPlace,
-								Confidence:     RestoreExact,
-								Reason:         "exact pane match",
-								Target:         toTargetLocation(liveTarget.Location),
-								PaneID:         dp.ID,
-								PaneIndex:      dp.PaneIndex,
-								PanePID:        dp.PID,
-								SavedLocation:  toTargetLocation(saved.Location),
-								PriorInstance:  saved.Instance,
-							})
-							continue
-						}
-					}
-					liveIdx := -1
-					for i, lp := range targetPanes {
-						if lp.PaneIndex == pr.PaneIndex {
-							liveIdx = i
-							break
-						}
-					}
-					if liveIdx >= 0 {
-						lp := targetPanes[liveIdx]
-						if !lp.Shell() && !paneOccupiedByRestoredSibling(lp, pr.SessionID, saved, inv, paneSessionsByLocator, harnessNames, harnessByName, sessionByKey, hostByName) {
-							reason := fmt.Sprintf("pane busy (running %s)", cmp.Or(lp.Cmd, "process"))
-							plan.Skipped = append(plan.Skipped, RestoreSkipped{
-								SessionID: pr.SessionID,
-								Harness:   cmp.Or(sess.Harness, pr.Harness),
-								Title:     title,
-								Target:    toTargetLocation(liveTarget.Location),
-								PaneID:    lp.ID,
-								Reason:    reason,
-							})
-							continue
-						}
-					}
-					unmatched = append(unmatched, pendingPane{pr: pr, sess: sess, isRem: isRem, hostCfg: hostCfg, title: title, dir: dir, yolo: useYolo, subagent: isSub, parent: parentID})
-				}
-
-				for _, up := range unmatched {
-					if claimedSessions[up.pr.SessionID] {
-						continue
-					}
-					var hostName, remoteEndpoint string
-					if up.isRem {
-						hostName, _, _ = strings.Cut(up.pr.SessionID, "/")
-						remoteEndpoint = remoteEndpointFingerprint(up.hostCfg)
-					}
-					wantDir := cmp.Or(up.pr.Cwd, up.dir)
-					var matchedPane mux.Pane
-					foundPane := false
-					conf, hasConf := confirmedBySession[up.pr.SessionID]
-					wantSplit := hasConf && conf.Action == RestoreSplitTarget &&
-						conf.Target.SessionID == liveTarget.SessionID && conf.Target.WindowID == liveTarget.WindowID
-					if !wantSplit {
-						if hasConf && conf.Action == RestoreInPlace && conf.PaneID != "" &&
-							conf.Target.SessionID == liveTarget.SessionID && conf.Target.WindowID == liveTarget.WindowID {
-							for _, dp := range deadTargetPanes {
-								pKey := dp.Target()
-								if !claimedPanes[pKey] && dp.ID == conf.PaneID {
-									matchedPane = dp
-									foundPane = true
-									break
-								}
-							}
-						}
-						if !foundPane && wantDir != "" {
-							for _, dp := range deadTargetPanes {
-								pKey := dp.Target()
-								if !claimedPanes[pKey] && sameCleanPath(dp.Cwd, wantDir) {
-									matchedPane = dp
-									foundPane = true
-									break
-								}
-							}
-						}
-						if !foundPane {
-							for _, dp := range deadTargetPanes {
-								pKey := dp.Target()
-								if !claimedPanes[pKey] {
-									matchedPane = dp
-									foundPane = true
-									break
-								}
-							}
-						}
-					}
-					if foundPane {
-						pKey := matchedPane.Target()
-						claimedPanes[pKey] = true
-						claimedSessions[up.pr.SessionID] = true
-						plan.Restorable = append(plan.Restorable, RestoreEntry{
-							SessionID:      up.pr.SessionID,
-							Harness:        cmp.Or(up.sess.Harness, up.pr.Harness),
-							Title:          up.title,
-							Dir:            up.dir,
-							Host:           hostName,
-							RemoteEndpoint: remoteEndpoint,
-							Yolo:           up.yolo,
-							Subagent:       up.subagent,
-							Parent:         up.parent,
-							Action:         RestoreInPlace,
-							Confidence:     RestoreExact,
-							Reason:         "matched dead pane in target",
-							Target:         toTargetLocation(liveTarget.Location),
-							PaneID:         matchedPane.ID,
-							PaneIndex:      matchedPane.PaneIndex,
-							PanePID:        matchedPane.PID,
-							SavedLocation:  toTargetLocation(saved.Location),
-							PriorInstance:  saved.Instance,
-						})
-					} else if createMissing && mux.CanRestoreSplit(m, liveTarget.Location) {
-						claimedSessions[up.pr.SessionID] = true
-						plan.Restorable = append(plan.Restorable, RestoreEntry{
-							SessionID:      up.pr.SessionID,
-							Harness:        cmp.Or(up.sess.Harness, up.pr.Harness),
-							Title:          up.title,
-							Dir:            up.dir,
-							Host:           hostName,
-							RemoteEndpoint: remoteEndpoint,
-							Yolo:           up.yolo,
-							Subagent:       up.subagent,
-							Parent:         up.parent,
-							Action:         RestoreSplitTarget,
-							Confidence:     RestoreExact,
-							Reason:         "split pane in target",
-							Target:         toTargetLocation(liveTarget.Location),
-							PaneIndex:      up.pr.PaneIndex,
-							SavedLocation:  toTargetLocation(saved.Location),
-							PriorInstance:  saved.Instance,
-						})
-					} else {
-						reason := "no dead pane available in target; preserving live panes"
-						if createMissing {
-							reason = "multiplexer does not support splitting live Targets for restore"
-						}
-						plan.Skipped = append(plan.Skipped, RestoreSkipped{
-							SessionID: up.pr.SessionID,
-							Harness:   cmp.Or(up.sess.Harness, up.pr.Harness),
-							Title:     up.title,
-							Target:    toTargetLocation(liveTarget.Location),
-							Reason:    reason,
-						})
-					}
-				}
+				planner.tier1Targets[liveTarget.Key()] = true
+				planner.planTier1LiveTarget(saved, liveTarget, seenCurrent)
 				continue
 			}
-
 			// Saved Target did NOT come back in the live mux (e.g. without tmux-resurrect
 			// or a window wasn't saved). Recreate it when CreateMissing is enabled.
-			if !matchesScope(saved.Location, saved.WindowIndex) {
+			if !scopeFilter.matches(saved.Location, saved.WindowIndex) {
 				continue
 			}
-			for _, pr := range saved.Panes {
-				if seenCurrent[pr.SessionID] && !liveKeys[pr.SessionID] {
-					continue
-				}
-				if len(selectedFilter) > 0 && !selectedFilter[pr.SessionID] && strings.Contains(pr.SessionID, "/") {
-					continue
-				}
-				sess, _, isRem, hostCfg, title, dir, isSub, parentID, skipReason := validateCandidate(pr.SessionID, pr.Harness, pr.Endpoint, pr.Cwd, pr.Yolo)
-				if skipReason != "" {
-					if skipReason != "already live" && skipReason != "already scheduled" {
-						plan.Skipped = append(plan.Skipped, RestoreSkipped{
-							SessionID: pr.SessionID,
-							Harness:   cmp.Or(sess.Harness, pr.Harness),
-							Title:     title,
-							Target:    toTargetLocation(saved.Location),
-							Reason:    skipReason,
-						})
-					}
-					continue
-				}
-				if !createMissing {
-					plan.Skipped = append(plan.Skipped, RestoreSkipped{
-						SessionID: pr.SessionID,
-						Harness:   cmp.Or(sess.Harness, pr.Harness),
-						Title:     title,
-						Target:    toTargetLocation(saved.Location),
-						Reason:    "target not present in mux",
-					})
-					continue
-				}
-				var hostName, remoteEndpoint string
-				if isRem {
-					hostName, _, _ = strings.Cut(pr.SessionID, "/")
-					remoteEndpoint = remoteEndpointFingerprint(hostCfg)
-				}
-				claimedSessions[pr.SessionID] = true
-				plan.Restorable = append(plan.Restorable, RestoreEntry{
-					SessionID:      pr.SessionID,
-					Harness:        cmp.Or(sess.Harness, pr.Harness),
-					Title:          title,
-					Dir:            dir,
-					Host:           hostName,
-					RemoteEndpoint: remoteEndpoint,
-					Yolo:           pr.Yolo && preserveYolo,
-					Subagent:       isSub,
-					Parent:         parentID,
-					Action:         RestoreNewWindow,
-					Confidence:     RestoreExact,
-					Reason:         "recreate missing target",
-					Target:         toTargetLocation(saved.Location),
-					PaneIndex:      pr.PaneIndex,
-					SavedLocation:  toTargetLocation(saved.Location),
-					PriorInstance:  saved.Instance,
-				})
-			}
+			planner.planTier1MissingTarget(owner, saved, seenCurrent)
 		}
 
 		// --- Tier 2: Best-effort inference (scrollback + legacy Latest) ---
-		if !includeInfer {
-			continue
-		}
-		var inferPanes []mux.Pane
-		for _, lt := range liveTargets {
-			if !matchesScope(lt.Location, lt.WindowIndex) {
-				continue
-			}
-			for _, dp := range deadPanesByTarget[lt.Key()] {
-				pKey := dp.Target()
-				if !claimedPanes[pKey] {
-					inferPanes = append(inferPanes, dp)
-				}
-			}
-			if createMissing && mux.CanRestoreSplit(m, lt.Location) {
-				for _, lp := range panesByTarget[lt.Key()] {
-					pKey := lp.Target()
-					if lp.Shell() && lp.SessionID == "" && lp.Agent == "" && !claimedPanes[pKey] {
-						inferPanes = append(inferPanes, lp)
-					}
-				}
-			}
-		}
-		if len(inferPanes) == 0 {
-			continue
-		}
-
-		scrollbacks := readPaneScrollbacks(m, inferPanes)
-		allPriorRecs := flattenPriorRecords(priorInstances)
-
-		makeInferEntry := func(lp mux.Pane, matchedID, hName, title, dir, reason string, isSub bool, parentID string) RestoreEntry {
-			entry := RestoreEntry{
-				SessionID:  matchedID,
-				Harness:    hName,
-				Title:      title,
-				Dir:        dir,
-				Subagent:   isSub,
-				Parent:     parentID,
-				Confidence: RestoreInferred,
-				Reason:     reason,
-				Target:     toTargetLocation(lp.Location),
-				PaneIndex:  lp.PaneIndex,
-			}
-			if lp.Dead {
-				entry.Action = RestoreInPlace
-				entry.PaneID = lp.ID
-				entry.PanePID = lp.PID
-			} else {
-				entry.Action = RestoreSplitTarget
-				entry.SavedLocation = toTargetLocation(lp.Location)
-			}
-			return entry
-		}
-
-		inferMatchesConfirmed := func(matchedID string, lp mux.Pane) bool {
-			conf, hasConf := confirmedBySession[matchedID]
-			if !hasConf {
-				return true
-			}
-			if conf.Action == RestoreInPlace {
-				return lp.Dead && (conf.PaneID == "" || conf.PaneID == lp.ID)
-			}
-			if conf.Action == RestoreSplitTarget {
-				return !lp.Dead && conf.Target.SessionID == lp.Location.SessionID && conf.Target.WindowID == lp.Location.WindowID
-			}
-			return true
-		}
-
-		for _, lp := range inferPanes {
-			pKey := lp.Target()
-			if claimedPanes[pKey] {
-				continue
-			}
-			if sb := scrollbacks[pKey]; sb != "" {
-				matchedID, reason, stopFallback := matchSessionFromScrollback(sb, lp.Cwd, sessionByKey)
-				if matchedID != "" {
-					if seenCurrent[matchedID] && !liveKeys[matchedID] {
-						continue
-					}
-					if !inferMatchesConfirmed(matchedID, lp) {
-						continue
-					}
-					sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", lp.Cwd, false)
-					if skipReason == "" {
-						claimedPanes[pKey] = true
-						claimedSessions[matchedID] = true
-						plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, reason, isSub, parentID))
-					} else if skipReason != "already live" && skipReason != "already scheduled" {
-						plan.Skipped = append(plan.Skipped, RestoreSkipped{
-							SessionID: matchedID,
-							Harness:   sess.Harness,
-							Title:     title,
-							Target:    toTargetLocation(lp.Location),
-							PaneID:    lp.ID,
-							Reason:    skipReason,
-						})
-					}
-					continue
-				}
-				if stopFallback {
-					continue
-				}
-			}
-
-			if tier1Targets[lp.Location.Key()] || lp.Cwd == "" {
-				continue
-			}
-			if matchedID, skipMsg := matchLegacyLatestForPane(lp, allPriorRecs, sessionByKey, liveKeys, claimedSessions, seenCurrent); matchedID != "" {
-				if !inferMatchesConfirmed(matchedID, lp) {
-					continue
-				}
-				sess, _, _, _, title, dir, isSub, parentID, skipReason := validateCandidate(matchedID, "", "", lp.Cwd, false)
-				if skipReason == "" {
-					claimedPanes[pKey] = true
-					claimedSessions[matchedID] = true
-					plan.Restorable = append(plan.Restorable, makeInferEntry(lp, matchedID, sess.Harness, title, dir, "last session in target matching directory", isSub, parentID))
-				} else if skipReason != "already live" && skipReason != "already scheduled" {
-					plan.Skipped = append(plan.Skipped, RestoreSkipped{
-						SessionID: matchedID,
-						Harness:   sess.Harness,
-						Title:     title,
-						Target:    toTargetLocation(lp.Location),
-						PaneID:    lp.ID,
-						Reason:    skipReason,
-					})
-				}
-			} else if skipMsg != "" {
-				plan.Skipped = append(plan.Skipped, RestoreSkipped{
-					Target: toTargetLocation(lp.Location),
-					PaneID: lp.ID,
-					Reason: skipMsg,
-				})
-			}
+		if planner.includeInfer {
+			planner.planTier2Inference(liveTargets, priorInstances, seenCurrent)
 		}
 	}
 
@@ -1309,11 +1320,128 @@ func (s *Service) PlanRestoreFrom(
 	return plan, nil
 }
 
+func (s *Service) verifyRestoreEntryBeforeExec(
+	ctx context.Context,
+	cfg config.Config,
+	opts RestoreOptions,
+	includeSubagents bool,
+	entry RestoreEntry,
+	harnessByName map[string]config.Harness,
+	hostByName map[string]config.Host,
+) (map[string]session.Session, string) {
+	if entry.Host != "" {
+		peerSessions, verified := s.ensureRemotePeerHostForRestore(ctx, cfg, hostByName, entry.Host, !opts.SkipRemoteRefresh)
+		if !verified {
+			return nil, "remote host unavailable; cannot verify subagent status"
+		}
+		var remSess session.Session
+		foundRem := false
+		for _, ps := range peerSessions {
+			if ps.LivePane == "" && ps.Host != "" && session.Key(ps) == entry.SessionID {
+				remSess = ps
+				foundRem = true
+				break
+			}
+		}
+		if !foundRem {
+			return nil, "remote session not found on host"
+		}
+		if remSess.Archived {
+			return nil, "session is archived"
+		}
+		if remSess.Subagent != entry.Subagent || (remSess.Subagent && !includeSubagents) {
+			return nil, "session classification changed before restore"
+		}
+		if rErr := remoteSessionResumeSupported(cfg, harnessByName, remSess); rErr != nil {
+			return nil, rErr.Error()
+		}
+		return nil, ""
+	}
+	sessions := s.indexFn(cfg)
+	allLocal := make(map[string]session.Session, len(sessions))
+	sessionByKey := make(map[string]session.Session, len(sessions))
+	for _, sess := range sessions {
+		if sess.Host == "" && sess.LivePane == "" {
+			k := session.Key(sess)
+			allLocal[k] = sess
+			if includeSubagents || !sess.Subagent {
+				sessionByKey[k] = sess
+			}
+		}
+	}
+	curSess, ok := allLocal[entry.SessionID]
+	if !ok || curSess.Subagent != entry.Subagent || (curSess.Subagent && !includeSubagents) {
+		return nil, "session classification changed before restore"
+	}
+	if curSess.Archived {
+		return nil, "session is archived"
+	}
+	if curSess.Dir != "" && !config.DirExists(curSess.Dir) {
+		return nil, fmt.Sprintf("directory does not exist: %s", curSess.Dir)
+	}
+	if rErr := remoteSessionResumeSupported(cfg, harnessByName, curSess); rErr != nil {
+		return nil, rErr.Error()
+	}
+	return sessionByKey, ""
+}
+
+func (s *Service) execRestoreEntryPlacement(m mux.Multiplexer, entry RestoreEntry, placement mux.AgentPlacement) error {
+	switch entry.Action {
+	case RestoreInPlace:
+		pr, ok := m.(mux.PaneRestorer)
+		if !ok {
+			return errors.New("Client does not support in-place pane restore")
+		}
+		return pr.RestorePane(entry.Target.ToMux(), entry.PaneID, entry.PanePID, placement)
+	case RestoreSplitTarget:
+		if sr, ok := m.(mux.SplitRestorer); ok {
+			unlock := s.lockSession(entry.SessionID)
+			defer unlock()
+			return sr.RestoreSplit(entry.Target.ToMux(), placement)
+		}
+		if mux.CanRestoreSplit(m, entry.Target.ToMux()) {
+			unlock := s.lockSession(entry.SessionID)
+			defer unlock()
+			return mux.RestoreSplitWithAgentPlacer(m, entry.Target.ToMux(), placement)
+		}
+		return errors.New("Client does not support splitting live Locations for restore")
+	case RestoreNewWindow:
+		wr, ok := m.(mux.WindowRestorer)
+		if !ok {
+			return errors.New("Client does not support Location restoration")
+		}
+		dst := entry.SavedLocation.ToMux()
+		if !dst.IsTarget() {
+			dst = entry.Target.ToMux()
+		}
+		if dst.Window != "" {
+			placement.Title = dst.Window
+		}
+		return wr.RestoreWindow(dst, placement, false)
+	default:
+		return fmt.Errorf("unsupported restore action %q", entry.Action)
+	}
+}
+
 // Restore executes the restore plan, replacing matched idle shell panes in place
 // and recreating any missing Targets when enabled.
 func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, err
+	}
+	caps, hasCaps := CapabilitiesFromContext(ctx)
+	if hasCaps {
+		if !caps.Has(ScopeSessionLifecycle) {
+			return RestoreResult{}, fmt.Errorf("%w: restore requires %s scope", ErrForbidden, ScopeSessionLifecycle)
+		}
+		if !caps.Has(ScopeRemoteWrite) {
+			if (opts.IncludeRemote != nil && *opts.IncludeRemote) || (strings.TrimSpace(opts.Host) != "" && !strings.EqualFold(strings.TrimSpace(opts.Host), "local")) {
+				return RestoreResult{}, fmt.Errorf("%w: restoring remote sessions requires %s scope", ErrForbidden, ScopeRemoteWrite)
+			}
+		}
+		if !caps.Has(ScopeLocationWrite) && opts.CreateMissing != nil && *opts.CreateMissing {
+			return RestoreResult{}, fmt.Errorf("%w: creating missing Locations requires %s scope", ErrForbidden, ScopeLocationWrite)
+		}
 	}
 	plan, err := s.PlanRestore(ctx, opts)
 	if err != nil {
@@ -1338,28 +1466,10 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 	if m == nil || !m.Active() {
 		m = mux.EnsureForLaunch(m, cfg)
 		if m == nil {
-			return res, fmt.Errorf("%w: no multiplexer available", ErrInvalidInput)
+			return res, fmt.Errorf("%w: no Client available", ErrInvalidInput)
 		}
 	}
 	includeSubagents := optBool(opts.IncludeSubagents, false)
-	loadLocalMaps := func(curCfg config.Config) (map[string]session.Session, map[string]session.Session) {
-		sessions := s.indexFn(curCfg)
-		allLocal := make(map[string]session.Session, len(sessions))
-		byKey := make(map[string]session.Session, len(sessions))
-		for _, sess := range sessions {
-			if sess.Host == "" && sess.LivePane == "" {
-				k := session.Key(sess)
-				allLocal[k] = sess
-				if includeSubagents || !sess.Subagent {
-					byKey[k] = sess
-				}
-			}
-		}
-		return allLocal, byKey
-	}
-	var allLocalSessions, sessionByKey map[string]session.Session
-	var harnessByName map[string]config.Harness
-	var hostByName map[string]config.Host
 
 	var inv *mux.Inventory
 	scope := plan.scope
@@ -1370,10 +1480,10 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			return res, iErr
 		}
 		if scope != "" && got.Scope != "" && got.Scope != scope {
-			return res, fmt.Errorf("%w: multiplexer scope changed from %q to %q", ErrInvalidInput, scope, got.Scope)
+			return res, fmt.Errorf("%w: Client scope changed from %q to %q", ErrInvalidInput, scope, got.Scope)
 		}
 		if plan.scopeSig != "" && got.ScopeSignature() != "" && got.ScopeSignature() != plan.scopeSig {
-			return res, fmt.Errorf("%w: multiplexer member scope changed before restore", ErrInvalidInput)
+			return res, fmt.Errorf("%w: Client member scope changed before restore", ErrInvalidInput)
 		}
 		inv = &got
 		if scope == "" {
@@ -1391,19 +1501,35 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 		stagger = time.Duration(opts.StaggerMS) * time.Millisecond
 	}
 
+	recordOutcome := func(entry RestoreEntry, status, errMsg string) {
+		switch status {
+		case "restored":
+			res.Restored++
+		case "skipped":
+			res.Skipped++
+		case "error":
+			res.Failed++
+		}
+		res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: status, Error: errMsg})
+	}
+
 	var entries []RestoreEntry
 	for _, e := range plan.Restorable {
-		if len(selectedSet) > 0 && !selectedSet[e.SessionID] {
-			res.Skipped++
-			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: e, Status: "skipped"})
-			continue
-		}
-		if opts.Confirmed != nil && !matchesRestoreConfirmation(opts.Confirmed, e) {
-			res.Skipped++
-			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: e, Status: "skipped"})
+		if len(selectedSet) > 0 && !selectedSet[e.SessionID] || opts.Confirmed != nil && !matchesRestoreConfirmation(opts.Confirmed, e) {
+			recordOutcome(e, "skipped", "")
 			continue
 		}
 		entries = append(entries, e)
+	}
+	if hasCaps {
+		for _, e := range entries {
+			if (e.Host != "" || strings.Contains(e.SessionID, "/")) && !caps.Has(ScopeRemoteWrite) {
+				return res, fmt.Errorf("%w: restoring remote session %s requires %s scope", ErrForbidden, e.SessionID, ScopeRemoteWrite)
+			}
+			if e.Action == RestoreNewWindow && !caps.Has(ScopeLocationWrite) {
+				return res, fmt.Errorf("%w: creating missing Location for %s requires %s scope", ErrForbidden, e.SessionID, ScopeLocationWrite)
+			}
+		}
 	}
 
 	for i, entry := range entries {
@@ -1415,95 +1541,28 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			return res, cfgErr
 		}
 		cfg = curCfg
-		harnessByName = make(map[string]config.Harness, len(cfg.Harnesses))
-		for _, h := range cfg.Harnesses {
-			harnessByName[h.Name] = h
+		harnessByName, hostByName := buildHarnessAndHostMaps(cfg)
+		sessionByKey, errMsg := s.verifyRestoreEntryBeforeExec(ctx, cfg, opts, includeSubagents, entry, harnessByName, hostByName)
+		if errMsg != "" {
+			recordOutcome(entry, "error", errMsg)
+			continue
 		}
-		hostByName = map[string]config.Host{}
-		for _, h := range hostreg.Merge(cfg.Hosts) {
-			hostByName[h.Name] = h
-		}
-		if entry.Host != "" {
-			peerSessions, verified := s.ensureRemotePeerHostForRestore(ctx, cfg, hostByName, entry.Host, !opts.SkipRemoteRefresh)
-			if !verified {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "remote host unavailable; cannot verify subagent status"})
-				continue
-			}
-			var remSess session.Session
-			foundRem := false
-			for _, ps := range peerSessions {
-				if ps.LivePane == "" && ps.Host != "" && session.Key(ps) == entry.SessionID {
-					remSess = ps
-					foundRem = true
-					break
-				}
-			}
-			if !foundRem {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "remote session not found on host"})
-				continue
-			}
-			if remSess.Archived {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session is archived"})
-				continue
-			}
-			if remSess.Subagent != entry.Subagent || (remSess.Subagent && !includeSubagents) {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session classification changed before restore"})
-				continue
-			}
-			if rErr := remoteSessionResumeSupported(cfg, harnessByName, remSess); rErr != nil {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: rErr.Error()})
-				continue
-			}
-		} else {
-			allLocalSessions, sessionByKey = loadLocalMaps(cfg)
-			curSess, ok := allLocalSessions[entry.SessionID]
-			if !ok || curSess.Subagent != entry.Subagent || (curSess.Subagent && !includeSubagents) {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session classification changed before restore"})
-				continue
-			}
-			if curSess.Archived {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: "session is archived"})
-				continue
-			}
-			if curSess.Dir != "" && !config.DirExists(curSess.Dir) {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: fmt.Sprintf("directory does not exist: %s", curSess.Dir)})
-				continue
-			}
-			if rErr := remoteSessionResumeSupported(cfg, harnessByName, curSess); rErr != nil {
-				res.Failed++
-				res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: rErr.Error()})
-				continue
-			}
-		}
-		cmd, dir, endpoint, buildErr := buildRestoreEntryCommand(cfg, harnessByName, hostByName, sessionByKey, entry)
+		cmd, dir, endpoint, buildErr := buildRestoreEntryCommand(ctx, cfg, harnessByName, hostByName, sessionByKey, entry)
 		if buildErr != nil {
-			res.Failed++
-			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: buildErr.Error()})
+			recordOutcome(entry, "error", buildErr.Error())
 			continue
 		}
 
-		title := entry.Title
-		if title == "" {
-			title = entry.Target.Window
-		}
 		placement := mux.AgentPlacement{
 			Agent:    entry.SessionID,
 			Dir:      dir,
-			Title:    title,
+			Title:    cmp.Or(entry.Title, entry.Target.Window),
 			Command:  cmd,
 			Harness:  entry.Harness,
 			Endpoint: endpoint,
 			Yolo:     entry.Yolo,
 		}
-		if entry.Host == "" && !strings.Contains(entry.SessionID, "/") && (entry.Harness == "codex" || mux.IsCodexHarnessName(entry.Harness)) {
+		if entry.Host == "" && !strings.Contains(entry.SessionID, "/") && (entry.Harness == "codex" || mux.IsCodexHarnessName(entry.Harness, cfg.Harnesses)) {
 			wantID, fallbackCwd := entry.SessionID, dir
 			placement.VerifyScreen = func(text, cwd string) bool {
 				return adopt.VerifyCodexScreenText(text, cmp.Or(cwd, fallbackCwd), wantID)
@@ -1515,58 +1574,17 @@ func (s *Service) Restore(ctx context.Context, opts RestoreOptions) (RestoreResu
 			}
 		}
 
-		var execErr error
-		switch entry.Action {
-		case RestoreInPlace:
-			pr, ok := m.(mux.PaneRestorer)
-			if !ok {
-				execErr = errors.New("multiplexer does not support in-place pane restore")
-			} else {
-				execErr = pr.RestorePane(entry.Target.ToMux(), entry.PaneID, entry.PanePID, placement)
-			}
-		case RestoreSplitTarget:
-			if sr, ok := m.(mux.SplitRestorer); ok {
-				unlock := s.lockSession(entry.SessionID)
-				execErr = sr.RestoreSplit(entry.Target.ToMux(), placement)
-				unlock()
-			} else if mux.CanRestoreSplit(m, entry.Target.ToMux()) {
-				unlock := s.lockSession(entry.SessionID)
-				execErr = mux.RestoreSplitWithAgentPlacer(m, entry.Target.ToMux(), placement)
-				unlock()
-			} else {
-				execErr = errors.New("multiplexer does not support splitting live Targets for restore")
-			}
-		case RestoreNewWindow:
-			wr, ok := m.(mux.WindowRestorer)
-			if !ok {
-				execErr = errors.New("multiplexer does not support Target restoration")
-			} else {
-				dst := entry.SavedLocation.ToMux()
-				if !dst.IsTarget() {
-					dst = entry.Target.ToMux()
-				}
-				if dst.Window != "" {
-					placement.Title = dst.Window
-				}
-				execErr = wr.RestoreWindow(dst, placement, false)
-			}
-		default:
-			execErr = fmt.Errorf("unsupported restore action %q", entry.Action)
-		}
-
+		execErr := s.execRestoreEntryPlacement(m, entry, placement)
 		if errors.Is(execErr, mux.ErrAlreadyLive) {
-			res.Skipped++
-			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "skipped", Error: "already live"})
+			recordOutcome(entry, "skipped", "already live")
 			continue
 		}
 		if execErr != nil {
-			res.Failed++
-			res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "error", Error: execErr.Error()})
+			recordOutcome(entry, "error", execErr.Error())
 			continue
 		}
 		s.markRecentlyOpened(entry.SessionID)
-		res.Restored++
-		res.Outcomes = append(res.Outcomes, RestoreOutcome{Entry: entry, Status: "restored"})
+		recordOutcome(entry, "restored", "")
 		if entry.PriorInstance != "" && scope != "" {
 			savedKey := ""
 			if savedLoc := entry.SavedLocation.ToMux(); savedLoc.IsTarget() {
@@ -1705,6 +1723,7 @@ func clearPriorPaneRecords(inv *mux.Inventory, onlySessions map[string]bool, cle
 }
 
 func buildRestoreEntryCommand(
+	ctx context.Context,
 	cfg config.Config,
 	harnessByName map[string]config.Harness,
 	hostByName map[string]config.Host,
@@ -1723,43 +1742,22 @@ func buildRestoreEntryCommand(
 		if entry.RemoteEndpoint != "" && remoteEndpointFingerprint(hc) != entry.RemoteEndpoint {
 			return "", "", "", fmt.Errorf("%w: remote host %q endpoint changed before restore", ErrNotFound, hostName)
 		}
-		dir := ""
-		if mux.HostTransportUsesRelativePaths(hc) {
-			wd, wdErr := os.Getwd()
-			if wdErr != nil || wd == "" {
-				return "", "", "", fmt.Errorf("resolve working directory for remote host %q: %w", hostName, wdErr)
-			}
-			dir = wd
-		}
-		fields, endpoint, ok := mux.ResolveHostTransport(hc, dir)
-		if !ok {
-			if _, _, tErr := hc.TransportFields(true); tErr != nil {
-				return "", "", "", tErr
-			}
-			return "", "", "", fmt.Errorf("invalid transport for remote host %q", hostName)
-		}
 		attachArgs := []string{"attach", remoteID}
 		if entry.Yolo {
 			attachArgs = append(attachArgs, "--yolo")
 		}
-		argv := append(slices.Clone(fields), hc.AXWords(attachArgs...)...)
-		return renderExecArgv(argv), dir, endpoint, nil
+		return peerAttachExecCommand(hc, attachArgs...)
 	}
 	sess, ok := sessionByKey[entry.SessionID]
 	if !ok {
 		return "", "", "", fmt.Errorf("%w: session %s", ErrNotFound, entry.SessionID)
 	}
 	hName := cmp.Or(sess.Harness, entry.Harness)
-	h, ok := harnessByName[hName]
-	if !ok {
-		if looked, found := harness.LookupConfig(cfg.Harnesses, hName); found {
-			h, ok = looked, true
-		}
-	}
+	h, ok := lookupHarnessByMap(cfg, harnessByName, hName)
 	if !ok {
 		return "", "", "", fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
 	}
-	cmd, dir, err = buildResumeCommandWithModel(cfg, h, sess, "", entry.Yolo, "")
+	cmd, dir, err = buildResumeCommand(ctx, cfg, h, sess, "", entry.Yolo, "")
 	return cmd, dir, "", err
 }
 
@@ -1822,24 +1820,24 @@ func selectBestPriorInstance(byInstance map[string][]mux.LocationRecord) (string
 			}
 			return 1
 		}
-		if !a.maxSeen.Equal(b.maxSeen) {
-			if a.maxSeen.After(b.maxSeen) {
-				return -1
-			}
-			return 1
-		}
-		if a.startTime != b.startTime {
-			if a.startTime > b.startTime {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(b.inst, a.inst)
+		return cmp.Or(
+			b.maxSeen.Compare(a.maxSeen),
+			cmp.Compare(b.startTime, a.startTime),
+			strings.Compare(b.inst, a.inst),
+		)
 	})
 	return cands[0].inst, cands[0].recs
 }
 
 func matchLiveTarget(saved mux.LocationRecord, liveTargets []mux.LocationRecord, used map[string]bool) (mux.LocationRecord, bool) {
+	if strings.HasPrefix(saved.Instance, "rex:") {
+		for _, lt := range liveTargets {
+			if !used[lt.Key()] && lt.SessionID == saved.SessionID && lt.WindowID == saved.WindowID {
+				return lt, true
+			}
+		}
+		return mux.LocationRecord{}, false
+	}
 	// 1. Exact (Session, Window) match; disambiguate duplicate names by WindowIndex.
 	var nameMatches []mux.LocationRecord
 	for _, lt := range liveTargets {
@@ -1900,6 +1898,16 @@ func parseTargetFilter(raw string) (sess, win string) {
 	if s, w, ok := strings.Cut(raw, " / "); ok {
 		return strings.TrimSpace(s), strings.TrimSpace(w)
 	}
+	native := strings.TrimPrefix(raw, "rex::")
+	if strings.HasPrefix(native, "window:") {
+		return "", native
+	}
+	if strings.HasPrefix(native, "session:") {
+		if s, w, ok := strings.Cut(native, "/"); ok {
+			return s, w
+		}
+		return native, ""
+	}
 	if s, w, ok := strings.Cut(raw, ":"); ok {
 		return strings.TrimSpace(s), strings.TrimSpace(w)
 	}
@@ -1950,7 +1958,6 @@ var (
 	scrollbackCodexModelSegRe      = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))?$`)
 	scrollbackCodexPathSegRe       = regexp.MustCompile(`^(?:~(?:/|$)|/|[A-Z]:\\).*$`)
 	scrollbackCodexCtxSegRe        = regexp.MustCompile(`(?i)^[0-9]{1,3}% (?:left|used)$`)
-	scrollbackCodexBadgeRe         = regexp.MustCompile(`(?i)^(?:⚠\s*[0-9]+\s+warnings?(?:\s+·\s+.*)?|[0-9]{1,3}%\s+(?:left|used))$`)
 	scrollbackAttachedHostPromptRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]{0,63}$`)
 	scrollbackCodexLineRe          = regexp.MustCompile(`(?i)^(?:gpt-[a-z0-9][a-z0-9._-]*|codex-[a-z0-9][a-z0-9._-]*|o[1-9][a-z0-9._-]*)(?: (?:default|none|minimal|low|medium|high|xhigh))? · (?:~|/|[A-Z]:\\)[^\n]*`)
 )
@@ -1965,26 +1972,25 @@ func isCodexControlsLine(s string) bool {
 	return controls == "? for shortcuts" || controls == "← for agents · ? for shortcuts"
 }
 
-func hasCodexChromeAt(lines []string, idx int) bool {
-	for p := idx - 1; p >= max(0, idx-3); p-- {
-		t := strings.TrimSpace(lines[p])
-		if t == "" {
-			continue
+func nearestNonEmptyLine(lines []string, idx, step, maxSteps int) string {
+	for n := 1; n <= maxSteps; n++ {
+		pos := idx + n*step
+		if pos < 0 || pos >= len(lines) {
+			break
 		}
-		if isCodexRuleLine(t) {
-			return true
+		if t := strings.TrimSpace(lines[pos]); t != "" {
+			return t
 		}
-		break
 	}
-	for n := idx + 1; n < min(len(lines), idx+3); n++ {
-		t := strings.TrimSpace(lines[n])
-		if t == "" {
-			continue
-		}
-		if isCodexControlsLine(t) {
-			return true
-		}
-		break
+	return ""
+}
+
+func hasCodexChromeAt(lines []string, idx int) bool {
+	if prev := nearestNonEmptyLine(lines, idx, -1, 3); prev != "" && isCodexRuleLine(prev) {
+		return true
+	}
+	if next := nearestNonEmptyLine(lines, idx, 1, 2); next != "" && isCodexControlsLine(next) {
+		return true
 	}
 	return false
 }
@@ -1995,19 +2001,7 @@ func codexFooterPathMatchesCwd(seg, cwd string) bool {
 	if seg == "" || cwd == "" {
 		return false
 	}
-	expandTilde := func(p string) (string, bool) {
-		if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-			home, err := os.UserHomeDir()
-			if err != nil || home == "" {
-				return "", false
-			}
-			if p == "~" {
-				return filepath.Clean(home), true
-			}
-			return filepath.Clean(filepath.Join(home, p[2:])), true
-		}
-		return filepath.Clean(p), true
-	}
+	home, homeErr := os.UserHomeDir()
 	ellip := ""
 	if strings.Contains(seg, "…") {
 		ellip = "…"
@@ -2015,11 +2009,17 @@ func codexFooterPathMatchesCwd(seg, cwd string) bool {
 		ellip = "..."
 	}
 	if ellip == "" {
-		expanded, ok := expandTilde(seg)
-		if !ok {
-			return false
+		expanded := seg
+		if seg == "~" || strings.HasPrefix(seg, "~/") || strings.HasPrefix(seg, `~\`) {
+			if homeErr != nil || home == "" {
+				return false
+			}
+			expanded = home
+			if len(seg) > 2 {
+				expanded = filepath.Join(home, seg[2:])
+			}
 		}
-		return sameCleanPath(expanded, cwd)
+		return sameCleanPath(filepath.Clean(expanded), cwd)
 	}
 	before, after, _ := strings.Cut(seg, ellip)
 	if strings.Contains(after, ellip) {
@@ -2031,7 +2031,6 @@ func codexFooterPathMatchesCwd(seg, cwd string) bool {
 			candidates = append(candidates, rs)
 		}
 	}
-	home, _ := os.UserHomeDir()
 	homeSlash := ""
 	if home != "" {
 		homeSlash = filepath.ToSlash(filepath.Clean(home))
@@ -2041,43 +2040,29 @@ func codexFooterPathMatchesCwd(seg, cwd string) bool {
 			return true
 		}
 		if strings.HasPrefix(before, "~") {
-			if homeSlash == "" {
-				return false
-			}
-			b := strings.Replace(filepath.ToSlash(before), "~", homeSlash, 1)
-			return strings.HasPrefix(cand, b)
+			return homeSlash != "" && strings.HasPrefix(cand, strings.Replace(filepath.ToSlash(before), "~", homeSlash, 1))
 		}
 		return strings.HasPrefix(cand, filepath.ToSlash(before))
 	}
-	matchSuffix := func(cand string) bool {
-		if after == "" {
-			return true
-		}
-		return strings.HasSuffix(cand, filepath.ToSlash(after))
-	}
-	for _, cand := range candidates {
-		if matchPrefix(cand) && matchSuffix(cand) {
-			return true
-		}
-	}
-	return false
+	afterSlash := filepath.ToSlash(after)
+	return slices.ContainsFunc(candidates, func(cand string) bool {
+		return matchPrefix(cand) && (after == "" || strings.HasSuffix(cand, afterSlash))
+	})
 }
 
 func isCodexPathSegment(seg string) bool {
-	if !scrollbackCodexPathSegRe.MatchString(seg) {
+	if !scrollbackCodexPathSegRe.MatchString(seg) || strings.ContainsAny(seg, ";|`") {
 		return false
 	}
-	if strings.ContainsAny(seg, ";|`") ||
-		strings.Contains(seg, "$(") ||
-		strings.Contains(seg, " && ") ||
-		strings.Contains(seg, " $ ") ||
-		strings.Contains(seg, " % ") ||
-		strings.Contains(seg, " # ") ||
-		strings.Contains(seg, " > ") ||
-		strings.HasSuffix(seg, " $") ||
-		strings.HasSuffix(seg, " %") ||
-		strings.HasSuffix(seg, " #") {
-		return false
+	for _, bad := range [...]string{"$(", " && ", " $ ", " % ", " # ", " > "} {
+		if strings.Contains(seg, bad) {
+			return false
+		}
+	}
+	for _, suf := range [...]string{" $", " %", " #"} {
+		if strings.HasSuffix(seg, suf) {
+			return false
+		}
 	}
 	return true
 }
@@ -2086,37 +2071,6 @@ func isCodexFooterSegment(seg string) bool {
 	return scrollbackCodexModelSegRe.MatchString(seg) ||
 		isCodexPathSegment(seg) ||
 		scrollbackCodexCtxSegRe.MatchString(seg)
-}
-
-func stripCodexFooterBadgeCandidates(line string) []string {
-	cur := strings.TrimSpace(line)
-	if cur == "" {
-		return nil
-	}
-	out := []string{cur}
-	for {
-		gapIdx := strings.LastIndex(cur, "  ")
-		if gapIdx < 0 {
-			return out
-		}
-		r := strings.TrimSpace(cur[gapIdx+2:])
-		if r != "" && !scrollbackCodexBadgeRe.MatchString(r) {
-			return out
-		}
-		cur = strings.TrimSpace(cur[:gapIdx])
-		if cur == "" {
-			return out
-		}
-		out = append(out, cur)
-	}
-}
-
-func stripCodexFooterBadge(line string) string {
-	cands := stripCodexFooterBadgeCandidates(line)
-	if len(cands) == 0 {
-		return line
-	}
-	return cands[len(cands)-1]
 }
 
 func isValidScrollbackPromptPrefix(prefix string, sigil rune) bool {
@@ -2277,73 +2231,73 @@ func parseScrollbackAXAttachDetached(args []string) bool {
 	return false
 }
 
-func scrollbackResumeCommandIDs(line, paneCwd string) ([]string, bool, bool) {
-	cmdText, hasPrompt := stripScrollbackPromptPrefix(line)
-	if cmdText == "" {
-		return nil, hasPrompt, false
+var scrollbackAgentNames = map[string]bool{
+	"codex": true, "claude": true, "pi": true, "omp": true, "grok": true,
+	"opencode": true, "agy": true, "antigravity": true, "ax": true,
+}
+
+func quotePosixTokens(tokens []string) string {
+	quoted := make([]string, len(tokens))
+	for i, tok := range tokens {
+		quoted[i] = shell.QuotePosix(tok)
 	}
+	return strings.Join(quoted, " ")
+}
+
+func scrollbackResumeCommandIDs(cmdText, paneCwd string) ([]string, bool) {
 	commands, safe, opaque, err := shell.ScrollbackResumeCommandsInFinalDir(cmdText, paneCwd)
 	if err != nil {
-		return nil, hasPrompt, false
+		return nil, false
 	}
 	if opaque {
-		return nil, hasPrompt, true
+		return nil, true
 	}
 	if len(commands) == 0 {
-		return nil, hasPrompt, false
+		return nil, false
 	}
 	var ids []string
-	sawUnresolvedAgent := false
-	names := map[string]bool{
-		"codex": true, "claude": true, "pi": true, "omp": true, "grok": true,
-		"opencode": true, "agy": true, "antigravity": true, "ax": true,
+	addID := func(id string) bool {
+		if id == "" || !scrollbackSessionIDRe.MatchString(id) {
+			return false
+		}
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+		return true
 	}
+	sawUnresolvedAgent := false
 	for _, raw := range commands {
 		if len(raw) == 0 {
 			continue
 		}
-		quoteSlice := func(tokens []string) string {
-			quoted := make([]string, len(tokens))
-			for i, tok := range tokens {
-				quoted[i] = shell.QuotePosix(tok)
-			}
-			return strings.Join(quoted, " ")
-		}
-		bin := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[0])), ".exe")
+		bin := trimExeLower(raw[0])
 		if bin == "ax" {
 			if isNonLaunchingAXCommand(raw) {
 				continue
 			}
-			id := ""
 			if len(raw) >= 2 && raw[1] == "attach" {
 				if safe && parseScrollbackAXAttachDetached(raw[2:]) {
 					continue
 				}
 				sawUnresolvedAgent = true
 				continue
-			} else if len(raw) >= 2 {
-				sub := strings.TrimSuffix(strings.ToLower(filepath.Base(raw[1])), ".exe")
-				if sub != "ax" && names[sub] {
-					id = mux.SessionIDFromCmd(quoteSlice(raw[1:]), names)
+			}
+			id := ""
+			if len(raw) >= 2 {
+				sub := trimExeLower(raw[1])
+				if sub != "ax" && scrollbackAgentNames[sub] {
+					id = mux.SessionIDFromCmd(quotePosixTokens(raw[1:]), scrollbackAgentNames)
 					if id == "" && !isOpaqueScrollbackAgentCommand(raw[1:]) {
 						continue
 					}
 				}
 			}
-			if id != "" && scrollbackSessionIDRe.MatchString(id) {
-				if !slices.Contains(ids, id) {
-					ids = append(ids, id)
-				}
-				continue
+			if !addID(id) {
+				sawUnresolvedAgent = true
 			}
-			sawUnresolvedAgent = true
 			continue
 		}
-		id := mux.SessionIDFromCmd(quoteSlice(raw), names)
-		if id != "" && scrollbackSessionIDRe.MatchString(id) {
-			if !slices.Contains(ids, id) {
-				ids = append(ids, id)
-			}
+		if addID(mux.SessionIDFromCmd(quotePosixTokens(raw), scrollbackAgentNames)) {
 			continue
 		}
 		if isOpaqueScrollbackAgentCommand(raw) {
@@ -2351,15 +2305,15 @@ func scrollbackResumeCommandIDs(line, paneCwd string) ([]string, bool, bool) {
 		}
 	}
 	if sawUnresolvedAgent {
-		return nil, hasPrompt, true
+		return nil, true
 	}
 	if len(ids) == 0 {
-		return nil, hasPrompt, false
+		return nil, false
 	}
 	if len(ids) > 1 || !safe {
-		return nil, hasPrompt, true
+		return nil, true
 	}
-	return ids, hasPrompt, false
+	return ids, false
 }
 
 func isCodexTUIPromptOrStatusLine(line string) bool {
@@ -2379,7 +2333,7 @@ func codexFooterUUIDAt(lines []string, idx int) (string, string, bool) {
 		strings.HasPrefix(line, "> ") {
 		return "", "", false
 	}
-	body := stripCodexFooterBadge(line)
+	body := adopt.StripCodexFooterBadge(line)
 	parts := strings.Split(body, " · ")
 	foundID := ""
 	pathSeg := ""
@@ -2449,8 +2403,11 @@ func matchSessionFromScrollback(
 			return id, "matched session id in resurrected scrollback", true
 		}
 		if !isCodexTUIPromptOrStatusLine(line) {
-			ids, hasPrompt, ambiguous := scrollbackResumeCommandIDs(line, effectiveCwd)
-			if hasPrompt || isPrecededByResumeHint(lines, i) {
+			// Only a prompt or an explicit resume hint can attest a command.
+			// Ordinary output must not trigger shell parsing or config discovery.
+			cmdText, hasPrompt := stripScrollbackPromptPrefix(line)
+			if cmdText != "" && (hasPrompt || isPrecededByResumeHint(lines, i)) {
+				ids, ambiguous := scrollbackResumeCommandIDs(cmdText, effectiveCwd)
 				if ambiguous {
 					return "", "", true
 				}
@@ -2462,16 +2419,14 @@ func matchSessionFromScrollback(
 					}
 					return id, "matched session id in resurrected scrollback", true
 				}
-				if hasPrompt && effectiveCwd != "" {
-					if cmdText, _ := stripScrollbackPromptPrefix(line); cmdText != "" && shell.ScrollbackLineMayMutateDir(cmdText) {
-						effectiveCwd = ""
-					}
+				if hasPrompt && effectiveCwd != "" && shell.ScrollbackLineMayMutateDir(cmdText) {
+					effectiveCwd = ""
 				}
 			}
 			if scrollbackCodexLineRe.MatchString(line) {
 				var titles []string
 				sawFooter := false
-				for _, body := range stripCodexFooterBadgeCandidates(line) {
+				for _, body := range adopt.StripCodexFooterBadgeCandidates(line) {
 					parts := strings.Split(body, " · ")
 					if len(parts) >= 3 && isCodexPathSegment(strings.TrimSpace(parts[1])) {
 						title := strings.TrimSpace(strings.Join(parts[2:], " · "))
@@ -2498,13 +2453,6 @@ func matchSessionFromScrollback(
 	return "", "", false
 }
 
-func matchUniqueCodexTitle(
-	title, cwd string,
-	sessionByKey map[string]session.Session,
-) (string, bool) {
-	return matchUniqueCodexTitleCandidates([]string{title}, cwd, sessionByKey)
-}
-
 func matchUniqueCodexTitleCandidates(
 	titles []string,
 	cwd string,
@@ -2513,50 +2461,32 @@ func matchUniqueCodexTitleCandidates(
 	positiveIDs := map[string]bool{}
 	conflictIDs := map[string]bool{}
 	var matched string
-	for _, title := range titles {
-		if title == "" {
+	for id, s := range sessionByKey {
+		if cmp.Or(s.Format, s.Harness) != "codex" || !sameCleanPath(s.Dir, cwd) {
 			continue
 		}
-		for id, s := range sessionByKey {
-			if cmp.Or(s.Format, s.Harness) != "codex" {
-				continue
-			}
-			if !sameCleanPath(s.Dir, cwd) {
+		for _, title := range titles {
+			if title == "" {
 				continue
 			}
 			if s.Title != "" && s.Title == title {
-				positiveIDs[id] = true
-				conflictIDs[id] = true
-				matched = id
+				positiveIDs[id], conflictIDs[id], matched = true, true, id
 			}
 			if s.Name != "" && s.Name == title {
 				conflictIDs[id] = true
 			}
-		}
-		var prefix string
-		if cut, ok := strings.CutSuffix(title, "…"); ok {
-			prefix = cut
-		} else if cut, ok := strings.CutSuffix(title, "..."); ok {
-			prefix = cut
-		} else {
-			continue
-		}
-		nRunes := utf8.RuneCountInString(prefix)
-		if nRunes == 0 {
-			continue
-		}
-		for id, s := range sessionByKey {
-			if cmp.Or(s.Format, s.Harness) != "codex" {
+			prefix, hasEllip := strings.CutSuffix(title, "…")
+			if !hasEllip {
+				prefix, hasEllip = strings.CutSuffix(title, "...")
+			}
+			if !hasEllip || prefix == "" {
 				continue
 			}
-			if !sameCleanPath(s.Dir, cwd) {
-				continue
-			}
+			nRunes := utf8.RuneCountInString(prefix)
 			if s.Title != "" && strings.HasPrefix(s.Title, prefix) {
 				conflictIDs[id] = true
 				if nRunes >= 6 {
-					positiveIDs[id] = true
-					matched = id
+					positiveIDs[id], matched = true, id
 				}
 			}
 			if s.Name != "" && strings.HasPrefix(s.Name, prefix) {
@@ -2567,10 +2497,7 @@ func matchUniqueCodexTitleCandidates(
 	if len(positiveIDs) == 1 && len(conflictIDs) == 1 {
 		return matched, true
 	}
-	if len(conflictIDs) > 1 {
-		return "", true
-	}
-	return "", false
+	return "", len(conflictIDs) > 1
 }
 
 func flattenPriorRecords(byInstance map[string][]mux.LocationRecord) []mux.LocationRecord {
@@ -2579,20 +2506,11 @@ func flattenPriorRecords(byInstance map[string][]mux.LocationRecord) []mux.Locat
 		all = append(all, recs...)
 	}
 	slices.SortFunc(all, func(a, b mux.LocationRecord) int {
-		if !a.LastSeen.Equal(b.LastSeen) {
-			if a.LastSeen.After(b.LastSeen) {
-				return -1
-			}
-			return 1
-		}
-		ta, tb := mux.ParseTmuxInstanceTime(a.Instance), mux.ParseTmuxInstanceTime(b.Instance)
-		if ta != tb {
-			if ta > tb {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(b.Key(), a.Key())
+		return cmp.Or(
+			b.LastSeen.Compare(a.LastSeen),
+			cmp.Compare(mux.ParseTmuxInstanceTime(b.Instance), mux.ParseTmuxInstanceTime(a.Instance)),
+			strings.Compare(b.Key(), a.Key()),
+		)
 	})
 	return all
 }
@@ -2709,10 +2627,6 @@ func expectedHarnessNames(harnessName string, harnessByName map[string]config.Ha
 	return out
 }
 
-func unwrapEnvArgv(fields []string) []string {
-	return mux.UnwrapEnvFields(fields)
-}
-
 func finalShellArgv(start string) []string {
 	if strings.TrimSpace(start) == "" {
 		return nil
@@ -2724,21 +2638,14 @@ func finalShellArgv(start string) []string {
 	return argv
 }
 
-func remoteAttachTailMatches(rest []string, hc config.Host, remoteID string) bool {
-	return mux.RemoteAttachTailMatches(rest, hc, remoteID)
-}
-
 func remoteAttachMatchesArgv(argv, wantFields []string, hc config.Host, remoteID string) bool {
 	if len(wantFields) == 0 || len(argv) <= len(wantFields) {
 		return false
 	}
-	if trimExeLower(argv[0]) != trimExeLower(wantFields[0]) {
+	if trimExeLower(argv[0]) != trimExeLower(wantFields[0]) || !slices.Equal(argv[1:len(wantFields)], wantFields[1:]) {
 		return false
 	}
-	if !slices.Equal(argv[1:len(wantFields)], wantFields[1:]) {
-		return false
-	}
-	return remoteAttachTailMatches(argv[len(wantFields):], hc, remoteID)
+	return mux.RemoteAttachTailMatches(argv[len(wantFields):], hc, remoteID)
 }
 
 func paneRunningSessionProcess(
@@ -2758,7 +2665,7 @@ func paneRunningSessionProcess(
 		if err != nil || len(fields) == 0 {
 			return false
 		}
-		execFields := unwrapEnvArgv(fields)
+		execFields := mux.UnwrapEnvFields(fields)
 		if len(execFields) == 0 {
 			return false
 		}
@@ -2775,10 +2682,10 @@ func paneRunningSessionProcess(
 			return true
 		}
 		if final := finalShellArgv(lp.Start); len(final) > 0 {
-			finalExec := unwrapEnvArgv(final)
+			finalExec := mux.UnwrapEnvFields(final)
 			if len(finalExec) > 0 && trimExeLower(finalExec[0]) == wantBin {
 				if len(execFields) < len(fields) && epMatches {
-					return remoteAttachMatchesArgv(final, execFields, hc, remoteID)
+					return remoteAttachMatchesArgv(final, fields, hc, remoteID) || remoteAttachMatchesArgv(final, execFields, hc, remoteID)
 				}
 				return remoteAttachMatchesArgv(final, fields, hc, remoteID)
 			}
@@ -2858,26 +2765,13 @@ func remoteEndpointFingerprint(h config.Host) string {
 }
 
 func matchesRestoreConfirmation(confirmed []RestoreConfirmation, e RestoreEntry) bool {
-	for _, c := range confirmed {
-		if strings.TrimSpace(c.SessionID) == "" || c.SessionID != e.SessionID {
-			continue
-		}
-		if c.Yolo != e.Yolo || c.Subagent != e.Subagent || c.Action != e.Action || c.PriorInstance != e.PriorInstance || c.PaneID != e.PaneID || c.PaneIndex != e.PaneIndex {
-			continue
-		}
-		if c.RemoteEndpoint != e.RemoteEndpoint || (e.Host != "" && c.RemoteEndpoint == "") {
-			continue
-		}
-		if c.Target.Instance != e.Target.Instance ||
-			c.Target.SessionID != e.Target.SessionID ||
-			c.Target.Session != e.Target.Session ||
-			c.Target.WindowID != e.Target.WindowID ||
-			c.Target.Window != e.Target.Window {
-			continue
-		}
-		return true
-	}
-	return false
+	return slices.ContainsFunc(confirmed, func(c RestoreConfirmation) bool {
+		return strings.TrimSpace(c.SessionID) != "" && c.SessionID == e.SessionID &&
+			c.Yolo == e.Yolo && c.Subagent == e.Subagent && c.Action == e.Action &&
+			c.PriorInstance == e.PriorInstance && c.PaneID == e.PaneID && c.PaneIndex == e.PaneIndex &&
+			c.RemoteEndpoint == e.RemoteEndpoint && (e.Host == "" || c.RemoteEndpoint != "") &&
+			c.Target.ToMux() == e.Target.ToMux()
+	})
 }
 
 func sameCleanPath(a, b string) bool {

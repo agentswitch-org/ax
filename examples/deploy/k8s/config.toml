@@ -1,6 +1,6 @@
 # Stateless AgentSwitch Web / Mobile Gateway configuration for Kubernetes or Docker.
 #
-# No coding-agent Sessions or multiplexers run inside this container (`mux = "none"`).
+# No coding-agent Sessions or terminal Clients run inside this container (`mux = "none"`).
 # Every action forwards over strict 1-hop SSH to the configured [[host]] workers.
 # Store this file in a Kubernetes Secret (`ax-config`), never a plain ConfigMap.
 

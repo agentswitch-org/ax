@@ -57,7 +57,7 @@ func joinTmuxCommand(words []string) string {
 		switch {
 		case w == ";":
 			parts[i] = `\;`
-		case w == "" || strings.ContainsAny(w, " \t\"'\\#$;|&<>()"):
+		case w == "" || w == "%%" || strings.ContainsAny(w, " \t\"'\\#$;|&<>()"):
 			parts[i] = tmuxWord(w)
 		default:
 			parts[i] = w
@@ -102,6 +102,35 @@ func inventory() ([]tmuxKey, error) {
 	return parseRawListKeys(raw), nil
 }
 
+func buildTmuxKey(table, key, note, command, installed string, repeat, alwaysNote bool) (tmuxKey, bool) {
+	if isIgnoredTmuxKey(key) {
+		return tmuxKey{}, false
+	}
+	if first, rest, hasRest := strings.Cut(command, ` \; `); hasRest && strings.HasPrefix(first, "if-shell -F ") && strings.Contains(first, condition) && strings.Contains(first, dispatchMarker) {
+		command = rest
+	}
+	if command == "" || (table == "root" && (strings.HasPrefix(command, "send-keys ") || len([]rune(key)) == 1)) {
+		return tmuxKey{}, false
+	}
+	head := "bind-key "
+	if repeat {
+		head += "-r "
+	}
+	if alwaysNote || note != "" {
+		head += "-N " + tmuxWord(note) + " "
+	}
+	head += "-T " + tmuxWord(table) + " " + tmuxWord(key) + " "
+	if installed == "" {
+		installed = command
+	}
+	return tmuxKey{
+		Binding:   Binding{Table: table, Key: key, Repeat: repeat, Action: classify(command), Signature: digest(command)},
+		head:      head,
+		original:  command,
+		installed: installed,
+	}, true
+}
+
 func parseFormattedListKeys(list, sep, rec string) ([]tmuxKey, bool) {
 	if strings.TrimSpace(list) == "" {
 		return nil, true
@@ -116,32 +145,9 @@ func parseFormattedListKeys(list, sep, rec string) ([]tmuxKey, bool) {
 		if len(f) != 5 || f[0] == "" || f[1] == "" || (f[3] != "0" && f[3] != "1") {
 			return nil, false
 		}
-		key := f[1]
-		if isIgnoredTmuxKey(key) {
-			continue
+		if k, ok := buildTmuxKey(f[0], f[1], f[2], f[4], f[4], f[3] == "1", true); ok {
+			all = append(all, k)
 		}
-		command := f[4]
-		first, rest, hasRest := strings.Cut(command, ` \; `)
-		if hasRest && strings.HasPrefix(first, "if-shell -F ") && strings.Contains(first, condition) && strings.Contains(first, dispatchMarker) {
-			command = rest
-		}
-		if f[0] == "root" && (strings.HasPrefix(command, "send-keys ") || len([]rune(key)) == 1) {
-			continue
-		}
-		if command == "" {
-			continue
-		}
-		head := "bind-key "
-		if f[3] == "1" {
-			head += "-r "
-		}
-		head += "-N " + tmuxWord(f[2]) + " -T " + tmuxWord(f[0]) + " " + tmuxWord(key) + " "
-		all = append(all, tmuxKey{
-			Binding:   Binding{Table: f[0], Key: key, Repeat: f[3] == "1", Action: classify(command), Signature: digest(command)},
-			head:      head,
-			original:  command,
-			installed: f[4],
-		})
 	}
 	return all, true
 }
@@ -291,40 +297,12 @@ doneFlags:
 	if i+1 >= len(words) {
 		return tmuxKey{}, false
 	}
-	key := words[i]
-	if isIgnoredTmuxKey(key) {
-		return tmuxKey{}, false
-	}
-	command := joinTmuxCommand(words[i+1:])
-	first, rest, hasRest := strings.Cut(command, ` \; `)
-	if hasRest && strings.HasPrefix(first, "if-shell -F ") && strings.Contains(first, condition) && strings.Contains(first, dispatchMarker) {
-		command = rest
-	}
-	if table == "root" && (strings.HasPrefix(command, "send-keys ") || len([]rune(key)) == 1) {
-		return tmuxKey{}, false
-	}
-	if command == "" {
-		return tmuxKey{}, false
-	}
-	head := "bind-key "
-	if repeat {
-		head += "-r "
-	}
-	if note != "" {
-		head += "-N " + tmuxWord(note) + " "
-	}
-	head += "-T " + tmuxWord(table) + " " + tmuxWord(key) + " "
-	return tmuxKey{
-		Binding:   Binding{Table: table, Key: key, Repeat: repeat, Action: classify(command), Signature: digest(command)},
-		head:      head,
-		original:  command,
-		installed: command,
-	}, true
+	return buildTmuxKey(table, words[i], note, joinTmuxCommand(words[i+1:]), "", repeat, false)
 }
 
 func Record(args []string) error {
 	if len(args) != 3 && len(args) != 4 {
-		return errors.New("invalid mux binding event")
+		return errors.New("invalid Client binding event")
 	}
 	enabled, err := HistoryEnabled()
 	if err != nil {
@@ -356,20 +334,107 @@ func helper(exe string) string {
 
 const refreshMarker = "__ax_mux_refresh"
 
-func Refresh() error {
+func Refresh(args ...string) error {
+	if os.Getenv("TMUX") == "" || mux.DetectedName() != "tmux" {
+		return nil
+	}
 	if _, err := tmuxRun("", "set-option", "-gu", "@ax_binding_pending"); err != nil {
+		return err
+	}
+	sessionID, ok, err := refreshSessionID(args)
+	if err != nil || !ok {
 		return err
 	}
 	enabled, err := HistoryEnabled()
 	if err != nil {
 		return err
 	}
-	return syncTmux(enabled, false)
+	return syncTmux(enabled, false, sessionID)
+}
+
+func isTmuxSessionID(s string) bool {
+	if len(s) < 2 || s[0] != '$' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func tmuxEnvSessionID(env string) string {
+	last := strings.LastIndexByte(env, ',')
+	if last < 0 {
+		return ""
+	}
+	prev := strings.LastIndexByte(env[:last], ',')
+	if prev < 0 || env[:prev] == "" || last-prev < 2 {
+		return ""
+	}
+	for i := prev + 1; i < last; i++ {
+		if env[i] < '0' || env[i] > '9' {
+			return ""
+		}
+	}
+	id := "$" + env[last+1:]
+	if !isTmuxSessionID(id) {
+		return ""
+	}
+	return id
+}
+
+func refreshSessionID(args []string) (string, bool, error) {
+	if len(args) > 1 {
+		return "", false, errors.New("invalid tmux refresh arguments")
+	}
+	if len(args) == 1 {
+		switch s := args[0]; {
+		case isTmuxSessionID(s):
+			return s, true, nil
+		case s == "":
+			return "", false, nil
+		case s == "#{session_id}":
+			id := tmuxEnvSessionID(os.Getenv("TMUX"))
+			return id, id != "", nil
+		default:
+			return "", false, fmt.Errorf("invalid tmux refresh session %q", s)
+		}
+	}
+	id := tmuxEnvSessionID(os.Getenv("TMUX"))
+	return id, id != "", nil
+}
+
+func tmuxSessionPrefixes(sessionID string) (prefix, prefix2 string, live bool, err error) {
+	out, err := tmuxRun("", "list-sessions", "-F", "#{session_id}\t#{prefix}\t#{prefix2}")
+	if err != nil {
+		return "", "", false, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.SplitN(line, "\t", 3)
+		if len(f) != 3 || f[0] != sessionID {
+			continue
+		}
+		prefix, prefix2 = f[1], f[2]
+		if prefix == "" {
+			prefix, err = tmuxRun("", "show-options", "-Av", "-t", sessionID, "prefix")
+			if err != nil {
+				return "", "", false, err
+			}
+			prefix2, _ = tmuxRun("", "show-options", "-Av", "-t", sessionID, "prefix2")
+		}
+		if prefix2 == "None" || prefix2 == prefix {
+			prefix2 = ""
+		}
+		return prefix, prefix2, true, nil
+	}
+	return "", "", false, nil
 }
 
 func hookEdits(exe string, enabled bool) (string, error) {
 	var edit strings.Builder
-	wantCmd := tmuxScriptSafe(helper(exe) + " " + refreshMarker)
+	wantCmd := tmuxScriptSafe(helper(exe)+" "+refreshMarker) + " '#{session_id}'"
 	for _, event := range []string{"after-bind-key", "after-unbind-key"} {
 		list, err := tmuxRun("", "show-hooks", "-g", event)
 		if err != nil {
@@ -424,9 +489,6 @@ func tabNavigation(keys []tmuxKey) []Binding {
 func translatableBindings(keys []tmuxKey) []Binding {
 	var bindings []Binding
 	for _, k := range keys {
-		if strings.HasPrefix(k.Action, "unsupported ") {
-			continue
-		}
 		if k.Table != "prefix" && k.Table != "root" {
 			continue
 		}
@@ -435,35 +497,65 @@ func translatableBindings(keys []tmuxKey) []Binding {
 	return bindings
 }
 
-func Sync(enabled bool) error { return syncTmux(enabled, true) }
+func newTmuxHistory(prefix, prefix2 string, keys []tmuxKey) History {
+	return History{
+		ID:                 profileID(prefix, prefix2, keys),
+		Source:             "tmux",
+		Prefix:             prefix,
+		Prefix2:            prefix2,
+		Configured:         len(keys),
+		TabNavigation:      tabNavigation(keys),
+		ConfiguredBindings: translatableBindings(keys),
+	}
+}
 
-func syncTmux(enabled, enroll bool) error {
+func Sync(enabled bool) error { return syncTmux(enabled, true, "") }
+
+func syncTmux(enabled, enroll bool, sessionID string) error {
 	if os.Getenv("TMUX") == "" || mux.DetectedName() != "tmux" {
 		return nil
 	}
 	dir := historyDir()
 	return locked(filepath.Join(dir, "sync.lock"), func() error {
+		var prefix, prefix2, pid, clients string
+		if !enroll {
+			var err error
+			clients, err = tmuxRun("", "show-options", "-gqv", clientOption)
+			if err != nil {
+				return err
+			}
+			if enabled && clients == "" {
+				return nil
+			}
+			var live bool
+			prefix, prefix2, live, err = tmuxSessionPrefixes(sessionID)
+			if err != nil {
+				return err
+			}
+			if !live {
+				return nil
+			}
+		}
 		keys, err := inventory()
 		if err != nil {
 			return err
 		}
-		pane := os.Getenv("TMUX_PANE")
-		if pane == "" {
-			pane, err = tmuxRun("", "display-message", "-p", "#{pane_id}")
+		if enroll {
+			pane := os.Getenv("TMUX_PANE")
+			if pane == "" {
+				pane, err = tmuxRun("", "display-message", "-p", "#{pane_id}")
+				if err != nil {
+					return err
+				}
+			}
+			prefix, err = tmuxRun("", "show-options", "-Av", "-t", pane, "prefix")
 			if err != nil {
 				return err
 			}
-		}
-		prefix, err := tmuxRun("", "show-options", "-Av", "-t", pane, "prefix")
-		if err != nil {
-			return err
-		}
-		prefix2, _ := tmuxRun("", "show-options", "-Av", "-t", pane, "prefix2")
-		if prefix2 == "None" || prefix2 == prefix {
-			prefix2 = ""
-		}
-		pid := ""
-		if enroll {
+			prefix2, _ = tmuxRun("", "show-options", "-Av", "-t", pane, "prefix2")
+			if prefix2 == "None" || prefix2 == prefix {
+				prefix2 = ""
+			}
 			pid, err = tmuxRun("", "display-message", "-p", "-t", pane, "#{client_pid}")
 			if err != nil {
 				return err
@@ -478,27 +570,17 @@ func syncTmux(enabled, enroll bool) error {
 			return err
 		}
 		if enabled {
-			profile := History{
-				ID:                 id,
-				Source:             "tmux",
-				Prefix:             prefix,
-				Prefix2:            prefix2,
-				Configured:         len(keys),
-				TabNavigation:      tabNavigation(keys),
-				ConfiguredBindings: translatableBindings(keys),
-			}
-			if err := storeInventory(dir, profile); err != nil {
+			if err := storeInventory(dir, newTmuxHistory(prefix, prefix2, keys)); err != nil {
 				return err
 			}
 		}
-		clients, err := tmuxRun("", "show-options", "-gqv", clientOption)
-		if err != nil {
-			return err
+		if enroll {
+			clients, err = tmuxRun("", "show-options", "-gqv", clientOption)
+			if err != nil {
+				return err
+			}
 		}
 		var edits strings.Builder
-		if enabled && !enroll && clients == "" {
-			return nil
-		}
 		hooks, err := hookEdits(exe, enabled)
 		if err != nil {
 			return err
@@ -566,7 +648,25 @@ var (
 
 const whichKeyRoot = `display-menu -T "#[align=centre,bold]#[fg=green,align=centre,bold]tmux#[align=centre,bold]" -x R -y P Run space command-prompt "Last window" tab last-window "Last pane" ` + "`" + ` last-pane Copy c "show-wk-menu #{@wk_menu_copy}" '' +Windows w "show-wk-menu #{@wk_menu_windows}" +Panes p "show-wk-menu #{@wk_menu_panes}" +Buffers b "show-wk-menu #{@wk_menu_buffers}" +Sessions s "show-wk-menu #{@wk_menu_sessions}" +Client C "show-wk-menu #{@wk_menu_client}" '' Time T clock-mode "Show messages" \~ show-messages +Keys ? "list-keys -N"`
 
-var menuActions = map[string]string{"choose-tree -Zs": "session tree", "choose-tree -Zw": "window tree", whichKeyRoot: "which-key creation menu", "command-prompt": "tmux command prompt"}
+// Match whole commands, not just the verb: a targeted move or a floating
+// pane running a program must not turn into a generic client action.
+var tmuxExactActions = map[string]string{
+	"choose-tree -Zs": "session tree", "choose-tree -Zw": "window tree",
+	whichKeyRoot: "which-key creation menu", "command-prompt": "tmux command prompt",
+	`command-prompt -I "#S" { rename-session "%%" }`: "rename-session",
+	`command-prompt -I "#W" { rename-window "%%" }`:  "rename-window",
+	`command-prompt -I "#T" { select-pane -T "%%" }`: "rename-pane",
+	"break-pane": "break-pane", "new-pane": "new-pane", "send-prefix": "send-prefix",
+}
+
+// A stored profile contains signatures, not the original command strings.
+var tmuxSavedActions = func() map[string]string {
+	actions := make(map[string]string, len(tmuxExactActions))
+	for command, action := range tmuxExactActions {
+		actions[digest(command)] = action
+	}
+	return actions
+}()
 
 func whichKeyCreationMenu(command string) bool {
 	if !strings.HasPrefix(command, "display-menu ") || strings.Contains(command, ` \; `) {
@@ -635,7 +735,7 @@ func classify(command string) string {
 	if whichKeyCreationMenu(command) {
 		return "which-key creation menu"
 	}
-	if action, ok := menuActions[command]; ok {
+	if action, ok := tmuxExactActions[command]; ok {
 		return action
 	}
 	if nav := classifyNavigator(command); nav != "" {
@@ -697,35 +797,21 @@ func classify(command string) string {
 		if slices.Contains(args, "-p") {
 			return "switch-client -p"
 		}
-	case "previous-window", "prev":
-		return "previous-window"
-	case "next-window", "next":
-		return "next-window"
-	case "last-window", "last":
-		return "last-window"
 	case "last-pane", "lastp":
-		return "last-pane"
-	case "detach-client", "detach":
-		return "detach-client"
-	case "kill-pane", "killp":
-		return "kill-pane"
-	case "kill-window", "killw":
-		return "kill-window"
-	case "rename-window", "renamew":
-		return "rename-window"
-	case "rename-session", "rename":
-		return "rename-session"
-	case "copy-mode":
-		return "copy-mode"
+		if len(args) == 0 {
+			return "last-pane"
+		}
 	case "choose-tree":
 		if slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "-") && strings.Contains(a, "w") }) {
 			return "window tree"
 		}
 		return "session tree"
-	case "choose-window":
-		return "window tree"
 	case "select-window", "selectw":
 		if action := classifySelectWindow(args); action != "" {
+			return action
+		}
+	default:
+		if action, ok := tmuxVerbAliases[verb]; ok {
 			return action
 		}
 	}
@@ -733,6 +819,18 @@ func classify(command string) string {
 		return command
 	}
 	return "unsupported " + verb
+}
+
+var tmuxVerbAliases = map[string]string{
+	"previous-window": "previous-window", "prev": "previous-window",
+	"next-window": "next-window", "next": "next-window",
+	"last-window": "last-window", "last": "last-window",
+	"detach-client": "detach-client", "detach": "detach-client",
+	"kill-pane": "kill-pane", "killp": "kill-pane",
+	"kill-window": "kill-window", "killw": "kill-window",
+	"rename-window": "rename-window", "renamew": "rename-window",
+	"rename-session": "rename-session", "rename": "rename-session",
+	"copy-mode": "copy-mode", "choose-window": "window tree",
 }
 
 func classifyAXPopup(args []string) string {
@@ -929,7 +1027,12 @@ func classifySelectWindow(args []string) string {
 }
 
 func tmuxPickerExec(binary string) string {
-	return "exec env AX_ORIGIN_TMUX_PANE=#{pane_id} " + binary + " pick"
+	// The tmux server may predate the shell's custom AX state directory.
+	env := "exec env AX_ORIGIN_TMUX_PANE=#{pane_id} "
+	if state := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(state) {
+		env += tmuxScriptSafe(shell.QuotePosix("XDG_STATE_HOME="+state)) + " "
+	}
+	return env + binary + " pick"
 }
 
 func tmuxConfPath() (string, error) {
@@ -960,33 +1063,18 @@ func ReadTmux() (History, error) {
 	stored, storedErr := Latest()
 	if os.Getenv("TMUX") != "" {
 		if keys, err := inventory(); err == nil {
-			pane := os.Getenv("TMUX_PANE")
-			prefix := "C-b"
-			prefix2 := ""
-			if pane != "" {
-				if p, err := tmuxRun("", "show-options", "-Av", "-t", pane, "prefix"); err == nil && p != "" {
-					prefix = p
-				}
-				if p2, err := tmuxRun("", "show-options", "-Av", "-t", pane, "prefix2"); err == nil && p2 != "" && p2 != "None" && p2 != prefix {
-					prefix2 = p2
-				}
-			} else {
-				if p, err := tmuxRun("", "show-options", "-gv", "prefix"); err == nil && p != "" {
-					prefix = p
-				}
-				if p2, err := tmuxRun("", "show-options", "-gv", "prefix2"); err == nil && p2 != "" && p2 != "None" && p2 != prefix {
-					prefix2 = p2
-				}
+			optArgs := []string{"show-options", "-gv"}
+			if pane := os.Getenv("TMUX_PANE"); pane != "" {
+				optArgs = []string{"show-options", "-Av", "-t", pane}
 			}
-			h := History{
-				ID:                 profileID(prefix, prefix2, keys),
-				Source:             "tmux",
-				Prefix:             prefix,
-				Prefix2:            prefix2,
-				Configured:         len(keys),
-				TabNavigation:      tabNavigation(keys),
-				ConfiguredBindings: translatableBindings(keys),
+			prefix, prefix2 := "C-b", ""
+			if p, err := tmuxRun("", append(slices.Clone(optArgs), "prefix")...); err == nil && p != "" {
+				prefix = p
 			}
+			if p2, err := tmuxRun("", append(slices.Clone(optArgs), "prefix2")...); err == nil && p2 != "" && p2 != "None" && p2 != prefix {
+				prefix2 = p2
+			}
+			h := newTmuxHistory(prefix, prefix2, keys)
 			if storedErr == nil && stored.ID == h.ID {
 				h.Observed = stored.Observed
 			}
@@ -1036,11 +1124,7 @@ func parseTmuxConf(raw string) History {
 			keys = append(keys, k)
 		}
 	}
-	h.Configured = len(keys)
-	h.TabNavigation = tabNavigation(keys)
-	h.ConfiguredBindings = translatableBindings(keys)
-	h.ID = profileID(h.Prefix, h.Prefix2, keys)
-	return h
+	return newTmuxHistory(h.Prefix, h.Prefix2, keys)
 }
 
 func renderTmuxBlock(h History, launcherOnly bool, exe string) (string, error) {

@@ -255,6 +255,9 @@ func TestServeAuthOriginReadOnlyAndEndpoints(t *testing.T) {
 	if w := do("POST", "/api/v1/sessions/s1/send", `{"text":"go ahead","enter":true}`); w.Code != http.StatusOK || len(fm.sent) != 1 {
 		t.Fatalf("send = %d: %s", w.Code, w.Body.String())
 	}
+	if w := do("POST", "/api/v1/sessions/s1/permissions", `{"mode":"on","run_id":"old-run"}`); w.Code == http.StatusOK {
+		t.Fatal("permissions followed an expired supervisor selection")
+	}
 	if w := do("POST", "/api/v1/sessions/s1/permissions", `{"mode":"on"}`); w.Code != http.StatusOK {
 		t.Fatalf("permissions = %d: %s", w.Code, w.Body.String())
 	}
@@ -282,6 +285,29 @@ func TestServeAuthOriginReadOnlyAndEndpoints(t *testing.T) {
 	roSrv.ServeHTTP(roRec, roReq)
 	if roRec.Code != http.StatusForbidden {
 		t.Fatalf("read-only mutation = %d, want 403", roRec.Code)
+	}
+}
+
+func TestManagedLocationAndPreferenceHTTP(t *testing.T) {
+	srv, fm, _, _ := newTestServer(t, false)
+	// The previous LiveSessions report still identifies an unmanaged pane.
+	fm.inv.Panes[0].Managed = true
+	const target = `{"instance":"1","session_id":"$1","window_id":"@1"}`
+	for _, tc := range []struct{ path, body string }{
+		{"locations/focus", `{"location":` + target + `}`},
+		{"locations/action", `{"location":` + target + `,"verb":"close"}`},
+		{"locations/action", `{"location":{"instance":"1","session_id":"$1"},"verb":"rename","value":"new"}`},
+		{"sessions/s1/move", `{"destination":` + target + `,"run_id":"old"}`},
+		{"sessions/s1/move", `{"destination":` + target + `,"preference_only":true}`},
+		{"sessions/s1/move", `{"destination":{"instance":"1","session_id":"$1"},"preference_only":true,"run_id":"old"}`},
+	} {
+		r := httptest.NewRequest("POST", "/api/v1/"+tc.path, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest || len(fm.focusedLocs) != 0 {
+			t.Errorf("%s %s: %d %s", tc.path, tc.body, w.Code, w.Body)
+		}
 	}
 }
 
@@ -375,6 +401,44 @@ func TestWebUITaxonomyPurge(t *testing.T) {
 			if strings.Contains(body, term) {
 				t.Errorf("%s still contains banned mux/internal term %q", name, term)
 			}
+		}
+	}
+}
+
+func TestProjectPatchExactLocal(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		srv, _, _, _ := newTestServer(t, readOnly)
+		patch := func(id, value string, want int) {
+			t.Helper()
+			body := `{"exact_local":true,"add_labels":["project=` + value + `"]}`
+			req := httptest.NewRequest("PATCH", "/api/v1/sessions/"+id, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Fatalf("patch %s: %d %s", id, rec.Code, rec.Body)
+			}
+		}
+		if readOnly {
+			patch("s1", "blocked", http.StatusForbidden)
+			if len(meta.Load("s1").Labels) != 0 {
+				t.Fatal("read-only mutation")
+			}
+			continue
+		}
+		patch("s", "prefix", http.StatusNotFound)
+		patch("s1?host=peer", "peer", http.StatusBadRequest)
+		if len(meta.Load("s1").Labels) != 0 {
+			t.Fatal("non-exact mutation")
+		}
+		patch("s1?host=local", "Lab:Case Study", http.StatusOK)
+		if got := session.LabelValue(meta.Load("s1").Labels, "project"); got != "Lab:Case Study" {
+			t.Fatalf("wrong project %q", got)
+		}
+		patch("s1", "", http.StatusOK)
+		if session.HasLabel(meta.Load("s1").Labels, "project") {
+			t.Fatal("blank did not clear project")
 		}
 	}
 }
@@ -775,6 +839,36 @@ func TestServeForkEndpoint(t *testing.T) {
 	}
 }
 
+func TestServeForkRequiresLossOptIn(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	srv, fm, _, sessions := newTestServer(t, false)
+	const raw = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{"cmd":"false"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"failed"}]}}
+`
+	if err := os.WriteFile((*sessions)[0].File, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"", `,"allow_loss":false`, `,"allow_loss":true`} {
+		req := httptest.NewRequest("POST", "/api/v1/sessions/s1/fork", strings.NewReader(`{"harness":"codex"`+field+`}`))
+		req.Header.Set("Authorization", "Bearer test-secret-token-0123456789abcdef")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		fm.mu.Lock()
+		opened := len(fm.opened)
+		fm.mu.Unlock()
+		if field == `,"allow_loss":true` {
+			var res service.ForkResult
+			if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &res) != nil || len(res.Losses) == 0 || !res.Launched || opened != 1 {
+				t.Fatalf("opted-in fork: %d %s, opened %d", rec.Code, rec.Body, opened)
+			}
+		} else if rec.Code < 400 || !strings.Contains(rec.Body.String(), "unsupported content") || opened != 0 {
+			t.Fatalf("strict fork: %d %s, opened %d", rec.Code, rec.Body, opened)
+		}
+	}
+}
+
 func TestServeOMPFailureHistory(t *testing.T) {
 	srv, _, mu, sessions := newTestServer(t, true)
 	path := (*sessions)[0].File
@@ -965,8 +1059,8 @@ func TestMobileSendRetryAndStagedDelivery(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if code, _ := send(token, "changed"); code != 400 {
-		t.Fatalf("conflicting retry = %d", code)
+	if code, body := send(token, "changed"); code != 400 || !strings.Contains(body, `"delivery":"rejected"`) || !strings.Contains(body, `"code":"invalid_input"`) {
+		t.Fatalf("conflicting retry = %d %s", code, body)
 	}
 	if code, _ := send("00000000-0000-4000-8000-000000000049", "hello"); code != 200 {
 		t.Fatalf("new submission = %d", code)
@@ -977,7 +1071,7 @@ func TestMobileSendRetryAndStagedDelivery(t *testing.T) {
 	fm.sendErr = mux.ErrTextStaged
 	for range 2 {
 		code, body := send("00000000-0000-4000-8000-000000000050", "staged")
-		if code != 409 || !strings.Contains(body, `"code":"text_staged"`) {
+		if code != 409 || !strings.Contains(body, `"code":"text_staged"`) || !strings.Contains(body, `"delivery":"staged"`) {
 			t.Fatalf("staged = %d %s", code, body)
 		}
 	}
@@ -986,6 +1080,18 @@ func TestMobileSendRetryAndStagedDelivery(t *testing.T) {
 	}
 	if len(fm.sent) != 3 {
 		t.Fatalf("partial send was replayed: %d", len(fm.sent))
+	}
+	fm.sendErr = io.ErrUnexpectedEOF
+	const lost = "00000000-0000-4000-8000-000000000051"
+	for range 2 {
+		code, body := send(lost, "lost")
+		if code != 409 || !strings.Contains(body, `"code":"delivery_unknown"`) || !strings.Contains(body, `"delivery":"unknown"`) || !strings.Contains(body, lost) {
+			t.Fatalf("lost acknowledgement = %d %s", code, body)
+		}
+		fm.sendErr = nil
+	}
+	if code, _ := send(lost, "changed"); code != 400 || len(fm.sent) != 4 {
+		t.Fatalf("lost receipt reused or replayed: %d %v", code, fm.sent)
 	}
 }
 

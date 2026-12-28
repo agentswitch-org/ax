@@ -15,15 +15,26 @@ var ErrLocked = errors.New("file is locked")
 // WithLock acquires an exclusive advisory lock on path, runs fn, and closes the
 // lock file before returning.
 func WithLock(path string, fn func() error) error {
-	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := AcquireLock(path, true)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := Lock(lock, true); err != nil {
-		return err
-	}
 	return fn()
+}
+
+// AcquireLock returns an exclusive lock for callers holding multiple files.
+// Close the returned file to release it.
+func AcquireLock(path string, wait bool) (*os.File, error) {
+	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := Lock(lock, wait); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
 }
 
 func ValidateSessionID(id string) error {

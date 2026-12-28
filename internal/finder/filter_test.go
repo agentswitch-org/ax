@@ -7,6 +7,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -270,5 +271,83 @@ func TestQueuedFilterInputCommitsLatestMatch(t *testing.T) {
 	}
 	if s, ok := p.cur(); !ok || s.ID != "second" {
 		t.Fatalf("Enter kept a stale match: %+v", s)
+	}
+}
+
+func TestProgressiveTypingUnicodeAndPreviewCopyIsolation(t *testing.T) {
+	sessions := []session.Session{
+		{Details: session.Details{ID: "exact", Name: "parser", Title: "界 Unicode exact"}},
+		{Details: session.Details{ID: "word", Name: "refactor", Title: "fix the parser in café 界"}},
+		{Details: session.Details{ID: "kelvin", Name: "metrics", Title: "KELVIN \u212a \u0130ndex parser"}},
+		{Details: session.Details{ID: "miss", Name: "other", Title: "unrelated 界"}},
+	}
+	meta := map[string]view.RowMeta{
+		"exact":  {Runtime: state.Runtime{State: state.Live, Activity: state.Working}},
+		"word":   {Runtime: state.Runtime{State: state.Live, Activity: state.Idle}},
+		"kelvin": {},
+		"miss":   {},
+	}
+	p := newTestPicker(sessions, meta)
+	p.Config.Columns = []string{"name", "title"}
+	p.recompute()
+	p.enterAllFilter()
+
+	// Progressive typing followed by backspace and clearing to empty query.
+	steps := []struct {
+		ev       ev
+		wantQ    string
+		wantTop  string
+		wantLen  int
+		wantLive int
+	}{
+		{ev{t: evRune, r: 'p'}, "p", "exact", 3, 2},
+		{ev{t: evRune, r: 'a'}, "pa", "exact", 3, 2},
+		{ev{t: evRune, r: 'r'}, "par", "exact", 3, 2},
+		{ev{t: evRune, r: 's'}, "pars", "exact", 3, 2},
+		{ev{t: evRune, r: 'e'}, "parse", "exact", 3, 2},
+		{ev{t: evRune, r: 'r'}, "parser", "exact", 3, 2},
+		{ev{t: evRune, r: 'z'}, "parserz", "", 0, 0},
+		{ev{t: evBack}, "parser", "exact", 3, 2},
+	}
+	for _, st := range steps {
+		p.handle(st.ev)
+		if p.query != st.wantQ {
+			t.Fatalf("query = %q, want %q", p.query, st.wantQ)
+		}
+		got := filterMatchIDs(p)
+		if len(got) != st.wantLen {
+			t.Fatalf("query %q: matches = %v, want len %d", st.wantQ, got, st.wantLen)
+		}
+		if st.wantTop != "" && got[0] != st.wantTop {
+			t.Fatalf("query %q: top = %q, want %q (all=%v)", st.wantQ, got[0], st.wantTop, got)
+		}
+		if p.summary.Live != st.wantLive || p.summary.Sessions != st.wantLen || p.summary.Total != len(sessions) {
+			t.Fatalf("query %q: summary = %+v, want live=%d sessions=%d total=%d",
+				st.wantQ, p.summary, st.wantLive, st.wantLen, len(sessions))
+		}
+	}
+
+	// Verify previewCopy does not alias reusable match/base buffers.
+	before := slices.Clone(filterMatchIDs(p))
+	preview := p.previewCopy()
+	preview.query = "café"
+	preview.recompute()
+	if got := filterMatchIDs(&preview); !slices.Equal(got, []string{"word"}) {
+		t.Fatalf("unicode preview filter = %v, want [word]", got)
+	}
+	if after := filterMatchIDs(p); !slices.Equal(after, before) {
+		t.Fatalf("previewCopy mutated parent matches: got %v, want %v", after, before)
+	}
+
+	// Verify case-folding of İ/K and clearing back to empty query restores all rows.
+	p.query = "ki"
+	p.recompute()
+	if got := filterMatchIDs(p); !slices.Equal(got, []string{"kelvin"}) {
+		t.Fatalf("query %q = %v, want [kelvin]", p.query, got)
+	}
+	p.query = ""
+	p.recompute()
+	if got := filterMatchIDs(p); !slices.Equal(got, []string{"exact", "word", "kelvin", "miss"}) {
+		t.Fatalf("empty query = %v, want all sessions in original order", got)
 	}
 }

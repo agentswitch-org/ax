@@ -1,6 +1,6 @@
 # Worker-Hosted `ax serve` + Reverse Proxy (Option 2)
 
-This deployment pattern runs `ax serve` directly on a Linux worker machine (such as `worker-a`) under `systemd`, with full native multiplexer access on that host (`tmux`, splits, local panes, zero SSH hop for local Sessions) and 1-hop SSH peer control for sibling workers (such as `worker-b`).
+This deployment pattern runs `ax serve` directly on a Linux worker machine (such as `worker-a`) under `systemd`, with full native Client access on that host (`tmux`, splits, local panes, zero SSH hop for local Sessions) and 1-hop SSH peer control for sibling workers (such as `worker-b`).
 
 Prefer [`../k8s/`](../k8s/README.md) (Option 1 stateless container gateway) if your workers are ephemeral VMs that you wipe frequently and you want `ax.example.com` to stay up independently of any single worker.
 

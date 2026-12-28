@@ -12,6 +12,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
@@ -133,7 +134,6 @@ func restoreBuiltin(h config.Harness, rec SessionRecord, owner *session.Session,
 			if err != nil {
 				return err
 			}
-			rec.Origin.SessionID = id
 		}
 	}
 	if path != "" {
@@ -149,6 +149,22 @@ func restoreBuiltin(h config.Harness, rec SessionRecord, owner *session.Session,
 	files, err := planFiles(h, rec, owner, opts.parent, res, stage, root)
 	if err != nil {
 		return err
+	}
+	if opts.samePathOnly && (len(files) != 1 || !files[0].replace || files[0].src == "") {
+		return fmt.Errorf("cannot atomically move an existing OMP journal on macOS; use --on-conflict fork")
+	}
+	// A supervisor retains its claim even when it has no discoverable
+	// route. Take it before touching the destination, and release it only
+	// after both the file recovery and database rollback defers have run.
+	if owner != nil {
+		release, err := live.Claim(id)
+		if errors.Is(err, axdir.ErrLocked) {
+			return fmt.Errorf("cannot overwrite active Session %s: %w", id, err)
+		}
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 	var tx *sql.Tx
 	if dest := h.Stores[0].DB; dest != "" {
@@ -187,16 +203,24 @@ func restoreBuiltin(h config.Harness, rec SessionRecord, owner *session.Session,
 	if opts.DryRun {
 		return nil
 	}
-	if owner != nil {
-		if err := opts.guard.check(h, owner, true); err != nil {
-			return err
-		}
-	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	var journal *journalPin
+	if owner != nil {
+		journal, err = opts.guard.check(h, owner, true)
+		if err != nil {
+			return err
+		}
+		if journal != nil {
+			defer journal.Close()
+			if journal.publish != nil {
+				return journal.publish(r, files[0], journal.File, opts.journal, rec, res)
+			}
+		}
+	}
 	var applied []fileChange
 	defer func() {
 		for i := len(applied) - 1; i >= 0; i-- {
@@ -224,6 +248,13 @@ func restoreBuiltin(h config.Harness, rec SessionRecord, owner *session.Session,
 			f.saved = f.dest + ".ax-old-" + NewBackupID()
 			if err := r.Link(f.dest, f.saved); err != nil {
 				return err
+			}
+			if journal != nil {
+				pinned, err := journal.Stat()
+				saved, statErr := r.Lstat(f.saved)
+				if err != nil || statErr != nil || !os.SameFile(pinned, saved) || !sameJournal(opts.journal, saved) {
+					return errors.Join(fmt.Errorf("OMP journal changed before replacing Session %s", id), r.Remove(f.saved))
+				}
 			}
 			applied = append(applied, f)
 			if f.src == "" {

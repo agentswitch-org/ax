@@ -5,11 +5,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
+
+func TestRestoreWhileFirstScanPending(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "s1", Harness: "claude"}}}, map[string]view.RowMeta{"s1": {}})
+	p.PlanRestore = func(config.Config, []session.Session, map[string]string, *mux.Inventory) RestoreSummary {
+		return RestoreSummary{}
+	}
+	p.OnRestore = func([]RestoreItem) (int, int, error) { t.Fatal("restored before discovery"); return 0, 0, nil }
+	p.reindexInFlight = true
+	p.openRestoreModal()
+	if !strings.Contains(p.flashText, "Checking") || strings.Contains(p.notice, "No dead") {
+		t.Fatalf("premature verdict: %q %q", p.flashText, p.notice)
+	}
+	p.applyReindex(HostUpdate{Sessions: p.Sessions, Config: p.Config, Meta: p.Meta}.WithRestorePlan(RestoreSummary{Items: []RestoreItem{{SessionID: "stopped"}}}))
+	if !strings.Contains(p.restoreBannerText(), "Restore 1 session") {
+		t.Fatal("late restore banner missing")
+	}
+}
 
 func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 	restoredCalled := false
@@ -46,7 +64,7 @@ func TestPickerRestoreBannerAndKeyDispatch(t *testing.T) {
 	box := strings.Join(p.restoreModalBox(p.RestorePlan.Items, matches, selected, "", "", menu), "\n")
 	p.sc = nil
 	plain := view.StripANSI(box)
-	for _, want := range []string{"Restore dead sessions (2/2 selected)", "filter ❯", "[x] work / ax [pane 0]", "Demo (claude, YOLO)", "[x] work / api [new target]", "restore 2", "none (a)", "dismiss", "cancel"} {
+	for _, want := range []string{"Restore dead sessions (2/2 selected)", "filter ❯", "[x] work / ax [pane 0]", "Demo (claude, YOLO)", "[x] work / api [new location]", "restore 2", "none (a)", "dismiss", "cancel"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("restore modal missing %q:\n%s", want, plain)
 		}

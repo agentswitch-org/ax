@@ -17,17 +17,58 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func opencodeSidecarDir() string {
-	return axdir.StatePath("opencode")
-}
+func opencodeSidecarDir() string { return axdir.StatePath("opencode") }
 
 func openDatabase(path string) (*sql.DB, error) {
-	abs, err := filepath.Abs(path)
-	if err == nil {
+	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
 	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(5000)", OmitHost: true}
 	return sql.Open("sqlite", uri.String())
+}
+
+func querySQLRows(db *sql.DB, query, logLabel string, scan func(*sql.Rows) error, args ...any) error {
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := scan(rows); err != nil && logLabel != "" {
+			axlog.Printf("%s: %v", logLabel, err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		if logLabel != "" {
+			axlog.Printf("%s: %v", logLabel, err)
+		}
+		return err
+	}
+	return nil
+}
+
+func scanOpenCodePart(rows *sql.Rows, v2, withMsgID bool) (mid, pType string, pData []byte, p openCodePartPayload, err error) {
+	switch {
+	case withMsgID && v2:
+		err = rows.Scan(&mid, &pType, &pData)
+	case withMsgID:
+		err = rows.Scan(&mid, &pData)
+	case v2:
+		err = rows.Scan(&pType, &pData)
+	default:
+		err = rows.Scan(&pData)
+	}
+	if err != nil {
+		return
+	}
+	if err = json.Unmarshal(pData, &p); err != nil {
+		err = fmt.Errorf("%w: opencode part: %v", ErrMalformedRecord, err)
+		return
+	}
+	if p.Type == "" {
+		p.Type = pType
+	}
+	return
 }
 
 func indexOpencodeCached(dbPath string, cached dbCacheEntry) ([]Session, dbCacheEntry, bool) {
@@ -35,7 +76,7 @@ func indexOpencodeCached(dbPath string, cached dbCacheEntry) ([]Session, dbCache
 	if !ok {
 		return nil, dbCacheEntry{}, false
 	}
-	if cached.DBMTime == dbMTime && cached.DBSize == dbSize && cached.WALMTime == walMTime && cached.WALSize == walSize && cached.Sessions != nil {
+	if cached.matches(dbMTime, dbSize, walMTime, walSize) && cached.Sessions != nil && len(cached.OpenCodeUpdated) == len(cached.Sessions) {
 		sidecarsOK := true
 		for _, s := range cached.Sessions {
 			if s.File != "" {
@@ -46,16 +87,21 @@ func indexOpencodeCached(dbPath string, cached dbCacheEntry) ([]Session, dbCache
 			}
 		}
 		if sidecarsOK {
-			return slices.Clone(cached.Sessions), cached, false
+			sessions := slices.Clone(cached.Sessions)
+			for i, updated := range cached.OpenCodeUpdated {
+				sessions[i].openCodeUpdated = updated
+			}
+			return sessions, cached, false
 		}
 	}
 	sessions := indexOpencode(dbPath)
 	if sessions == nil {
 		sessions = []Session{}
 	}
-	entry := dbCacheEntry{
-		DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize,
-		Sessions: slices.Clone(sessions),
+	entry := dbCacheEntry{DBMTime: dbMTime, DBSize: dbSize, WALMTime: walMTime, WALSize: walSize, Sessions: slices.Clone(sessions)}
+	entry.OpenCodeUpdated = make([]int64, len(sessions))
+	for i := range sessions {
+		entry.OpenCodeUpdated[i] = sessions[i].openCodeUpdated
 	}
 	return sessions, entry, true
 }
@@ -71,7 +117,7 @@ func indexOpencode(dbPath string) []Session {
 	seen := map[string]bool{}
 	for _, table := range []struct{ session, message string }{{"session_v2", "session_message"}, {"session", "message"}} {
 		const columns = `SELECT id, COALESCE(directory,''), COALESCE(title,''), COALESCE(model,''), cost,
-			COALESCE(tokens_input,0), COALESCE(tokens_output,0), COALESCE(tokens_cache_read,0), COALESCE(tokens_cache_write,0), `
+			COALESCE(tokens_input,0), COALESCE(tokens_output,0), COALESCE(tokens_cache_read,0), COALESCE(tokens_cache_write,0), COALESCE(time_updated,0), `
 		from := ` FROM ` + table.session + ` ORDER BY time_updated DESC`
 		rows, err := db.Query(columns + `COALESCE(NULLIF(time_updated,0), time_created)` + from)
 		if err != nil { // Older stores may not expose time_created.
@@ -90,7 +136,7 @@ func indexOpencode(dbPath string) []Session {
 			var model string
 			var cost sql.NullFloat64
 			var updated sql.NullInt64
-			if err := rows.Scan(&s.ID, &s.Dir, &s.Title, &model, &cost, &s.InTok, &s.OutTok, &s.CacheReadT, &s.CacheWriteT, &updated); err != nil {
+			if err := rows.Scan(&s.ID, &s.Dir, &s.Title, &model, &cost, &s.InTok, &s.OutTok, &s.CacheReadT, &s.CacheWriteT, &s.openCodeUpdated, &updated); err != nil {
 				axlog.Printf("opencode session scan: %v", err)
 				continue
 			}
@@ -102,33 +148,29 @@ func indexOpencode(dbPath string) []Session {
 			seen[s.ID], byID[s.ID] = true, len(out)
 			out = append(out, s)
 		}
-		if err := rows.Err(); err != nil {
-			axlog.Printf("opencode index: %v", err)
-			rows.Close()
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			axlog.Printf("opencode index: %v", rowsErr)
 			for id := range byID {
 				delete(seen, id)
 			}
 			out = out[:start]
 			continue
 		}
-		rows.Close()
-		if rows, err := db.Query(`SELECT id, parent_id FROM ` + table.session + ` WHERE parent_id IS NOT NULL AND parent_id != ''`); err == nil {
-			for rows.Next() {
-				var id, parent string
-				if err := rows.Scan(&id, &parent); err != nil {
-					axlog.Printf("opencode parent: %v", err)
-				} else if i, ok := byID[id]; ok {
-					out[i].Parent, out[i].Subagent = parent, true
-				}
+		if err := querySQLRows(db, `SELECT id, parent_id FROM `+table.session+` WHERE parent_id IS NOT NULL AND parent_id != ''`, "opencode parent", func(r *sql.Rows) error {
+			var id, parent string
+			if err := r.Scan(&id, &parent); err != nil {
+				return err
 			}
-			if err := rows.Err(); err != nil {
-				axlog.Printf("opencode parents: %v", err)
+			if i, ok := byID[id]; ok {
+				out[i].Parent, out[i].Subagent = parent, true
 			}
-			rows.Close()
-		} else {
+			return nil
+		}); err != nil {
 			axlog.Printf("opencode parent metadata unavailable: %v", err)
 		}
-		if rows, err := db.Query(`SELECT session_id, used, model, time_created FROM (
+		_ = querySQLRows(db, `SELECT session_id, used, model, time_created FROM (
 			SELECT session_id,
 				COALESCE(NULLIF(json_extract(data,'$.tokens.total'),0),
 					COALESCE(json_extract(data,'$.tokens.input'),0) + COALESCE(json_extract(data,'$.tokens.output'),0) +
@@ -136,71 +178,62 @@ func indexOpencode(dbPath string) []Session {
 				COALESCE(json_extract(data,'$.modelID'),json_extract(data,'$.model.id')) AS model,
 				time_created,
 				ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY time_created DESC, rowid DESC) AS rn
-			FROM ` + table.message + `
+			FROM `+table.message+`
 			WHERE json_extract(data,'$.tokens') IS NOT NULL
-		) WHERE rn = 1`); err == nil {
-			for rows.Next() {
-				var id string
-				var used, created sql.NullInt64
-				var model sql.NullString
-				if err := rows.Scan(&id, &used, &model, &created); err != nil {
-					axlog.Printf("opencode context scan: %v", err)
-				} else if i, ok := byID[id]; ok {
-					if out[i].Model == "" {
-						out[i].Model = model.String
-					}
-					if model.String == "" || model.String == out[i].Model {
-						out[i].CtxTok = int(used.Int64)
-					}
+		) WHERE rn = 1`, "opencode context", func(r *sql.Rows) error {
+			var id string
+			var used, created sql.NullInt64
+			var model sql.NullString
+			if err := r.Scan(&id, &used, &model, &created); err != nil {
+				return err
+			}
+			if i, ok := byID[id]; ok {
+				if out[i].Model == "" {
+					out[i].Model = model.String
+				}
+				if model.String == "" || model.String == out[i].Model {
+					out[i].CtxTok = int(used.Int64)
 				}
 			}
-			if err := rows.Err(); err != nil {
-				axlog.Printf("opencode context: %v", err)
-			}
-			rows.Close()
-		}
+			return nil
+		})
 		activity := make([]time.Time, len(out)-start)
 		role := "json_extract(data,'$.role')"
 		if table.message == "session_message" {
 			role = "type"
 		}
-		rows, err = db.Query(`SELECT session_id, speaker, finish, completed, failed, stamp FROM (
+		if err := querySQLRows(db, `SELECT session_id, speaker, finish, completed, failed, stamp FROM (
 			SELECT session_id,
-				` + role + ` AS speaker,
+				`+role+` AS speaker,
 				COALESCE(json_extract(data,'$.finish'),'') AS finish,
 				json_extract(data,'$.time.completed') AS completed,
 				json_extract(data,'$.error') IS NOT NULL AS failed,
 				COALESCE(NULLIF(json_extract(data,'$.time.completed'),0), time_created) AS stamp,
 				ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY COALESCE(NULLIF(json_extract(data,'$.time.completed'),0), time_created) DESC, rowid DESC) AS rn
-			FROM ` + table.message + `
-			WHERE ` + role + ` IN ('user','assistant')
-		) WHERE rn = 1`)
-		if err != nil {
-			axlog.Printf("opencode activity: %v", err)
-		} else {
-			for rows.Next() {
-				var id, speaker, finish string
-				var completed, stamp sql.NullInt64
-				var failed bool
-				if err := rows.Scan(&id, &speaker, &finish, &completed, &failed, &stamp); err != nil {
-					axlog.Printf("opencode activity: %v", err)
-				} else if i, ok := byID[id]; ok && stamp.Valid {
-					at := opencodeTime(stamp)
-					activity[i-start] = at
-					switch {
-					case speaker == "assistant" && (failed || finish == "error"):
-						out[i].recordTurn("stop", at)
-					case speaker == "user" || finish == "tool-calls":
-						out[i].recordTurn("working", at)
-					case completed.Valid && finish != "":
-						out[i].recordTurn("stop", at)
-					}
+			FROM `+table.message+`
+			WHERE `+role+` IN ('user','assistant')
+		) WHERE rn = 1`, "opencode activity", func(r *sql.Rows) error {
+			var id, speaker, finish string
+			var completed, stamp sql.NullInt64
+			var failed bool
+			if err := r.Scan(&id, &speaker, &finish, &completed, &failed, &stamp); err != nil {
+				return err
+			}
+			if i, ok := byID[id]; ok && stamp.Valid {
+				at := opencodeTime(stamp)
+				activity[i-start] = at
+				switch {
+				case speaker == "assistant" && (failed || finish == "error"):
+					out[i].recordTurn("stop", at)
+				case speaker == "user" || finish == "tool-calls":
+					out[i].recordTurn("working", at)
+				case completed.Valid && finish != "":
+					out[i].recordTurn("stop", at)
 				}
 			}
-			if err := rows.Err(); err != nil {
-				axlog.Printf("opencode activity: %v", err)
-			}
-			rows.Close()
+			return nil
+		}); err != nil {
+			axlog.Printf("opencode activity: %v", err)
 		}
 		if table.session == "session_v2" {
 			openCodeExecutionTimes(db, out, byID)
@@ -227,37 +260,30 @@ func indexOpencode(dbPath string) []Session {
 func openCodeExecutionTimes(db *sql.DB, sessions []Session, byID map[string]int) {
 	// Some v2 stores record failure only in the idle event, without a
 	// completed assistant or session_v2.time_idle.
-	if rows, err := db.Query(`SELECT session_id, MAX(time_created) FROM session_message
-		WHERE type='idle' AND json_extract(data,'$.outcome')='failed' GROUP BY session_id`); err == nil {
-		for rows.Next() {
-			var id string
-			var at sql.NullInt64
-			if err := rows.Scan(&id, &at); err != nil {
-				axlog.Printf("opencode failed turn: %v", err)
-			} else if i, ok := byID[id]; ok {
-				sessions[i].recordTurn("stop", opencodeTime(at))
-			}
+	_ = querySQLRows(db, `SELECT session_id, MAX(time_created) FROM session_message
+		WHERE type='idle' AND json_extract(data,'$.outcome')='failed' GROUP BY session_id`, "opencode failed turn", func(r *sql.Rows) error {
+		var id string
+		var at sql.NullInt64
+		if err := r.Scan(&id, &at); err != nil {
+			return err
 		}
-		rows.Close()
-	}
-	rows, err := db.Query(`SELECT id, time_busy, time_idle FROM session_v2`)
-	if err != nil {
-		return // older v2 databases predate execution timestamps
-	}
-	defer rows.Close()
-	for rows.Next() {
+		if i, ok := byID[id]; ok {
+			sessions[i].recordTurn("stop", opencodeTime(at))
+		}
+		return nil
+	})
+	_ = querySQLRows(db, `SELECT id, time_busy, time_idle FROM session_v2`, "opencode execution", func(r *sql.Rows) error {
 		var id string
 		var busy, idle sql.NullInt64
-		if err := rows.Scan(&id, &busy, &idle); err != nil {
-			axlog.Printf("opencode execution: %v", err)
-		} else if i, ok := byID[id]; ok {
+		if err := r.Scan(&id, &busy, &idle); err != nil {
+			return err
+		}
+		if i, ok := byID[id]; ok {
 			sessions[i].recordTurn("working", opencodeTime(busy))
 			sessions[i].recordTurn("stop", opencodeTime(idle))
 		}
-	}
-	if err := rows.Err(); err != nil {
-		axlog.Printf("opencode execution: %v", err)
-	}
+		return nil
+	})
 }
 
 func opencodeTime(value sql.NullInt64) time.Time {
@@ -349,10 +375,7 @@ func ensureOpencodeSidecar(db *sql.DB, s Session, fresh time.Time) string {
 			return ""
 		}
 	}
-	if os.MkdirAll(opencodeSidecarDir(), 0o700) != nil {
-		return ""
-	}
-	if axdir.WriteFileAtomic(path, []byte(b.String()), 0o600) != nil {
+	if os.MkdirAll(opencodeSidecarDir(), 0o700) != nil || axdir.WriteFileAtomic(path, []byte(b.String()), 0o600) != nil {
 		return ""
 	}
 	if !fresh.IsZero() {

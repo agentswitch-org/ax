@@ -5,13 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/agentswitch-org/ax/internal/adopt"
-	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/keys"
-	"github.com/agentswitch-org/ax/internal/mux"
-	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -34,8 +29,7 @@ func countRestoreKinds(items []RestoreItem) (regular, subagents int) {
 }
 
 func (p *picker) restoreBannerText() string {
-	n := p.restoreCount()
-	if n == 0 {
+	if p.restoreCount() == 0 {
 		return ""
 	}
 	regN, subN := countRestoreKinds(p.RestorePlan.Items)
@@ -43,23 +37,11 @@ func (p *picker) restoreBannerText() string {
 	var label string
 	switch {
 	case regN > 0 && subN > 0:
-		noun := "sessions"
-		if regN == 1 {
-			noun = "session"
-		}
-		label = fmt.Sprintf("↺ Restore %d %s (+%d sub)? (%s)", regN, noun, subN, key)
+		label = fmt.Sprintf("↺ Restore %d session%s (+%d sub)? (%s)", regN, plural(regN), subN, key)
 	case regN == 0 && subN > 0:
-		noun := "subagents"
-		if subN == 1 {
-			noun = "subagent"
-		}
-		label = fmt.Sprintf("↺ Restore %d %s? (%s)", subN, noun, key)
+		label = fmt.Sprintf("↺ Restore %d subagent%s? (%s)", subN, plural(subN), key)
 	default:
-		noun := "sessions"
-		if regN == 1 {
-			noun = "session"
-		}
-		label = fmt.Sprintf("↺ Restore %d %s? (%s)", regN, noun, key)
+		label = fmt.Sprintf("↺ Restore %d session%s? (%s)", regN, plural(regN), key)
 	}
 	return view.ANSI("1;36", label)
 }
@@ -71,41 +53,39 @@ func restoreSlotLabel(it RestoreItem) string {
 	if it.Action == "split_target" {
 		return "split"
 	}
-	return "new target"
+	return "new location"
+}
+
+func restoreItemTags(it RestoreItem) []string {
+	var tags []string
+	if it.Harness != "" {
+		tags = append(tags, it.Harness)
+	}
+	if it.Yolo {
+		tags = append(tags, "YOLO")
+	}
+	if it.Subagent {
+		tags = append(tags, "subagent")
+	}
+	if it.Inferred {
+		tags = append(tags, "inferred")
+	}
+	return tags
 }
 
 func restoreMatches(items []RestoreItem, query string) []int {
-	matches := make([]int, len(items))
-	for i := range matches {
-		matches[i] = i
-	}
-	q := strings.TrimSpace(query)
-	if q == "" {
-		return matches
-	}
-	pattern := fuzzy.Compile(q)
-	return appendMatches(matches[:0], matches, func(i int) bool {
-		it := items[i]
-		var extra strings.Builder
-		extra.WriteString(it.Target)
-		extra.WriteByte(' ')
-		extra.WriteString(it.Title)
-		extra.WriteByte(' ')
-		extra.WriteString(it.Harness)
-		extra.WriteByte(' ')
-		extra.WriteString(it.SessionID)
-		extra.WriteByte(' ')
-		extra.WriteString(restoreSlotLabel(it))
+	return filterIndices(items, query, func(it RestoreItem) string {
+		parts := []string{it.Target, it.Title, it.Harness, it.SessionID, restoreSlotLabel(it)}
 		if it.Yolo {
-			extra.WriteString(" yolo")
+			parts = append(parts, "yolo")
 		}
 		if it.Subagent {
-			extra.WriteString(" subagent")
+			parts = append(parts, "subagent")
 		}
 		if it.Inferred {
-			extra.WriteString(" inferred")
+			parts = append(parts, "inferred")
 		}
-		return pattern.Matches(extra.String())
+		return strings.Join(parts, " ")
 	})
 }
 
@@ -120,15 +100,7 @@ func countSelectedRestore(selected []bool) int {
 }
 
 func allMatchesSelected(selected []bool, matches []int) bool {
-	if len(matches) == 0 {
-		return false
-	}
-	for _, idx := range matches {
-		if !selected[idx] {
-			return false
-		}
-	}
-	return true
+	return len(matches) > 0 && !slices.ContainsFunc(matches, func(idx int) bool { return !selected[idx] })
 }
 
 func onlyRegularMatchesSelected(items []RestoreItem, selected []bool, matches []int) bool {
@@ -152,31 +124,14 @@ func toggleRestoreSessions(items []RestoreItem, selected []bool, matches []int) 
 	if len(matches) == 0 {
 		return
 	}
-	_, subTotal := countRestoreKinds(items)
-	if subTotal == 0 {
+	if _, subTotal := countRestoreKinds(items); subTotal == 0 {
 		toggleAllRestore(selected, matches)
 		return
 	}
-	hasReg := false
+	hasReg := slices.ContainsFunc(matches, func(idx int) bool { return !items[idx].Subagent })
+	clearAll := !hasReg || onlyRegularMatchesSelected(items, selected, matches)
 	for _, idx := range matches {
-		if !items[idx].Subagent {
-			hasReg = true
-			break
-		}
-	}
-	if !hasReg {
-		for _, idx := range matches {
-			selected[idx] = false
-		}
-		return
-	}
-	clearAll := onlyRegularMatchesSelected(items, selected, matches)
-	for _, idx := range matches {
-		if items[idx].Subagent {
-			selected[idx] = false
-		} else {
-			selected[idx] = !clearAll
-		}
+		selected[idx] = !items[idx].Subagent && !clearAll
 	}
 }
 
@@ -200,16 +155,16 @@ func selectedRestoreItems(items []RestoreItem, selected []bool) []RestoreItem {
 	return out
 }
 
-func (p *picker) restoreBodyRows() int {
-	if p.sc == nil {
-		return 12
-	}
-	return max(3, min(14, p.sc.rows-12))
-}
+func (p *picker) restoreBodyRows() int { return p.backupBodyRows() }
 
 func (p *picker) openRestoreModal() {
 	if p.OnRestore == nil {
-		p.notice = "Restore is unavailable for this multiplexer"
+		p.notice = "Restore is unavailable for this Client"
+		return
+	}
+	if p.PlanRestore != nil && !p.restoreChecked && len(p.RestorePlan.Items) == 0 {
+		p.kickReindex()
+		p.flash("Checking for Sessions to restore")
 		return
 	}
 	items := slices.Clone(p.RestorePlan.Items)
@@ -224,134 +179,106 @@ func (p *picker) openRestoreModal() {
 	selected := make([]bool, len(items))
 	query, notice := "", ""
 	menu := &menuState{filter: filterNormal}
+	defer menu.stopHold()
+	tryRestore := func() bool {
+		chosen := selectedRestoreItems(items, selected)
+		if len(chosen) == 0 {
+			notice = "Select at least one session to restore"
+			return false
+		}
+		p.executeRestore(chosen)
+		return true
+	}
 	for {
 		matches := restoreMatches(items, query)
 		bodyRows := p.restoreBodyRows()
 		menu.viewport(len(matches), bodyRows)
-		box := p.restoreModalBox(items, matches, selected, query, notice, menu)
-		p.sc.render(p.overlay(box))
+		p.sc.render(p.overlay(p.restoreModalBox(items, matches, selected, query, notice, menu)))
 		e, handled := menu.nextFiltered(p.sc, len(matches), ev{t: evAction, r: 't'})
 		notice = ""
-		if handled {
+		if handled || menu.handleFilterModalKey(&query, e) {
 			continue
 		}
-		curIdx := -1
-		if len(matches) > 0 && menu.cursor >= 0 && menu.cursor < len(matches) {
-			curIdx = matches[menu.cursor]
-		}
-		switch e.t {
-		case evCtrlC:
+		curIdx := menu.matchIndex(matches)
+		if e.t == evCtrlC {
 			return
-		case evEsc:
+		}
+		if e.t == evEsc {
 			if query != "" {
 				query, menu.cursor, menu.top = "", 0, 0
 				continue
 			}
 			return
-		case evEnter:
-			if !menu.filter.navigating() {
-				menu.filter = filterNormal
-				continue
+		}
+		if e.t == evEnter {
+			if tryRestore() {
+				return
 			}
-			chosen := selectedRestoreItems(items, selected)
-			if len(chosen) == 0 {
-				notice = "Select at least one session to restore"
-				continue
-			}
-			p.executeRestore(chosen)
-			return
-		case evBack:
-			if !menu.filter.navigating() {
-				query, menu.cursor, menu.top = dropLastRune(query), 0, 0
-			}
-		case evAction:
+			continue
+		}
+		if e.t == evCtrl {
 			switch e.r {
-			case 't':
-				if curIdx >= 0 {
-					selected[curIdx] = !selected[curIdx]
-				}
-			case 'a':
-				toggleRestoreSessions(items, selected, matches)
-			case 's':
-				toggleAllRestore(selected, matches)
-			case 'c':
-				clear(selected)
-			case 'r':
-				chosen := selectedRestoreItems(items, selected)
-				if len(chosen) == 0 {
-					notice = "Select at least one session to restore"
-					continue
-				}
-				p.executeRestore(chosen)
-				return
-			case 'x':
-				p.dismissRestore()
-				return
-			case 'q':
-				return
-			}
-		case evCtrl:
-			switch e.r {
-			case 'h':
-				if !menu.filter.navigating() {
-					query, menu.cursor, menu.top = dropLastRune(query), 0, 0
-				}
-			case 'u':
-				if query != "" {
+			case 'u', 'b', 'd', 'f':
+				if e.r == 'u' && query != "" {
 					query, menu.cursor, menu.top = "", 0, 0
 				} else if len(matches) > 0 {
-					menu.cursor = max(0, menu.cursor-max(1, bodyRows/2))
-				}
-			case 'b':
-				if len(matches) > 0 {
-					menu.cursor = max(0, menu.cursor-bodyRows)
-				}
-			case 'd':
-				if len(matches) > 0 {
-					menu.cursor = min(len(matches)-1, menu.cursor+max(1, bodyRows/2))
-				}
-			case 'f':
-				if len(matches) > 0 {
-					menu.cursor = min(len(matches)-1, menu.cursor+bodyRows)
+					delta := bodyRows
+					if e.r == 'u' || e.r == 'd' {
+						delta = max(1, bodyRows/2)
+					}
+					if e.r == 'u' || e.r == 'b' {
+						delta = -delta
+					}
+					menu.cursor = clamp(menu.cursor+delta, 0, len(matches)-1)
 				}
 			case 'a':
 				if menu.filter.navigating() {
 					toggleRestoreSessions(items, selected, matches)
 				}
 			}
-		case evRune:
-			if !menu.filter.navigating() {
-				query += string(e.r)
-				menu.cursor, menu.top = 0, 0
-				continue
-			}
+			continue
+		}
+		var act rune
+		if e.t == evAction {
+			act = e.r
+		} else if e.t == evRune {
 			switch e.r {
-			case '/':
-				menu.filter = filterInsert
 			case ' ':
-				if curIdx >= 0 {
-					selected[curIdx] = !selected[curIdx]
-				}
+				act = 't'
 			case 'a', 'A':
-				toggleRestoreSessions(items, selected, matches)
+				act = 'a'
 			case 's', 'S':
-				toggleAllRestore(selected, matches)
+				act = 's'
 			case 'c', 'C':
-				clear(selected)
+				act = 'c'
 			case 'y', 'Y', 'r', 'R':
-				chosen := selectedRestoreItems(items, selected)
-				if len(chosen) == 0 {
-					notice = "Select at least one session to restore"
-					continue
-				}
-				p.executeRestore(chosen)
-				return
+				act = 'r'
 			case 'd', 'D':
-				p.dismissRestore()
-				return
+				act = 'x'
 			case 'n', 'N', 'q':
+				act = 'q'
+			}
+		}
+		switch act {
+		case 't':
+			if curIdx >= 0 {
+				selected[curIdx] = !selected[curIdx]
+			}
+		case 'a':
+			toggleRestoreSessions(items, selected, matches)
+		case 's':
+			toggleAllRestore(selected, matches)
+		case 'c':
+			clear(selected)
+		case 'r':
+			if tryRestore() {
 				return
 			}
+		case 'x':
+			p.dismissRestore()
+			return
+		case 'q':
+			return
 		}
 	}
 }
@@ -388,36 +315,18 @@ func (p *picker) restoreModalBox(items []RestoreItem, matches []int, selected []
 			idx := matches[i]
 			it := items[idx]
 			checked := idx < len(selected) && selected[idx]
-			box := "[ ]"
-			if checked {
-				box = "[x]"
-			}
-			var tags []string
-			if it.Harness != "" {
-				tags = append(tags, it.Harness)
-			}
-			if it.Yolo {
-				tags = append(tags, "YOLO")
-			}
-			if it.Subagent {
-				tags = append(tags, "subagent")
-			}
-			if it.Inferred {
-				tags = append(tags, "inferred")
-			}
 			meta := ""
-			if len(tags) > 0 {
+			if tags := restoreItemTags(it); len(tags) > 0 {
 				meta = " (" + strings.Join(tags, ", ") + ")"
 			}
-			row := fmt.Sprintf(" %s %s [%s] → %s%s", box, cmp.Or(it.Target, "target"), restoreSlotLabel(it), cmp.Or(it.Title, it.SessionID), meta)
+			row := fmt.Sprintf(" %s %s [%s] → %s%s", checkBox(checked), cmp.Or(it.Target, "location"), restoreSlotLabel(it), cmp.Or(it.Title, it.SessionID), meta)
 			clipped := view.Clip(row, inner)
 			if i == menu.cursor {
-				body = append(body, view.HighlightRow(clipped, inner, true))
+				clipped = view.HighlightRow(clipped, inner, true)
 			} else if !checked {
-				body = append(body, view.ANSI("2", clipped))
-			} else {
-				body = append(body, clipped)
+				clipped = view.ANSI("2", clipped)
 			}
+			body = append(body, clipped)
 		}
 	}
 
@@ -446,8 +355,7 @@ func (p *picker) restoreModalBox(items []RestoreItem, matches []int, selected []
 	} else if len(statusParts) > 0 {
 		help = strings.Join(statusParts, " · ") + " · " + help
 	}
-	menu.hints = nil
-	menu.hintLine = view.Clip(help, inner)
+	menu.hints, menu.hintLine = nil, view.Clip(help, inner)
 
 	restoreLbl := fmt.Sprintf(" restore %d ", selCount)
 	if selCount > 0 {
@@ -455,6 +363,7 @@ func (p *picker) restoreModalBox(items []RestoreItem, matches []int, selected []
 	} else {
 		restoreLbl = view.ANSI("2", restoreLbl)
 	}
+	controls := []menuControl{{text: restoreLbl, event: ev{t: evAction, r: 'r'}}}
 	if subTotal > 0 {
 		sessLbl := " sessions (a) "
 		if onlyRegularMatchesSelected(items, selected, matches) {
@@ -464,27 +373,20 @@ func (p *picker) restoreModalBox(items []RestoreItem, matches []int, selected []
 		if allMatchesSelected(selected, matches) {
 			allSubLbl = " none (s) "
 		}
-		menu.controls = []menuControl{
-			{text: restoreLbl, event: ev{t: evAction, r: 'r'}},
-			{text: sessLbl, event: ev{t: evAction, r: 'a'}},
-			{text: allSubLbl, event: ev{t: evAction, r: 's'}},
-			{text: " dismiss (d) ", event: ev{t: evAction, r: 'x'}},
-			{text: " cancel ", event: ev{t: evAction, r: 'q'}},
-		}
+		controls = append(controls, menuControl{text: sessLbl, event: ev{t: evAction, r: 'a'}}, menuControl{text: allSubLbl, event: ev{t: evAction, r: 's'}})
 	} else {
 		allLbl := " all (a) "
 		if allMatchesSelected(selected, matches) {
 			allLbl = " none (a) "
 		}
-		menu.controls = []menuControl{
-			{text: restoreLbl, event: ev{t: evAction, r: 'r'}},
-			{text: allLbl, event: ev{t: evAction, r: 'a'}},
-			{text: " dismiss (d) ", event: ev{t: evAction, r: 'x'}},
-			{text: " cancel ", event: ev{t: evAction, r: 'q'}},
-		}
+		controls = append(controls, menuControl{text: allLbl, event: ev{t: evAction, r: 'a'}})
 	}
-	footer := []string{view.ANSI("2", view.Clip(help, inner))}
-	return menu.box(p.sc, inner, heading, body, footer)
+	menu.controls = append(controls, menuControl{text: " dismiss (d) ", event: ev{t: evAction, r: 'x'}}, menuControl{text: " cancel ", event: ev{t: evAction, r: 'q'}})
+	return menu.box(p.sc, inner, heading, body, []string{view.ANSI("2", view.Clip(help, inner))})
+}
+
+func restoreItemKey(it RestoreItem) string {
+	return fmt.Sprintf("%s|%s|%s|%d|%s", it.SessionID, it.Target, it.PaneID, it.PaneIndex, it.Action)
 }
 
 func (p *picker) executeRestore(items []RestoreItem) {
@@ -497,27 +399,18 @@ func (p *picker) executeRestore(items []RestoreItem) {
 	} else {
 		done := make(map[string]bool, len(items))
 		for _, it := range items {
-			done[fmt.Sprintf("%s|%s|%s|%d|%s", it.SessionID, it.Target, it.PaneID, it.PaneIndex, it.Action)] = true
+			done[restoreItemKey(it)] = true
 		}
-		var rem []RestoreItem
-		for _, it := range p.RestorePlan.Items {
-			if !done[fmt.Sprintf("%s|%s|%s|%d|%s", it.SessionID, it.Target, it.PaneID, it.PaneIndex, it.Action)] {
-				rem = append(rem, it)
-			}
-		}
-		p.RestorePlan.Items = rem
+		p.RestorePlan.Items = slices.DeleteFunc(p.RestorePlan.Items, func(it RestoreItem) bool { return done[restoreItemKey(it)] })
 	}
-	if err != nil {
+	switch {
+	case err != nil:
 		p.reportError("restore: ", err)
-	} else if failed > 0 {
+	case failed > 0:
 		p.notice = fmt.Sprintf("Restored %d, %d failed", restored, failed)
-	} else if restored > 0 {
-		noun := "sessions"
-		if restored == 1 {
-			noun = "session"
-		}
-		p.flash(fmt.Sprintf("Restored %d %s", restored, noun))
-	} else {
+	case restored > 0:
+		p.flash(fmt.Sprintf("Restored %d session%s", restored, plural(restored)))
+	default:
 		p.flash("Nothing to restore")
 	}
 	p.kickReindex()
@@ -529,39 +422,4 @@ func (p *picker) dismissRestore() {
 		p.reportError("restore dismiss: ", p.OnDismissRestore())
 	}
 	p.flash("Dismissed restore prompt")
-}
-
-func recordMetaPaneOccupancy(inventories []*mux.Inventory, sessions []session.Session, rows map[string]view.RowMeta) {
-	if len(inventories) == 0 || inventories[0] == nil {
-		return
-	}
-	inv := inventories[0]
-	now := time.Now().UTC()
-	byKey := make(map[string]session.Session, len(sessions))
-	for _, s := range sessions {
-		if s.LivePane == "" {
-			byKey[session.Key(s)] = s
-		}
-	}
-	for key, pane := range inv.LiveSessions {
-		if !pane.Location.IsTarget() || adopt.IsNativeID(key) {
-			continue
-		}
-		hName := ""
-		yolo := false
-		if s, ok := byKey[key]; ok {
-			hName = s.Harness
-			if m, ok := rows[key]; ok {
-				yolo = m.Yolo
-			}
-		} else if strings.Contains(key, "/") {
-			hName = "ssh"
-			if m, ok := rows[key]; ok {
-				yolo = m.Yolo
-			}
-		} else {
-			continue
-		}
-		inv.RecordPaneBinding(pane, key, hName, yolo, now)
-	}
 }

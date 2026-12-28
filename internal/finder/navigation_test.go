@@ -25,7 +25,7 @@ func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
 	}, nil)
 	p.archive = retention.ActiveOnly
 	p.recompute()
-	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork"}) || p.stateLabel() != "All" {
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork"}) || p.stateLabel() != "Top-level" {
 		t.Fatalf("default includes delegation, archived, or hides forks: %v, %s", got, p.stateLabel())
 	}
 	chooseViewForTest(t, p, keys.Scope, "All + subagents")
@@ -33,7 +33,7 @@ func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
 		t.Fatalf("All + subagents hid local or remote subagents: %v", got)
 	}
 	p.resetView()
-	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork"}) || p.stateLabel() != "All" {
+	if got := testMatchIDs(p); !slices.Equal(got, []string{"root", "fork"}) || p.stateLabel() != "Top-level" {
 		t.Fatalf("reset did not restore default view: %v", got)
 	}
 	out, err := os.CreateTemp(t.TempDir(), "terminal")
@@ -44,8 +44,8 @@ func TestDefaultViewHidesDelegationButKeepsForks(t *testing.T) {
 	p.sc = &screen{out: out, cols: 120, rows: 24, events: make(chan ev, 2)}
 	p.sc.events <- ev{t: evEsc}
 	p.cycleNavControl("state")
-	if p.stateLabel() != "Live" {
-		t.Fatalf("mouse state cycle did not advance to Live: %s", p.stateLabel())
+	if p.stateLabel() != "Live top-level" {
+		t.Fatalf("mouse state cycle did not advance to Live top-level: %s", p.stateLabel())
 	}
 }
 
@@ -74,7 +74,9 @@ func TestStateFiltersDoNotIncludeInactiveGroupMembers(t *testing.T) {
 }
 
 func TestStopFailureRemainsVisible(t *testing.T) {
-	p := newTestPicker([]session.Session{{Details: session.Details{ID: "fixture"}}}, nil)
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "fixture"}}}, map[string]view.RowMeta{
+		"fixture": {Runtime: state.Runtime{State: state.Live}},
+	})
 	out, err := os.CreateTemp(t.TempDir(), "terminal")
 	if err != nil {
 		t.Fatal(err)
@@ -88,8 +90,78 @@ func TestStopFailureRemainsVisible(t *testing.T) {
 		}
 		return errors.New("fixture: transport failed")
 	}
-	if p.killSel() || !strings.Contains(view.StripANSI(p.footerLine()), "stop: fixture: transport failed") {
-		t.Fatalf("stop failure was hidden: %q", p.footerLine())
+	if p.killSel() || len(testMatchIDs(p)) != 0 {
+		t.Fatal("stop did not dismiss selection")
+	}
+	if frame := view.StripANSI(strings.Join(p.frameLines(), "\n")); !strings.Contains(frame, "stop unconfirmed: fixture: transport failed") {
+		t.Fatalf("stop failure was hidden: %q", frame)
+	}
+}
+
+func TestRemovalNeverSubstitutesCursorForMissingMarks(t *testing.T) {
+	p := newTestPicker([]session.Session{{Details: session.Details{ID: "live"}}}, map[string]view.RowMeta{
+		"live": {Runtime: state.Runtime{State: state.Live}},
+	})
+	p.confirmFn = func(msg string) bool { t.Fatalf("unsafe prompt: %s", msg); return true }
+	p.OnArchive = func([]ArchiveChange) map[string]error { t.Fatal("archived a different selection"); return nil }
+	p.marks["gone"] = true
+	for _, action := range []keys.Action{keys.Kill, keys.ToggleArchived} {
+		p.dispatch(action)
+		if !p.marks["gone"] || p.matchIndexOf("live") < 0 || !strings.Contains(p.notice, "Sessions changed") {
+			t.Fatalf("lost selection after %s: %v, %q", action, p.marks, p.notice)
+		}
+	}
+}
+
+func TestKillSelectionOnlyStopsConfirmedLiveOwners(t *testing.T) {
+	rows := []session.Session{
+		{Details: session.Details{ID: "live"}},
+		{Details: session.Details{ID: "saved"}},
+		{Details: session.Details{ID: "pane"}, LivePane: "%2", ArchiveOwner: "owner"},
+		{Details: session.Details{ID: "journal"}, ObservedOnly: true},
+	}
+	meta := map[string]view.RowMeta{"saved": {}}
+	for _, id := range []string{"live", "pane", "journal"} {
+		meta[id] = view.RowMeta{Runtime: state.Runtime{State: state.Live}}
+	}
+	p := newTestPicker(rows, meta)
+	for _, row := range rows {
+		p.marks[row.ID] = true
+	}
+	confirmed, stopped, archived := false, false, false
+	p.confirmFn = func(msg string) bool {
+		if !strings.Contains(msg, "Stop 1 live Session") || !strings.Contains(msg, "archive") {
+			t.Fatal(msg)
+		}
+		return confirmed
+	}
+	p.OnArchive = func(changes []ArchiveChange) map[string]error {
+		if !confirmed || len(testMatchIDs(p)) != 0 || len(changes) != len(rows) {
+			t.Fatalf("archive before dismissal or wrong selection: %+v", changes)
+		}
+		archived = true
+		return nil
+	}
+	p.OnKill = func(sel []session.Session) error {
+		if !confirmed || len(testMatchIDs(p)) != 0 || len(sel) != 1 || sel[0].ID != "live" {
+			t.Fatalf("unsafe stop: %+v", sel)
+		}
+		stopped = true
+		return nil
+	}
+	p.dispatch(keys.Kill)
+	if len(p.selection()) != len(rows) || stopped || archived {
+		t.Fatal("cancel changed selection or ran callbacks")
+	}
+	confirmed = true
+	p.dispatch(keys.Kill)
+	if !stopped || !archived || len(testMatchIDs(p)) != 0 {
+		t.Fatalf("confirmed selection not removed: %v %q", testMatchIDs(p), p.notice)
+	}
+	p.archive = retention.ArchivedOnly
+	p.recompute()
+	if len(testMatchIDs(p)) != len(rows) {
+		t.Fatal("archived Sessions are not recoverable")
 	}
 }
 
@@ -278,7 +350,7 @@ func TestHeaderKeepsCountsAndFiltersOnNarrowScreen(t *testing.T) {
 	header := view.StripANSI(p.frameLines()[0])
 	toolbar := view.StripANSI(p.frameLines()[p.geometry().toolbar.y])
 	last := -1
-	for _, want := range []string{"Mux: herdr-app", "1/2 sessions"} {
+	for _, want := range []string{"Client: herdr-app", "1/2 sessions"} {
 		idx := strings.Index(header, want)
 		if idx <= last {
 			t.Fatalf("80-column header missing or out of order %q: %q", want, header)
@@ -375,24 +447,24 @@ func TestStateHotkeyCyclesAndPreviews(t *testing.T) {
 	)
 	p.scope, p.archive, p.cursor = scopeMain, retention.ActiveOnly, 1
 	frame := runViewKeys(t, p, "t", "esc")
-	for _, want := range []string{"State: ↻ Live", "› Live", "t cycle", "i search", "Esc close"} {
+	for _, want := range []string{"State: ↻ Live top-level", "› Live top-level", "t cycle", "i search", "Esc close"} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("opening toggle missing %q:\n%s", want, frame)
 		}
 	}
-	if p.stateLabel() != "Live" {
+	if p.stateLabel() != "Live top-level" {
 		t.Fatalf("Esc lost opening toggle: %s", p.stateLabel())
 	}
 	// Cycle through empty views and wrap without losing the cursor.
 	runViewKeys(t, p, "t", "t", "t", "t", "t", "t", "t", "t", "esc")
-	if p.stateLabel() != "All" || p.cursor != 1 {
+	if p.stateLabel() != "Top-level" || p.cursor != 1 {
 		t.Fatalf("after wrap: state=%s cursor=%d", p.stateLabel(), p.cursor)
 	}
 	p.locations.scope = "tmux:test"
 	p.scope, p.archive = scopeAll, retention.ArchivedOnly
 	p.km = keys.Build(map[string][]string{"scope": {"j"}, "archive": {"ctrl-y"}})
 	frame = runViewKeys(t, p, "ctrl-y", "t", "esc")
-	if p.stateLabel() != "All" || !strings.Contains(frame, "j cycle") {
+	if p.stateLabel() != "Top-level" || !strings.Contains(frame, "j cycle") {
 		t.Fatalf("custom bindings or wrap missing:\n%s", frame)
 	}
 	runViewKeys(t, p, "j", "j", "ctrl-y", "esc")
@@ -429,7 +501,7 @@ func TestPlainViewPopupKeepsTypeAhead(t *testing.T) {
 	p.Config.PopupVim = new(bool)
 	p.scope, p.archive = scopeMain, retention.ActiveOnly
 	runViewKeys(t, p, "t", "esc")
-	if p.stateLabel() != "All" {
+	if p.stateLabel() != "Top-level" {
 		t.Fatal("plain popup toggled on cancel")
 	}
 	runViewKeys(t, p, "t", "w", "o", "enter")

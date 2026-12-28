@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -313,8 +314,14 @@ func TestNoMuxMultiStillPrints(t *testing.T) {
 	if len(*local) != 0 || len(*remote) != 0 {
 		t.Fatalf("multi no-mux pick must exec nothing, got local=%v remote=%v", *local, *remote)
 	}
-	if !strings.Contains(out, "claude --resume 'one'") || !strings.Contains(out, "claude --resume 'two'") {
-		t.Errorf("multi no-mux pick must print both resume commands, got:\n%s", out)
+	for _, id := range []string{"one", "two"} {
+		want := "claude --resume '" + id + "'"
+		if broker.Available() {
+			want = nativeShellCommand(attachArgs(id, new(string), self()))
+		}
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in:\n%s", want, out)
+		}
 	}
 }
 

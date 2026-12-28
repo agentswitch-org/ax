@@ -210,11 +210,15 @@ func TestSettingStopsPendingEvents(t *testing.T) {
 	}
 }
 
-func TestSavedMenuObservationsResolveWithoutAnotherWalkthrough(t *testing.T) {
+func TestSavedTmuxActionsResolveWithoutAnotherWalkthrough(t *testing.T) {
 	dir := t.TempDir()
 	id := digest("menu-profile")
-	h := History{ID: id, Prefix: "C-s", Configured: 3}
-	for src, action := range menuActions {
+	h := History{ID: id, Prefix: "C-s", ConfiguredBindings: []Binding{
+		{Table: "prefix", Key: ",", Action: "unsupported command-prompt", Signature: digest(`command-prompt -I "#W" { rename-window "%%" }`)},
+		{Table: "prefix", Key: ";", Action: "last-pane", Signature: digest("last-pane")},
+		{Table: "prefix", Key: "L", Action: "last-pane", Signature: digest("last-pane -t :1")},
+	}}
+	for src, action := range tmuxExactActions {
 		h.Observed = append(h.Observed, Observation{Binding: Binding{Table: "prefix", Key: "s", Signature: digest(src), Action: "unsupported " + strings.Fields(src)[0]}, Count: 2})
 		if classify(src) != action {
 			t.Errorf("unrecognized source menu %s", action)
@@ -230,6 +234,9 @@ func TestSavedMenuObservationsResolveWithoutAnotherWalkthrough(t *testing.T) {
 	got, err := readHistory(dir, id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if bs := got.ConfiguredBindings; bs[0].Action != "rename-window" || bs[1].Action != "last-pane" || bs[2].Action != "unsupported last-pane" {
+		t.Fatalf("incorrectly resolved saved commands: %+v", bs)
 	}
 	for _, b := range got.Observed {
 		if strings.HasPrefix(b.Action, "unsupported ") || b.Count != 2 {

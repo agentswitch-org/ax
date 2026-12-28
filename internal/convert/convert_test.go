@@ -2,6 +2,7 @@ package convert
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -422,6 +423,29 @@ func TestCodexRollbackExcludesDiscardedContent(t *testing.T) {
 	}
 }
 
+func TestRejectMalformedDestinationIDs(t *testing.T) {
+	c := conversionFixture(t)
+	for _, tc := range []struct{ format, id string }{
+		{"pi", "11111111111141118111111111111111"},
+		{"omp", "{11111111-1111-4111-8111-111111111111}"},
+		{"opencode", "ses_"},
+		{"opencode", "ses_bad.id"},
+		{"opencode", "ses_" + strings.Repeat("a", 129)},
+	} {
+		root := t.TempDir()
+		h := targetHarness(tc.format, root)
+		if tc.format == "opencode" {
+			h.DB = config.StringList{filepath.Join(root, "opencode.db")}
+		}
+		if _, err := WriteWithID(c, h, tc.id, true); err == nil || !strings.Contains(err.Error(), "Session ID") {
+			t.Fatalf("%s accepted %q: %v", tc.format, tc.id, err)
+		}
+		if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+			t.Fatalf("%s wrote before rejecting %q: %v %v", tc.format, tc.id, files, err)
+		}
+	}
+}
+
 func TestConversionCollisionPreservesExistingTranscript(t *testing.T) {
 	c := Conversation{Source: session.Session{Details: session.Details{Dir: t.TempDir()}}, Messages: []Message{{Role: "user", Parts: []Part{{Kind: "text", Text: "original history"}}}}}
 	target := targetHarness("claude", t.TempDir())
@@ -469,5 +493,34 @@ func TestWriteFileExclusiveInRootBlocksTraversalAndSymlinkEscape(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outside, "p", "escape.jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("symlink escape created outside file: %v", err)
+	}
+}
+
+func TestEnsureOpenCodeV2SchemaIdempotent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for i := range 2 {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsureOpenCodeV2Schema(tx); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("pass %d: EnsureOpenCodeV2Schema: %v", i, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{"session_v2", "session_message", "session_part"} {
+		var name string
+		if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, want).Scan(&name); err != nil || name != want {
+			t.Fatalf("missing table %q: %v", want, err)
+		}
 	}
 }

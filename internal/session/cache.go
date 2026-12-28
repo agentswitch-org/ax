@@ -48,6 +48,12 @@ type dbCacheEntry struct {
 	Sessions     []Session       `json:"s,omitempty"`
 	AgyRows      []agySummaryRow `json:"ar,omitempty"`
 	AgySubagents map[string]bool `json:"as,omitempty"`
+
+	OpenCodeUpdated []int64 `json:"ou,omitempty"` // aligned with Sessions; private fields aren't serialized
+}
+
+func (c dbCacheEntry) matches(dbMTime, dbSize, walMTime, walSize int64) bool {
+	return c.DBMTime == dbMTime && c.DBSize == dbSize && c.WALMTime == walMTime && c.WALSize == walSize
 }
 
 type indexCache struct {
@@ -56,8 +62,10 @@ type indexCache struct {
 	DBEntries map[string]dbCacheEntry `json:"d,omitempty"`
 }
 
+var indexCacheFile = fmt.Sprintf("index-v%d.json", cacheVersion)
+
 func indexCachePath() string {
-	return axdir.StatePath(fmt.Sprintf("index-v%d.json", cacheVersion))
+	return axdir.StatePath(indexCacheFile)
 }
 
 func dbFileStamp(path string) (dbMTime, dbSize, walMTime, walSize int64, ok bool) {
@@ -72,28 +80,39 @@ func dbFileStamp(path string) (dbMTime, dbSize, walMTime, walSize int64, ok bool
 	return dbMTime, dbSize, walMTime, walSize, true
 }
 
+type transcriptStamp struct {
+	stamp        axdir.FileStamp
+	updatesStamp axdir.FileStamp
+	usageStamp   axdir.FileStamp
+	settled      bool
+}
+
 var loaded struct {
 	sync.Mutex
-	path      string
-	mtime     int64
-	size      int64
-	entries   map[string]cacheEntry
-	dbEntries map[string]dbCacheEntry
+	path       string
+	mtime      int64
+	size       int64
+	stamp      axdir.FileStamp
+	entries    map[string]cacheEntry
+	dbEntries  map[string]dbCacheEntry
+	fileStamps map[string]transcriptStamp
+	gen        uint64
 }
 
 func loadIndexCache() map[string]cacheEntry {
-	entries, _ := loadIndexCaches()
+	entries, _, _, _ := loadIndexCaches()
 	return entries
 }
 
-func loadIndexCaches() (map[string]cacheEntry, map[string]dbCacheEntry) {
+func loadIndexCaches() (map[string]cacheEntry, map[string]dbCacheEntry, map[string]transcriptStamp, uint64) {
 	p := indexCachePath()
+	st, err := axdir.StatPath(p)
 	loaded.Lock()
 	defer loaded.Unlock()
-	if fi, err := os.Stat(p); err == nil {
-		mt := fi.ModTime().UnixNano()
-		if loaded.entries != nil && loaded.path == p && loaded.mtime == mt && loaded.size == fi.Size() {
-			return loaded.entries, loaded.dbEntries
+	if err == nil {
+		mt := st.MTimeNano()
+		if loaded.entries != nil && loaded.path == p && loaded.mtime == mt && loaded.size == st.Size && loaded.stamp == st {
+			return loaded.entries, loaded.dbEntries, loaded.fileStamps, loaded.gen
 		}
 		var c indexCache
 		if axdir.ReadJSON(p, &c) == nil && c.Version == cacheVersion && c.Entries != nil {
@@ -101,33 +120,52 @@ func loadIndexCaches() (map[string]cacheEntry, map[string]dbCacheEntry) {
 				c.DBEntries = map[string]dbCacheEntry{}
 			}
 			loaded.entries, loaded.dbEntries, loaded.mtime = c.Entries, c.DBEntries, mt
-			loaded.path, loaded.size = p, fi.Size()
-			return c.Entries, c.DBEntries
+			loaded.path, loaded.size, loaded.stamp = p, st.Size, st
+			loaded.fileStamps = nil
+			loaded.gen++
+			return c.Entries, c.DBEntries, nil, loaded.gen
 		}
 	}
 	loaded.entries = nil
 	loaded.dbEntries = nil
-	return map[string]cacheEntry{}, map[string]dbCacheEntry{}
+	loaded.fileStamps = nil
+	loaded.stamp = axdir.FileStamp{}
+	loaded.gen++
+	return map[string]cacheEntry{}, map[string]dbCacheEntry{}, nil, loaded.gen
 }
 
-func saveIndexCache(m map[string]cacheEntry, dbm map[string]dbCacheEntry) {
+func updateLoadedFileStamps(gen uint64, stamps map[string]transcriptStamp) {
+	loaded.Lock()
+	if loaded.entries != nil && loaded.gen == gen {
+		loaded.fileStamps = stamps
+	}
+	loaded.Unlock()
+}
+
+func saveIndexCache(m map[string]cacheEntry, dbm map[string]dbCacheEntry, stamps map[string]transcriptStamp) {
 	axdir.State()
 	p := indexCachePath()
 	if dbm == nil {
 		dbm = map[string]dbCacheEntry{}
 	}
 	if axdir.WriteJSON(p, indexCache{Version: cacheVersion, Entries: m, DBEntries: dbm}) == nil {
+		st, err := axdir.StatPath(p)
 		loaded.Lock()
-		if fi, err := os.Stat(p); err == nil {
+		if err == nil {
 			loaded.path = p
-			loaded.mtime = fi.ModTime().UnixNano()
-			loaded.size = fi.Size()
+			loaded.mtime = st.MTimeNano()
+			loaded.size = st.Size
+			loaded.stamp = st
 			loaded.entries = m
 			loaded.dbEntries = dbm
+			loaded.fileStamps = stamps
 		} else {
 			loaded.entries = nil
 			loaded.dbEntries = nil
+			loaded.fileStamps = nil
+			loaded.stamp = axdir.FileStamp{}
 		}
+		loaded.gen++
 		loaded.Unlock()
 	}
 }

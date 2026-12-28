@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
@@ -16,9 +18,8 @@ func TestSeedProjectLabelFromOrigin(t *testing.T) {
 		t.Fatalf("git remote add: %v: %s", err, out)
 	}
 
-	got := seedProjectLabel(nil, dir)
-	if v := session.LabelValue(got, "project"); v != "widgets" {
-		t.Fatalf("project = %q, want widgets: %v", v, got)
+	if got := service.MuxGroup("project", nil, dir); got != "widgets" {
+		t.Fatalf("project = %q, want widgets", got)
 	}
 }
 
@@ -26,20 +27,16 @@ func TestSeedProjectLabelFromToplevel(t *testing.T) {
 	dir := t.TempDir()
 	initGitRepo(t, dir)
 
-	got := seedProjectLabel(nil, dir)
-	want := filepath.Base(dir)
-	if v := session.LabelValue(got, "project"); v != want {
-		t.Fatalf("project = %q, want %q (toplevel base name): %v", v, want, got)
+	if got := service.MuxGroup("project", nil, dir); got != filepath.Base(dir) {
+		t.Fatalf("project = %q, want %q (toplevel base name)", got, filepath.Base(dir))
 	}
 }
 
 func TestSeedProjectLabelNotGitRepo(t *testing.T) {
 	dir := t.TempDir()
 
-	got := seedProjectLabel(nil, dir)
-	want := filepath.Base(dir)
-	if v := session.LabelValue(got, "project"); v != want {
-		t.Fatalf("project = %q, want %q (dir base name): %v", v, want, got)
+	if got := service.MuxGroup("project", nil, dir); got != filepath.Base(dir) {
+		t.Fatalf("project = %q, want %q (dir base name)", got, filepath.Base(dir))
 	}
 }
 
@@ -50,50 +47,97 @@ func TestSeedProjectLabelDoesNotOverride(t *testing.T) {
 		t.Fatalf("git remote add: %v: %s", err, out)
 	}
 
-	inherited := seedProjectLabel(nil, dir)
-	if session.LabelValue(inherited, "project") != "widgets" {
-		t.Fatalf("setup: expected seed to produce widgets, got %v", inherited)
-	}
-
-	preset := []string{"project=blog"}
-	got := seedProjectLabel(preset, dir)
-	if v := session.LabelValue(got, "project"); v != "blog" {
-		t.Fatalf("seedProjectLabel overrode an existing project label: got %q, want blog: %v", v, got)
-	}
-	if len(got) != len(preset) {
-		t.Fatalf("seedProjectLabel mutated the label set when project was already set: %v", got)
-	}
-
-	child := []string{"project=infra"}
-	child = seedProjectLabel(child, dir)
-	if v := session.LabelValue(child, "project"); v != "infra" {
-		t.Fatalf("explicit --label did not win over the seeded project: got %q, want infra: %v", v, child)
+	labels := []string{"project=blog"}
+	if got := service.MuxGroup("project", labels, dir); got != "blog" || labels[0] != "project=blog" {
+		t.Fatalf("project label overridden: %q, %v", got, labels)
 	}
 }
 
 func TestMuxTargetFor(t *testing.T) {
-	labels := []string{"project=agentswitch", "workstream=picker"}
+	labels := []string{"project=agentswitch", "workstream=picker", "off=disabled"}
+	for key, want := range map[string]string{"off": "", "": "", "project": "agentswitch", "workstream": "picker", "other": ""} {
+		if got := service.MuxGroup(key, labels, ""); got != want {
+			t.Errorf("mux_group=%q: target = %q, want %q", key, got, want)
+		}
+	}
+	for _, missing := range [][]string{nil, {"role=worker"}} {
+		if got := service.MuxGroup("project", missing, ""); got != "" {
+			t.Errorf("missing project in %v: got %q", missing, got)
+		}
+	}
+}
 
-	if got := muxTargetFor(labels, "off"); got != "" {
-		t.Errorf("mux_group=off: target = %q, want \"\" (flat)", got)
+type callerWindowMux struct {
+	recordingWindowMux
+	members  []string
+	restored []mux.Location
+}
+
+func (m *callerWindowMux) ActiveMembers() []string { return m.members }
+
+func (m *callerWindowMux) RestoreWindow(dst mux.Location, _ mux.AgentPlacement, _ bool) error {
+	m.restored = append(m.restored, dst)
+	return nil
+}
+
+func TestForegroundNewAndEnterUseRexGroup(t *testing.T) {
+	home := isolate(t)
+	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID"} {
+		t.Setenv(key, "")
 	}
-	if got := muxTargetFor(labels, ""); got != "" {
-		t.Errorf("mux_group unset: target = %q, want \"\" (flat)", got)
+	t.Setenv("TERM_PROGRAM", "rex")
+	t.Setenv("REX_BLOCK", "block:10000000-0000-4000-8000-000000000001")
+	if mux.DetectedName() != "rex" {
+		t.Skip("native caller detection unavailable")
+	}
+	writeAppCfg(t, "auto_stores=false\nmuxes=['tern','rex']\nmux_group='project'\n")
+	cfg := loadConfig()
+	m := &callerWindowMux{members: cfg.Muxes}
+	a := App{mux: m, find: scriptedFinder{dir: home}, dirs: staticDirs{home}}
+	if err := a.newLocalSession("claude", false, nil, sessionDestination{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.opens) != 1 || m.opens[0].target != "rex::"+filepath.Base(home) || !m.opens[0].focus {
+		t.Fatalf("New: %+v", m.opens)
+	}
+	row := session.Session{Details: session.Details{ID: "11111111-2222-4333-8444-555555555555", Harness: "claude", Dir: home, Labels: []string{"project=review"}}}
+	choice := nomuxChoice(row)
+	choice.Config = cfg
+	for _, tc := range []struct {
+		background bool
+		members    []string
+		want       string
+	}{
+		// Single foreground Enter defaults to the calling container, not mux_group.
+		{false, cfg.Muxes, "rex::"},
+		// Background open preserves mux_group placement.
+		{true, cfg.Muxes, "review"},
+		// Without the caller in active members, single foreground Enter still avoids arbitrary mux_group.
+		{false, []string{"tern"}, ""},
+	} {
+		m.members, m.opens = tc.members, nil
+		if n, err := a.openSelection(choice, tc.background); err != nil || n != 1 || len(m.opens) != 1 || m.opens[0].target != tc.want || m.opens[0].focus == tc.background {
+			t.Fatalf("Enter %+v: %v, %v, %+v", tc, n, err, m.opens)
+		}
 	}
 
-	if got := muxTargetFor(labels, "project"); got != "agentswitch" {
-		t.Errorf("mux_group=project: target = %q, want agentswitch", got)
+	// Batch (multi-select) foreground preserves mux_group placement.
+	row2 := session.Session{Details: session.Details{ID: "22222222-2222-4333-8444-555555555555", Harness: "claude", Dir: home, Labels: []string{"project=review"}}}
+	batchChoice := nomuxChoice(row, row2)
+	batchChoice.Config = cfg
+	m.members, m.opens = cfg.Muxes, nil
+	if n, err := a.openSelection(batchChoice, false); err != nil || n != 2 || len(m.opens) != 2 || m.opens[0].target != "review" || m.opens[1].target != "review" {
+		t.Fatalf("batch Enter: n=%d err=%v opens=%+v", n, err, m.opens)
 	}
 
-	if got := muxTargetFor(labels, "workstream"); got != "picker" {
-		t.Errorf("mux_group=workstream: target = %q, want picker", got)
-	}
-
-	if got := muxTargetFor([]string{"role=worker"}, "project"); got != "" {
-		t.Errorf("mux_group=project with no project label: target = %q, want \"\" (flat)", got)
-	}
-	if got := muxTargetFor(nil, "project"); got != "" {
-		t.Errorf("mux_group=project with no labels: target = %q, want \"\" (flat)", got)
+	// Explicit native destination (ResumeLocations) still routes to RestoreWindow.
+	dst := mux.Location{Instance: "tern::1", SessionID: "s1", WindowID: "w9", Window: "Saved"}
+	explicit := nomuxChoice(row)
+	explicit.Config = cfg
+	explicit.ResumeLocations = map[string]mux.Location{row.ID: dst}
+	m.members, m.opens, m.restored = cfg.Muxes, nil, nil
+	if n, err := a.openSelection(explicit, false); err != nil || n != 1 || len(m.opens) != 0 || len(m.restored) != 1 || m.restored[0] != dst {
+		t.Fatalf("explicit destination: n=%d err=%v opens=%+v restored=%+v", n, err, m.opens, m.restored)
 	}
 }
 

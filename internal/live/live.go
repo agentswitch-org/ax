@@ -52,9 +52,10 @@ func StopOwner(id string, expected Entry) error {
 }
 
 type Entry struct {
-	Cmd        string
-	PID        int
-	StartToken string
+	Cmd         string
+	PID         int
+	StartToken  string
+	RouteFormat string `json:"-"` // extension source, never inferred from the executable name
 }
 
 func Snapshot() map[string]Entry {
@@ -103,7 +104,11 @@ func launchRecord(id string) Entry {
 	if err != nil || pid <= 0 {
 		return Entry{}
 	}
-	return Entry{Cmd: parts[3], PID: pid, StartToken: parts[2]}
+	entry := Entry{Cmd: parts[3], PID: pid, StartToken: parts[2]}
+	if strings.Contains(entry.Cmd, piRouteMarker) {
+		entry.RouteFormat = "pi"
+	}
+	return entry
 }
 
 func Lookup(id string) (Entry, bool) {

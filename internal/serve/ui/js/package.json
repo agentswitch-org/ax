@@ -1,0 +1,10 @@
+{
+  "name": "@agentswitch/sdk",
+  "version": "1.0.0",
+  "description": "AgentSwitch Session API v1 client for Node.js and browsers",
+  "license": "MIT",
+  "type": "module",
+  "exports": "./sdk.js",
+  "engines": { "node": ">=22" },
+  "files": ["sdk.js", "client-api.js", "query-client.js"]
+}

@@ -18,20 +18,20 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/build"
-	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/live"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/policy"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/uistate"
@@ -84,6 +84,8 @@ type Options struct {
 	OIDC             *OIDCAuthenticator
 	LogoutURL        string // optional post-logout redirect URL (e.g. /oauth2/sign_out)
 	ReadOnly         bool
+	Scopes           []string
+	Capabilities     *service.Capabilities
 	NoTerminal       bool
 	EnableUI         bool
 	PingEvery        time.Duration
@@ -92,13 +94,13 @@ type Options struct {
 	LogWriter        io.Writer
 	PlanSessionTerm  func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error)
 	PlanLocationTerm func(context.Context, mux.Location) (service.TerminalPlan, error)
-	LoadConfig       func() (config.Config, error)
 }
 
 // Server wraps an http.Handler serving AX's authenticated /api/v1/* endpoints
 // and optional embedded Web Companion UI.
 type Server struct {
 	svc              *service.Service
+	notifyPrompt     func(string)
 	auth             Authenticator
 	peerAuth         *PeerAuthenticator
 	cookies          *SessionCookies
@@ -110,13 +112,13 @@ type Server struct {
 	telemetry        *serveTelemetry
 	bootID           string
 	readOnly         bool
+	caps             service.Capabilities
 	noTerminal       bool
 	enableUI         bool
 	pingEvery        time.Duration
 	maxBodySize      int64
 	planSessionTerm  func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error)
 	planLocationTerm func(context.Context, mux.Location) (service.TerminalPlan, error)
-	loadConfig       func() (config.Config, error)
 	mux              *http.ServeMux
 }
 
@@ -154,6 +156,24 @@ func New(opts Options) (*Server, error) {
 	if maxBody <= 0 {
 		maxBody = 1 << 20 // 1 MiB
 	}
+	if len(opts.Scopes) > 0 {
+		if _, err := policy.ParseScopes(opts.Scopes); err != nil {
+			return nil, fmt.Errorf("serve: invalid scopes: %w", err)
+		}
+	}
+	var serverCaps service.Capabilities
+	if opts.Capabilities != nil {
+		serverCaps = *opts.Capabilities
+		if opts.ReadOnly {
+			serverCaps = service.ReadOnlyCapabilities()
+		}
+	} else {
+		var err error
+		serverCaps, err = policy.FromScopes(opts.Scopes, opts.ReadOnly)
+		if err != nil {
+			return nil, fmt.Errorf("serve: invalid scopes: %w", err)
+		}
+	}
 	var bootBytes [8]byte
 	_, _ = rand.Read(bootBytes[:])
 	s := &Server{
@@ -168,14 +188,14 @@ func New(opts Options) (*Server, error) {
 		logger:           newServerLogger(opts.LogLevel, opts.LogWriter),
 		telemetry:        newServeTelemetry(),
 		bootID:           hex.EncodeToString(bootBytes[:]),
-		readOnly:         opts.ReadOnly,
+		readOnly:         opts.ReadOnly || serverCaps.ReadOnly(),
+		caps:             serverCaps,
 		noTerminal:       opts.NoTerminal,
 		enableUI:         opts.EnableUI,
 		pingEvery:        ping,
 		maxBodySize:      maxBody,
 		planSessionTerm:  opts.PlanSessionTerm,
 		planLocationTerm: opts.PlanLocationTerm,
-		loadConfig:       opts.LoadConfig,
 		mux:              http.NewServeMux(),
 	}
 	s.routes()
@@ -185,21 +205,8 @@ func New(opts Options) (*Server, error) {
 // LoadOrCreateToken reads the persistent 256-bit serve token from AX's state
 // directory (mode 0600), generating one if absent.
 func LoadOrCreateToken() (string, error) {
-	path := filepath.Join(axdir.State(""), "serve-token")
-	if b, err := os.ReadFile(path); err == nil {
-		if tok := strings.TrimSpace(string(b)); len(tok) >= 32 {
-			return tok, nil
-		}
-	}
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", fmt.Errorf("generate serve token: %w", err)
-	}
-	tok := hex.EncodeToString(raw)
-	if err := axdir.WriteFileAtomic(path, []byte(tok+"\n"), 0o600); err != nil {
-		return "", fmt.Errorf("save serve token: %w", err)
-	}
-	return tok, nil
+	tok, _, err := loadOrCreateHexSecret("serve-token", "serve token", 16, false)
+	return tok, err
 }
 
 // IsLoopbackAddr reports whether a host:port listen address targets loopback only.
@@ -222,10 +229,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	start := time.Now()
 	_, pattern := s.mux.Handler(r)
-	route, ok := boundedRoutes[pattern]
-	if !ok {
-		route = "unmatched"
-	}
+	route := boundedRoute(pattern)
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	s.mux.ServeHTTP(rec, r)
 	dur := time.Since(start)
@@ -264,60 +268,144 @@ func (s *Server) routes() {
 	}
 
 	// Authenticated read endpoints.
+	s.mux.HandleFunc("GET /api/v1/contract", s.requireAuth(s.handleContract))
 	s.mux.HandleFunc("GET /api/v1/sessions", s.requireAuth(s.handleListSessions))
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/turns", s.requireAuth(s.handleTurns))
+	streams := service.NewSessionStreams(s.svc)
+	s.notifyPrompt = streams.NotifyPrompt
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/events", s.requireAuth(s.requireSameOrigin(s.sessionEventsHandler(streams))))
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/media", s.requireAuth(s.handleSessionMedia))
-	s.mux.HandleFunc("GET /api/v1/sessions/{id}/target", s.requireAuth(s.handleSessionTarget))
-	s.mux.HandleFunc("GET /api/v1/targets/layout", s.requireAuth(s.handleTargetLayout))
-	s.mux.HandleFunc("GET /api/v1/search", s.requireAuth(s.handleSearch))
-	s.mux.HandleFunc("GET /api/v1/locations", s.requireAuth(s.handleLocations))
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/target", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		return s.svc.SessionTargetLayout(r.Context(), requestSessionKey(r))
+	})))
+	s.mux.HandleFunc("GET /api/v1/targets/layout", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		return s.svc.TargetLayout(r.Context(), locationFromQuery(r.URL.Query()))
+	})))
+	s.mux.HandleFunc("GET /api/v1/search", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		hits, err := s.svc.Search(r.Context(), q.Get("q"), limit)
+		return map[string]any{"query": q.Get("q"), "hits": hits}, err
+	})))
+	s.mux.HandleFunc("GET /api/v1/query/schema", s.requireAuth(s.handleAXQLSchema))
+	s.mux.HandleFunc("POST /api/v1/query/complete", s.requireSameOrigin(s.requireAuth(s.handleAXQLComplete)))
+	s.mux.HandleFunc("POST /api/v1/query/statements", s.requireSameOrigin(s.requireAuth(s.handleAXQLStatements)))
+	s.mux.HandleFunc("POST /api/v1/query", s.requireSameOrigin(s.requireAuth(s.handleAXQL)))
+	s.mux.HandleFunc("GET /api/v1/locations", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		return s.svc.Locations(r.Context())
+	})))
 	s.mux.HandleFunc("GET /api/v1/restore/plan", s.requireAuth(s.handleRestorePlan))
 	s.mux.HandleFunc("GET /api/v1/backups/locations", s.requireAuth(s.handleBackupLocations))
 	s.mux.HandleFunc("GET /api/v1/backups", s.requireAuth(s.handleBackupList))
 	s.mux.HandleFunc("GET /api/v1/backups/inspect", s.requireAuth(s.handleBackupInspect))
 	s.mux.HandleFunc("POST /api/v1/backups/verify", s.requireAuth(s.handleBackupVerify))
 
-	s.mux.HandleFunc("GET /api/v1/hosts", s.requireAuth(s.handleHosts))
-	s.mux.HandleFunc("GET /api/v1/hosts/{host}/check", s.requireAuth(s.handleHostCheck))
-	s.mux.HandleFunc("GET /api/v1/hosts/{host}/dirs", s.requireAuth(s.handleHostDirs))
-	s.mux.HandleFunc("GET /api/v1/adapters", s.requireAuth(s.handleAdapters))
+	s.mux.HandleFunc("GET /api/v1/hosts", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		hosts, err := s.svc.ListHosts(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		conns, err := s.svc.ListConnections(r.Context())
+		return map[string]any{"hosts": hosts, "connections": conns, "relay_enabled": s.peerAuth != nil}, err
+	})))
+	s.mux.HandleFunc("GET /api/v1/hosts/{host}/check", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		return s.svc.CheckHost(r.Context(), r.PathValue("host"))
+	})))
+	s.mux.HandleFunc("GET /api/v1/hosts/{host}/dirs", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		return s.svc.BrowseHostDirs(r.Context(), r.PathValue("host"), r.URL.Query().Get("prefix"))
+	})))
+	s.mux.HandleFunc("GET /api/v1/adapters", s.requireAuth(handleRead(func(r *http.Request) (any, error) {
+		return s.svc.Adapters(r.Context())
+	})))
 	s.mux.HandleFunc("GET /api/v1/metrics", s.requireAuth(s.handleMetrics))
 	s.mux.HandleFunc("GET /api/v1/events", s.requireAuth(s.handleEvents))
 
-	// Authenticated interactive PTY WebSocket endpoints (enforce same-origin + per-identity write + !noTerminal).
-	s.mux.HandleFunc("GET /api/v1/sessions/{id}/terminal", s.requireWrite(s.handleSessionTerminal))
-	s.mux.HandleFunc("GET /api/v1/locations/terminal", s.requireWrite(s.handleLocationTerminal))
-	s.mux.HandleFunc("GET /api/v1/targets/pane-stream", s.requireWrite(s.handlePaneStream))
-	s.mux.HandleFunc("GET /api/v1/targets/control", s.requireWrite(s.handleTargetControl))
+	// Authenticated interactive PTY WebSocket endpoints (enforce same-origin + session:interact scope + !noTerminal).
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/terminal", s.requireScope(service.ScopeSessionInteract, s.handleSessionTerminal))
+	s.mux.HandleFunc("GET /api/v1/locations/terminal", s.requireScope(service.ScopeSessionInteract, s.handleLocationTerminal))
+	s.mux.HandleFunc("GET /api/v1/targets/pane-stream", s.requireScope(service.ScopeSessionInteract, s.handlePaneStream))
+	s.mux.HandleFunc("GET /api/v1/targets/control", s.requireScope(service.ScopeSessionInteract, s.handleTargetControl))
 
-	// Authenticated mutating endpoints (enforce Origin check + !readOnly).
-	s.mux.HandleFunc("POST /api/v1/targets/action", s.requireWrite(s.handleTargetAction))
-	s.mux.HandleFunc("POST /api/v1/sessions", s.requireWrite(s.handleLaunch))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/visit", s.requireWrite(s.handleVisit))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/focus", s.requireWrite(s.handleFocus))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/resume", s.requireWrite(s.handleResume))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/send", s.requireWrite(s.handleSend))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/attachments", s.requireWrite(s.handleUploadAttachment))
-	s.mux.HandleFunc("POST /api/v1/attachments", s.requireWrite(s.handleUploadAttachment))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/permissions", s.requireWrite(s.handlePermissions))
-	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.requireWrite(s.handlePatchMeta))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/move", s.requireWrite(s.handleMoveSession))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/convert", s.requireWrite(s.handleConvert))
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/fork", s.requireWrite(s.handleFork))
-	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.requireWrite(s.handleKill))
-	s.mux.HandleFunc("POST /api/v1/locations", s.requireWrite(s.handleCreateLocation))
-	s.mux.HandleFunc("POST /api/v1/locations/focus", s.requireWrite(s.handleFocusLocation))
-	s.mux.HandleFunc("POST /api/v1/locations/action", s.requireWrite(s.handleChangeLocation))
-	s.mux.HandleFunc("POST /api/v1/restore", s.requireWrite(s.handleRestoreExecute))
-	s.mux.HandleFunc("POST /api/v1/restore/dismiss", s.requireWrite(s.handleRestoreDismiss))
-	s.mux.HandleFunc("POST /api/v1/backups/create", s.requireWrite(s.handleBackupCreate))
-	s.mux.HandleFunc("POST /api/v1/backups/restore", s.requireWrite(s.handleBackupRestore))
+	// Authenticated mutating endpoints (enforce Origin check + per-route capability scope + remote:write when targeting a peer).
+	s.mux.HandleFunc("POST /api/v1/targets/action", s.requireScope(service.ScopeSessionInteract, s.handleTargetAction))
+	s.mux.HandleFunc("POST /api/v1/sessions", s.requireScope(service.ScopeSessionLifecycle, s.handleLaunchSession))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/visit", s.requireScope(service.ScopeMetadataWrite, s.handleOK(true, func(r *http.Request) error {
+		return s.svc.Touch(r.Context(), requestSessionKey(r))
+	})))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/focus", s.requireScope(service.ScopeSessionInteract, s.handleOK(false, func(r *http.Request) error {
+		return s.svc.Focus(r.Context(), requestSessionKey(r))
+	})))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/resume", s.requireScope(service.ScopeSessionLifecycle, s.handleResume))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/send", s.requireScope(service.ScopeSessionInteract, s.handleSend))
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/draft", s.requireScope(service.ScopeMetadataWrite, s.handleDraft))
+	s.mux.HandleFunc("PUT /api/v1/sessions/{id}/draft", s.requireScope(service.ScopeMetadataWrite, s.handleDraft))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/attachments", s.requireScope(service.ScopeSessionInteract, s.handleUploadAttachment))
+	s.mux.HandleFunc("POST /api/v1/attachments", s.requireScope(service.ScopeSessionInteract, s.handleUploadAttachment))
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/inspect", s.requireAuth(handleRead(s.inspectSession)))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/respond", s.requireScope(service.ScopeSessionInteract, s.handleRespond))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/permissions", s.requireScope(service.ScopeSessionInteract, handleJSONOK(s, true, func(r *http.Request, body struct {
+		Mode  string  `json:"mode"`
+		RunID *string `json:"run_id"`
+	}) error {
+		return s.svc.SetPermissionsForRun(actionContext(r), requestSessionKey(r), body.Mode, body.RunID)
+	})))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/run-control", s.requireSameOrigin(s.requireAuth(s.handleRunControl)))
+	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.requireScope(service.ScopeMetadataWrite, handleJSONOK(s, true, func(r *http.Request, patch service.MetaPatch) error {
+		return s.svc.UpdateMeta(r.Context(), requestSessionKey(r), patch)
+	})))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/move", s.requireScope(service.ScopeSessionLifecycle, s.handleMoveSession))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/convert", s.requireScope(service.ScopeSessionLifecycle, handleJSON(s, http.StatusCreated, true, func(r *http.Request, opts service.ConvertOptions) (any, error) {
+		opts.ID = requestSessionKey(r)
+		return s.svc.Convert(r.Context(), opts)
+	})))
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/fork", s.requireScope(service.ScopeSessionLifecycle, s.handleForkSession))
+	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.requireScope(service.ScopeSessionLifecycle, s.handleOK(true, func(r *http.Request) error {
+		return s.svc.Kill(r.Context(), requestSessionKey(r))
+	})))
+	s.mux.HandleFunc("POST /api/v1/locations", s.requireScope(service.ScopeLocationWrite, s.handleCreateLocation))
+	s.mux.HandleFunc("POST /api/v1/locations/focus", s.requireScope(service.ScopeSessionInteract, s.handleFocusLocation))
+	s.mux.HandleFunc("POST /api/v1/locations/action", s.requireScope(service.ScopeLocationWrite, s.handleLocationAction))
+	s.mux.HandleFunc("POST /api/v1/restore", s.requireScope(service.ScopeSessionLifecycle, s.handleRestoreExecute))
+	s.mux.HandleFunc("POST /api/v1/restore/dismiss", s.requireScope(service.ScopeMetadataWrite, s.handleOK(true, func(r *http.Request) error {
+		return s.svc.DismissRestore(r.Context())
+	})))
+	s.mux.HandleFunc("POST /api/v1/backups/create", s.requireScope(service.ScopeSessionLifecycle, s.handleBackupCreate))
+	s.mux.HandleFunc("POST /api/v1/backups/restore", s.requireScope(service.ScopeSessionLifecycle, s.handleBackupRestore))
 
-	s.mux.HandleFunc("PATCH /api/v1/ui-prefs", s.requireWrite(s.handlePatchUIPrefs))
+	s.mux.HandleFunc("PATCH /api/v1/ui-prefs", s.requireScope(service.ScopeMetadataWrite, handleJSON(s, http.StatusOK, false, func(r *http.Request, patch uistate.Patch) (any, error) {
+		return s.svc.UpdateUIPrefs(r.Context(), patch)
+	})))
 }
 
 func (s *Server) authenticate(r *http.Request) (Identity, bool) {
 	return s.auth.Authenticate(r)
+}
+
+func (s *Server) effectiveCapabilities(id Identity) service.Capabilities {
+	if s.caps.IsZero() {
+		return service.Capabilities{}
+	}
+	// Server restrictions are already in s.caps. A no-write server may
+	// still carry explicit read scopes that the identity can inherit.
+	if id.ReadOnly || (s.readOnly && s.caps.AllowWrite()) {
+		return s.caps.Intersect(service.ReadOnlyCapabilities())
+	}
+	if len(id.Scopes) == 0 {
+		return s.caps
+	}
+	userCaps, err := policy.FromScopes(id.Scopes, false)
+	if err != nil {
+		return s.caps.Intersect(service.ReadOnlyCapabilities())
+	}
+	return s.caps.Intersect(userCaps)
+}
+
+func (s *Server) callerCapabilities(r *http.Request) service.Capabilities {
+	id, ok := IdentityFromContext(r.Context())
+	if !ok {
+		return service.Capabilities{}
+	}
+	return s.effectiveCapabilities(id)
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -326,10 +414,21 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		id, ok := s.authenticate(r)
 		if !ok {
 			s.telemetry.recordAuthFailure("unauthorized")
-			writeError(w, http.StatusUnauthorized, "authentication required")
+			writeRequestError(w, r, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		next(w, r.WithContext(withIdentity(r.Context(), id)))
+		if !validSessionHost(r) {
+			writeRequestError(w, r, http.StatusBadRequest, "invalid or conflicting Session host")
+			return
+		}
+		caps := s.effectiveCapabilities(id)
+		if !caps.Has(service.ScopeRead) {
+			s.telemetry.recordAuthFailure("forbidden")
+			writeRequestError(w, r, http.StatusForbidden, "forbidden: requires "+service.ScopeRead+" scope")
+			return
+		}
+		ctx := service.WithCapabilities(withIdentity(r.Context(), id), caps)
+		next(w, r.WithContext(ctx))
 	}
 }
 
@@ -342,19 +441,99 @@ func (s *Server) requireSameOrigin(next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		if !s.sameOrigin(r) {
 			s.telemetry.recordAuthFailure("forbidden")
-			writeError(w, http.StatusForbidden, "cross-origin mutation rejected")
+			writeRequestError(w, r, http.StatusForbidden, "cross-origin mutation rejected")
 			return
 		}
 		next(w, r)
 	}
 }
 
-func (s *Server) requireWrite(next http.HandlerFunc) http.HandlerFunc {
+func actionContext(r *http.Request) context.Context {
+	return caller.HTTP(r.Context(), r.Header.Get("X-AX-Web-Client"))
+}
+
+func isRemoteHostName(host string) bool {
+	h := strings.TrimSpace(host)
+	return h != "" && !strings.EqualFold(h, "local")
+}
+
+func validHostParam(host string) bool {
+	return host != "" && host != "." && host != ".." && !strings.HasPrefix(host, "-") &&
+		utf8.ValidString(host) && strings.TrimSpace(host) == host &&
+		!strings.ContainsAny(host, "/\\ \t\r\n") &&
+		strings.IndexFunc(host, unicode.IsControl) < 0
+}
+
+func requestSessionHost(r *http.Request) string {
+	if host, _, ok := strings.Cut(r.PathValue("id"), "/"); ok {
+		return strings.TrimSpace(host)
+	}
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
+	if host == "" || strings.EqualFold(host, "local") {
+		return ""
+	}
+	return host
+}
+
+func requestTargetsRemoteSession(r *http.Request) bool {
+	if r.PathValue("id") == "" {
+		return false
+	}
+	return isRemoteHostName(requestSessionHost(r)) || strings.Contains(requestSessionKey(r), "/")
+}
+
+func (s *Server) locationIsRemote(ctx context.Context, loc mux.Location) bool {
+	prefix, _, ok := mux.UnwrapValue(loc.Instance)
+	if !ok || prefix == "" || strings.EqualFold(prefix, "local") || s.svc == nil {
+		return false
+	}
+	if cfg, err := s.svc.LocalConfig(); err == nil {
+		for _, h := range cfg.Hosts {
+			if h.Name == prefix {
+				return true
+			}
+		}
+	}
+	if conns, err := s.svc.ListConnections(ctx); err == nil {
+		for _, c := range conns {
+			if c.Name == prefix {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) requireRemoteWrite(w http.ResponseWriter, r *http.Request) bool {
+	if s.callerCapabilities(r).Has(service.ScopeRemoteWrite) {
+		return true
+	}
+	s.telemetry.recordAuthFailure("forbidden")
+	writeRequestError(w, r, http.StatusForbidden, "forbidden: requires "+service.ScopeRemoteWrite+" scope")
+	return false
+}
+
+func (s *Server) requireCallerScope(w http.ResponseWriter, r *http.Request, scope string) bool {
+	id, _ := IdentityFromContext(r.Context())
+	caps := s.callerCapabilities(r)
+	if caps.Has(scope) {
+		return true
+	}
+	s.telemetry.recordAuthFailure("forbidden")
+	if s.readOnly || id.ReadOnly {
+		writeRequestError(w, r, http.StatusForbidden, "server is running in read-only mode")
+		return false
+	}
+	writeRequestError(w, r, http.StatusForbidden, "forbidden: requires "+scope+" scope")
+	return false
+}
+
+func (s *Server) requireScope(scope string, next http.HandlerFunc) http.HandlerFunc {
 	return s.requireSameOrigin(s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		id, _ := IdentityFromContext(r.Context())
-		if s.readOnly || id.ReadOnly {
-			s.telemetry.recordAuthFailure("forbidden")
-			writeError(w, http.StatusForbidden, "server is running in read-only mode")
+		if !s.requireCallerScope(w, r, scope) {
+			return
+		}
+		if requestTargetsRemoteSession(r) && !s.requireRemoteWrite(w, r) {
 			return
 		}
 		next(w, r)
@@ -459,22 +638,30 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	id, authed := s.authenticate(r)
-	readOnly := s.readOnly || (authed && id.ReadOnly)
+	caps := s.caps
+	if authed {
+		caps = s.effectiveCapabilities(id)
+	}
+	readOnly := caps.ReadOnly()
 	methods := s.auth.Methods()
 	resp := map[string]any{
 		"ok":                     true,
 		"version":                build.Display(),
 		"boot_id":                s.bootID,
 		"read_only":              readOnly,
-		"terminal_enabled":       !readOnly && !s.noTerminal && terminalSupported(),
-		"relay_terminal_enabled": !readOnly && !s.noTerminal && s.peerAuth != nil,
+		"terminal_enabled":       caps.Has(service.ScopeSessionInteract) && !s.noTerminal && terminalSupported(),
+		"relay_terminal_enabled": caps.Has(service.ScopeSessionInteract) && caps.Has(service.ScopeRemoteWrite) && !s.noTerminal && s.peerAuth != nil,
 		"auth_required":          len(methods) > 0,
 		"auth_methods":           methods,
 		"authenticated":          authed,
 		"can_logout":             len(methods) > 0 && authed && (id.Provider != "header" || s.logoutURL != ""),
 	}
 	if authed {
-		resp["identity"] = id
+		resp["scopes"] = caps.Scopes()
+		resp["identity"] = struct {
+			Identity
+			DraftScope string `json:"draft_scope"`
+		}{id, s.loginScope(id)}
 		if notice := update.Notice(); notice != nil {
 			resp["update"] = notice
 		}
@@ -510,9 +697,11 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done(false)
+	caps := s.effectiveCapabilities(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"read_only": s.readOnly || id.ReadOnly,
+		"read_only": caps.ReadOnly(),
+		"scopes":    caps.Scopes(),
 		"identity":  id,
 	})
 }
@@ -530,10 +719,92 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func queryBool(q url.Values, key string) bool {
+	v := q.Get(key)
+	return v == "1" || v == "true"
+}
+
+func queryBoolFold(q url.Values, key string) bool {
+	v := q.Get(key)
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func locationFromQuery(q url.Values) mux.Location {
+	return mux.Location{
+		Instance:  q.Get("instance"),
+		SessionID: q.Get("session_id"),
+		Session:   q.Get("session"),
+		WindowID:  q.Get("window_id"),
+		Window:    q.Get("window"),
+	}
+}
+
+func handleRead(fn func(*http.Request) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		res, err := fn(r)
+		if err != nil {
+			writeServiceErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+func (s *Server) handleOK(notify bool, fn func(*http.Request) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := fn(r); err != nil {
+			writeServiceErr(w, err)
+			return
+		}
+		if notify {
+			s.svc.NotifyRefresh()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func handleJSON[Req any](s *Server, status int, notify bool, fn func(*http.Request, Req) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body Req
+		if err := s.decodeJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := fn(r, body)
+		if err != nil {
+			writeServiceErr(w, err)
+			return
+		}
+		if notify {
+			s.svc.NotifyRefresh()
+		}
+		writeJSON(w, status, res)
+	}
+}
+
+func handleJSONOK[Req any](s *Server, notify bool, fn func(*http.Request, Req) error) http.HandlerFunc {
+	return handleJSON(s, http.StatusOK, notify, func(r *http.Request, body Req) (any, error) {
+		return map[string]any{"ok": true}, fn(r, body)
+	})
+}
+
+func (s *Server) registerStreamCtx(r *http.Request) (context.Context, context.CancelFunc, func()) {
+	ctx, cancel := context.WithCancel(r.Context())
+	unregister := func() {}
+	if id, ok := IdentityFromContext(ctx); ok && id.SessionNonce != "" && s.cookies != nil {
+		unregister = s.cookies.RegisterStream(id.SessionNonce, cancel)
+	}
+	return ctx, cancel, func() {
+		unregister()
+		cancel()
+	}
+}
+
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	opts := service.ListOptions{
-		IncludeArchived: q.Get("archived") == "1" || q.Get("archived") == "true",
+		IncludeArchived: queryBool(q, "archived"),
+		ClientHistory:   true,
 		Harness:         q.Get("harness"),
 		State:           q.Get("state"),
 		LocationKey:     q.Get("location"),
@@ -555,24 +826,27 @@ func requestSessionKey(r *http.Request) string {
 	return host + "/" + id
 }
 
-func (s *Server) handleVisit(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.Touch(r.Context(), requestSessionKey(r)); err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
 func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 	id := requestSessionKey(r)
 	q := r.URL.Query()
+	if q.Has("after") {
+		s.requireSameOrigin(s.handleHistoryPage)(w, r)
+		return
+	}
+	if q.Has("cursor") {
+		writeError(w, http.StatusBadRequest, "use after=0 or a history page cursor in after; cursor is for events")
+		return
+	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 {
 		limit = 30
 	}
 	tools := q.Get("tools")
-	turns, liveStatus, err := s.svc.ReadTurnsWithOptions(r.Context(), id, service.TurnOptions{
+	// Recent /turns (including SDK recent) requires exact local and peer Session
+	// identity; unique prefixes never match, and verified launch aliases always
+	// surface resolved_id atomically from the same read rather than echoing a
+	// noncanonical ID as exact.
+	turns, liveStatus, resolvedID, err := s.svc.ReadRecentTurns(r.Context(), id, service.TurnOptions{
 		Limit: limit, IncludeTools: tools != "0" && tools != "false", IncludeStatus: q.Get("status") != "0", TraceSummary: tools == "summary",
 		Watch: q.Get("watch") == "1",
 	})
@@ -592,8 +866,8 @@ func (s *Server) handleTurns(w http.ResponseWriter, r *http.Request) {
 		resp["trace_summary"] = true
 	}
 	resp["turns"] = turns
-	if canonical := s.svc.CanonicalSessionKey(id); canonical != "" && canonical != id {
-		resp["resolved_id"] = canonical
+	if resolvedID != "" && resolvedID != id {
+		resp["resolved_id"] = resolvedID
 	}
 	if !liveStatus.Empty() {
 		resp["live_status"] = liveStatus
@@ -681,85 +955,6 @@ func transcriptEncoding(headers []string) string {
 	return "identity"
 }
 
-func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	hits, err := s.svc.Search(r.Context(), q.Get("q"), limit)
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"query": q.Get("q"), "hits": hits})
-}
-
-func (s *Server) handleLocations(w http.ResponseWriter, r *http.Request) {
-	locs, err := s.svc.Locations(r.Context())
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, locs)
-}
-
-func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
-	hosts, err := s.svc.ListHosts(r.Context())
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	conns, err := s.svc.ListConnections(r.Context())
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"hosts":         hosts,
-		"connections":   conns,
-		"relay_enabled": s.peerAuth != nil,
-	})
-}
-
-func (s *Server) handleHostCheck(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.CheckHost(r.Context(), r.PathValue("host"))
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleHostDirs(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.BrowseHostDirs(r.Context(), r.PathValue("host"), r.URL.Query().Get("prefix"))
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handlePatchUIPrefs(w http.ResponseWriter, r *http.Request) {
-	var patch uistate.Patch
-	if err := s.decodeJSON(r, &patch); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	prefs, err := s.svc.UpdateUIPrefs(r.Context(), patch)
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, prefs)
-}
-
-func (s *Server) handleAdapters(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.Adapters(r.Context())
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if f := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))); f == "prom" || f == "prometheus" {
 		body, err := s.RenderProm(r)
@@ -786,12 +981,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	if id, ok := IdentityFromContext(r.Context()); ok && id.SessionNonce != "" && s.cookies != nil {
-		unregister := s.cookies.RegisterStream(id.SessionNonce, cancel)
-		defer unregister()
-	}
+	ctx, _, cleanup := s.registerStreamCtx(r)
+	defer cleanup()
 	if ctx.Err() != nil {
 		writeError(w, http.StatusUnauthorized, "stream authorization expired")
 		return
@@ -866,29 +1057,6 @@ func activeSessionEvent(ev service.Event) service.Event {
 	return ev
 }
 
-func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
-	var opts service.LaunchOptions
-	if err := s.decodeJSON(r, &opts); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	res, err := s.svc.Launch(r.Context(), opts)
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusCreated, res)
-}
-
-func (s *Server) handleFocus(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.Focus(r.Context(), requestSessionKey(r)); err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
 func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	var opts service.ResumeOptions
 	if r.Body != nil && r.ContentLength != 0 {
@@ -898,7 +1066,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	opts.ID = requestSessionKey(r)
-	if err := s.svc.Resume(r.Context(), opts); err != nil {
+	if err := s.svc.Resume(actionContext(r), opts); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -907,106 +1075,93 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ResumeIfStopped bool   `json:"resume_if_stopped,omitempty"`
-		RequestID       string `json:"request_id,omitempty"`
-		Text            string `json:"text"`
-		Enter           *bool  `json:"enter"`
-		Interrupt       bool   `json:"interrupt"`
-	}
-	if err := s.decodeJSON(r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !s.checkDraftScope(w, r) {
 		return
 	}
+	var body struct {
+		ResumeIfStopped bool            `json:"resume_if_stopped,omitempty"`
+		RequestID       json.RawMessage `json:"request_id,omitempty"`
+		RunID           json.RawMessage `json:"run_id,omitempty"`
+		Text            string          `json:"text"`
+		Enter           *bool           `json:"enter"`
+		Interrupt       bool            `json:"interrupt"`
+	}
+	if err := s.decodeJSON(r, &body); err != nil {
+		writeSendError(w, http.StatusBadRequest, "invalid_input", err.Error(), "rejected", "")
+		return
+	}
+	var requestID, runID string
+	if body.RequestID != nil && (json.Unmarshal(body.RequestID, &requestID) != nil || requestID == "") {
+		writeSendError(w, http.StatusBadRequest, "invalid_input", "expected a send request_id", "rejected", "")
+		return
+	}
+	if body.ResumeIfStopped && !s.callerCapabilities(r).Has(service.ScopeSessionLifecycle) {
+		s.telemetry.recordAuthFailure("forbidden")
+		writeSendError(w, http.StatusForbidden, "forbidden", "forbidden: requires "+service.ScopeSessionLifecycle+" scope", "rejected", requestID)
+		return
+	}
+	key := requestSessionKey(r)
 	enter := true
 	if body.Enter != nil {
 		enter = *body.Enter
 	}
-	err := s.svc.Send(r.Context(), service.SendOptions{
-		RequestID:       body.RequestID,
+	if body.RunID != nil {
+		// Do not turn a malformed legacy stage into a submit by default.
+		if json.Unmarshal(body.RunID, &runID) != nil || runID == "" || body.Enter == nil && !body.Interrupt {
+			writeSendError(w, http.StatusBadRequest, "invalid_input", "expected a managed run_id and explicit enter or interrupt", "rejected", requestID)
+			return
+		}
+		if body.Enter == nil {
+			enter = false
+		}
+	}
+	// Staging writes to the shared prompt, even for legacy requests or
+	// text accompanied by an interrupt. An interrupt alone isn't a draft.
+	if !enter && body.Text != "" && !s.localTerminalEnabled() {
+		writeSendError(w, http.StatusForbidden, "forbidden", "interactive terminal is disabled on this server", "rejected", requestID)
+		return
+	}
+	replayed, err := s.svc.SendWithReceipt(actionContext(r), service.SendOptions{
+		RunID:           runID,
+		RequestID:       requestID,
 		ResumeIfStopped: body.ResumeIfStopped,
-		ID:              requestSessionKey(r),
+		ID:              key,
 		Text:            body.Text,
 		Enter:           enter,
 		Interrupt:       body.Interrupt,
 	})
 	if err != nil {
-		writeServiceErr(w, err)
+		if errors.Is(err, service.ErrForbidden) {
+			s.telemetry.recordAuthFailure("forbidden")
+		}
+		code, msg := service.ClassifyServiceErr(err)
+		delivery := "rejected"
+		switch {
+		case service.IsDeliveryUnknown(err):
+			delivery = "unknown"
+		case errors.Is(err, mux.ErrTextStaged):
+			delivery = "staged"
+		}
+		writeSendError(w, serviceErrStatus(err), code, msg, delivery, requestID)
 		return
 	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Mode string `json:"mode"`
+	delivery := "submitted"
+	if body.Interrupt && body.Text == "" {
+		delivery = "interrupted"
+	} else if !enter {
+		delivery = "staged"
 	}
-	if err := s.decodeJSON(r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	if !replayed {
+		if delivery == "submitted" {
+			s.notifyPrompt(key)
+		}
+		s.svc.NotifyRefresh()
 	}
-	if err := s.svc.SetPermissions(r.Context(), requestSessionKey(r), body.Mode); err != nil {
-		writeServiceErr(w, err)
-		return
+	receipt := map[string]any{"ok": true, "delivery": delivery}
+	if requestID != "" {
+		receipt["request_id"] = requestID
 	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handlePatchMeta(w http.ResponseWriter, r *http.Request) {
-	var patch service.MetaPatch
-	if err := s.decodeJSON(r, &patch); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := s.svc.UpdateMeta(r.Context(), requestSessionKey(r), patch); err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request) {
-	var opts service.ConvertOptions
-	if err := s.decodeJSON(r, &opts); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	opts.ID = requestSessionKey(r)
-	res, err := s.svc.Convert(r.Context(), opts)
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusCreated, res)
-}
-
-func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
-	var opts service.ForkOptions
-	if err := s.decodeJSON(r, &opts); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	opts.ID = requestSessionKey(r)
-	res, err := s.svc.Fork(r.Context(), opts)
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusCreated, res)
-}
-
-func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.Kill(r.Context(), requestSessionKey(r)); err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, receipt)
 }
 
 type locationPayload struct {
@@ -1027,65 +1182,138 @@ func (p locationPayload) toMux() mux.Location {
 	}
 }
 
-func (s *Server) handleMoveSession(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Destination locationPayload `json:"destination"`
-	}
-	if err := s.decodeJSON(r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	placed, err := s.svc.MoveSession(r.Context(), requestSessionKey(r), body.Destination.toMux())
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true,
-		"location": locationPayload{
-			Instance:  placed.Instance,
-			SessionID: placed.SessionID,
-			Session:   placed.Session,
-			WindowID:  placed.WindowID,
-			Window:    placed.Window,
-		},
-	})
-}
-
-func (s *Server) handleCreateLocation(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Parent locationPayload `json:"parent"`
-		Mux    string          `json:"mux"`
-		Name   string          `json:"name"`
-	}
-	if err := s.decodeJSON(r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	parent := body.Parent.toMux()
-	if owner := strings.TrimSpace(body.Mux); owner != "" {
-		if strings.Contains(owner, "::") || parent.Instance != "" && !strings.HasPrefix(parent.Instance, owner+"::") {
-			writeError(w, http.StatusBadRequest, "invalid or conflicting Location owner")
-			return
-		}
-		if parent.Instance == "" {
-			parent.Instance = owner + "::"
-		}
-	}
-	loc, err := s.svc.CreateLocation(r.Context(), parent, body.Name)
-	if err != nil {
-		writeServiceErr(w, err)
-		return
-	}
-	s.svc.NotifyRefresh()
-	writeJSON(w, http.StatusCreated, locationPayload{
+func fromMuxLocation(loc mux.Location) locationPayload {
+	return locationPayload{
 		Instance:  loc.Instance,
 		SessionID: loc.SessionID,
 		Session:   loc.Session,
 		WindowID:  loc.WindowID,
 		Window:    loc.Window,
-	})
+	}
+}
+
+func (s *Server) handleRunControl(w http.ResponseWriter, r *http.Request) {
+	id, _ := IdentityFromContext(r.Context())
+	if s.readOnly || id.ReadOnly {
+		s.telemetry.recordAuthFailure("forbidden")
+		writeRequestError(w, r, http.StatusForbidden, "server is running in read-only mode")
+		return
+	}
+	var req service.RunControl
+	if err := s.decodeJSON(r, &req); err != nil || req.SessionID != "" {
+		writeError(w, http.StatusBadRequest, "expected a run control request for the addressed Session")
+		return
+	}
+	var needScope string
+	switch req.Action {
+	case "stop":
+		needScope = service.ScopeSessionLifecycle
+	case "permissions":
+		needScope = service.ScopeSessionInteract
+	default:
+		writeError(w, http.StatusBadRequest, "expected a run control action of stop or permissions")
+		return
+	}
+	if !s.requireCallerScope(w, r, needScope) {
+		return
+	}
+	if requestTargetsRemoteSession(r) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	req.SessionID = requestSessionKey(r)
+	if err := s.svc.ControlRun(actionContext(r), req); err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	s.svc.NotifyRefresh()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "run_id": req.RunID})
+}
+
+func (s *Server) handleMoveSession(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Destination    locationPayload `json:"destination"`
+		RunID          string          `json:"run_id"`
+		PreferenceOnly bool            `json:"preference_only"`
+	}
+	if err := s.decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.PreferenceOnly != (body.RunID != "") || body.PreferenceOnly && !body.Destination.toMux().IsTarget() {
+		writeError(w, http.StatusBadRequest, "a managed preference requires a run and an attached concrete Location")
+		return
+	}
+	placed, err := s.svc.MoveSessionAtRun(actionContext(r), requestSessionKey(r), body.Destination.toMux(), body.RunID)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	s.svc.NotifyRefresh()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "location": fromMuxLocation(placed)})
+}
+
+func (s *Server) handleLaunchSession(w http.ResponseWriter, r *http.Request) {
+	var opts service.LaunchOptions
+	if err := s.decodeJSON(r, &opts); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if isRemoteHostName(opts.Host) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	res, err := s.svc.Launch(actionContext(r), opts)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	s.svc.NotifyRefresh()
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
+	var opts service.ForkOptions
+	if err := s.decodeJSON(r, &opts); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if isRemoteHostName(opts.DestHost) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	opts.ID = requestSessionKey(r)
+	res, err := s.svc.Fork(actionContext(r), opts)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	s.svc.NotifyRefresh()
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleTargetAction(w http.ResponseWriter, r *http.Request) {
+	var opts service.TargetActionOptions
+	if err := s.decodeJSON(r, &opts); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	scopes, validAction := service.TargetActionRequiredScopes(opts)
+	if !validAction {
+		writeError(w, http.StatusBadRequest, "unknown target action")
+		return
+	}
+	for _, scope := range scopes {
+		if !s.requireCallerScope(w, r, scope) {
+			return
+		}
+	}
+	if (strings.Contains(opts.SessionID, "/") || s.locationIsRemote(r.Context(), opts.Location.ToMux())) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	res, err := s.svc.TargetAction(actionContext(r), opts)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleFocusLocation(w http.ResponseWriter, r *http.Request) {
@@ -1096,7 +1324,11 @@ func (s *Server) handleFocusLocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	paneID, err := s.svc.FocusLocation(r.Context(), body.Location.toMux())
+	loc := body.Location.toMux()
+	if s.locationIsRemote(r.Context(), loc) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	paneID, err := s.svc.FocusLocation(r.Context(), loc)
 	if err != nil {
 		writeServiceErr(w, err)
 		return
@@ -1104,8 +1336,42 @@ func (s *Server) handleFocusLocation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pane_id": paneID})
 }
 
-func (s *Server) handleChangeLocation(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateLocation(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Host   string          `json:"host,omitempty"`
+		Parent locationPayload `json:"parent"`
+		Mux    string          `json:"mux"`
+		Name   string          `json:"name"`
+	}
+	if err := s.decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Host != "" && !validHostParam(body.Host) {
+		writeError(w, http.StatusBadRequest, "invalid host")
+		return
+	}
+	targetHost := strings.TrimSpace(body.Host)
+	parent, ok := service.ApplyCreateLocationOwner(r.Context(), targetHost, body.Mux, body.Parent.toMux(), s.locationIsRemote)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid or conflicting Location owner")
+		return
+	}
+	if (isRemoteHostName(targetHost) || (!strings.EqualFold(targetHost, "local") && s.locationIsRemote(r.Context(), parent))) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	loc, err := s.svc.CreateLocationOnHost(r.Context(), targetHost, parent, body.Name)
+	if err != nil {
+		writeServiceErr(w, err)
+		return
+	}
+	s.svc.NotifyRefresh()
+	writeJSON(w, http.StatusCreated, fromMuxLocation(loc))
+}
+
+func (s *Server) handleLocationAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Host        string          `json:"host,omitempty"`
 		Scope       string          `json:"scope,omitempty"`
 		Location    locationPayload `json:"location"`
 		Verb        string          `json:"verb"`
@@ -1116,7 +1382,17 @@ func (s *Server) handleChangeLocation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.svc.ChangeLocation(r.Context(), body.Scope, body.Location.toMux(), body.Verb, body.Value, body.Destination.toMux()); err != nil {
+	if body.Host != "" && !validHostParam(body.Host) {
+		writeError(w, http.StatusBadRequest, "invalid host")
+		return
+	}
+	targetHost := strings.TrimSpace(body.Host)
+	loc := body.Location.toMux()
+	dest := body.Destination.toMux()
+	if (isRemoteHostName(targetHost) || (!strings.EqualFold(targetHost, "local") && (s.locationIsRemote(r.Context(), loc) || s.locationIsRemote(r.Context(), dest)))) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	if err := s.svc.ChangeLocationOnHost(r.Context(), targetHost, body.Scope, loc, body.Verb, body.Value, dest); err != nil {
 		writeServiceErr(w, err)
 		return
 	}
@@ -1131,6 +1407,9 @@ func (s *Server) decodeJSON(r *http.Request, dst any) error {
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid json: %w", err)
 	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("expected a single JSON value")
+	}
 	return nil
 }
 
@@ -1144,21 +1423,62 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-func writeServiceErr(w http.ResponseWriter, err error) {
-	code, _ := service.ClassifyServiceErr(err)
+// A send or query can be refused before its body is read. Keep its error
+// envelope consistent without decoding unauthenticated input.
+func writeRequestError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	code := "invalid_input"
+	if status == http.StatusUnauthorized {
+		code = "unauthorized"
+	} else if status == http.StatusForbidden {
+		code = "forbidden"
+	}
+	switch r.Pattern {
+	case "POST /api/v1/sessions/{id}/send":
+		writeSendError(w, status, code, msg, "rejected", "")
+	case "POST /api/v1/query", "GET /api/v1/query/schema", "POST /api/v1/query/complete", "POST /api/v1/query/statements":
+		writeAXQLError(w, status, code, msg, nil, nil)
+	default:
+		writeError(w, status, msg)
+	}
+}
+
+func writeSendError(w http.ResponseWriter, status int, code, msg, delivery, requestID string) {
 	if rec, ok := w.(*statusRecorder); ok {
 		rec.errorCode = code
 	}
-	switch {
-	case errors.Is(err, live.ErrCodexDeliveryUnknown), errors.Is(err, mux.ErrTextStaged), errors.Is(err, mux.ErrThreadUnverified), errors.Is(err, mux.ErrSessionInUse):
-		writeJSON(w, http.StatusConflict, map[string]string{"code": code, "error": err.Error()})
-	case errors.Is(err, service.ErrNotFound):
-		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, service.ErrInvalidInput), errors.Is(err, service.ErrAmbiguousID):
-		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, service.ErrNoMux):
-		writeError(w, http.StatusServiceUnavailable, err.Error())
-	default:
-		writeError(w, http.StatusInternalServerError, err.Error())
+	receipt := map[string]string{"error": msg, "code": code, "delivery": delivery}
+	if requestID != "" {
+		receipt["request_id"] = requestID
 	}
+	writeJSON(w, status, receipt)
+}
+
+func serviceErrStatus(err error) int {
+	switch {
+	case service.IsDeliveryUnknown(err), errors.Is(err, service.ErrRunChanged), errors.Is(err, mux.ErrTextStaged), errors.Is(err, mux.ErrThreadUnverified), errors.Is(err, mux.ErrSessionInUse):
+		return http.StatusConflict
+	case errors.Is(err, service.ErrForbidden), errors.Is(err, service.ErrAXQLReadOnly):
+		return http.StatusForbidden
+	case errors.Is(err, service.ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, service.ErrInvalidInput), errors.Is(err, service.ErrAmbiguousID):
+		return http.StatusBadRequest
+	case errors.Is(err, service.ErrNoMux), errors.Is(err, service.ErrPeerUnavailable), errors.Is(err, service.ErrAXQLPeerUnavailable):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func writeServiceErr(w http.ResponseWriter, err error) {
+	code, msg := service.ClassifyServiceErr(err)
+	if rec, ok := w.(*statusRecorder); ok {
+		rec.errorCode = code
+	}
+	status := serviceErrStatus(err)
+	if status == http.StatusConflict {
+		writeJSON(w, status, map[string]string{"code": code, "error": msg})
+		return
+	}
+	writeError(w, status, msg)
 }

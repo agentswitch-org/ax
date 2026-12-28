@@ -89,7 +89,7 @@ func TestWezTermAdapterOperations(t *testing.T) {
 	ctx := context.Background()
 
 	// Inventory
-	invResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
+	invResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
 	if invResp.Error != nil {
 		t.Fatalf("inventory error: %+v", invResp.Error)
 	}
@@ -97,7 +97,7 @@ func TestWezTermAdapterOperations(t *testing.T) {
 	if invMap["scope"] != "wezterm:/tmp/wez.sock" || invMap["parent_name"] != "workspace" || invMap["child_name"] != "tab" {
 		t.Fatalf("unexpected inventory metadata: %+v", invMap)
 	}
-	panes := invMap["panes"].([]muxPane)
+	panes := invMap["panes"].([]adapter.MuxPane)
 	if len(panes) != 2 {
 		t.Fatalf("expected 2 panes, got %d", len(panes))
 	}
@@ -109,8 +109,8 @@ func TestWezTermAdapterOperations(t *testing.T) {
 	}
 
 	// Focus by location
-	focusParams, _ := json.Marshal(map[string]any{"location": muxLocation{SessionID: "work", WindowID: "tab-10"}})
-	focusResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams})
+	focusParams, _ := json.Marshal(map[string]any{"location": adapter.MuxLocation{SessionID: "work", WindowID: "tab-10"}})
+	focusResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams})
 	if focusResp.Error != nil {
 		t.Fatalf("focus error: %+v", focusResp.Error)
 	}
@@ -120,21 +120,21 @@ func TestWezTermAdapterOperations(t *testing.T) {
 
 	// Open
 	openParams, _ := json.Marshal(map[string]any{"dir": "/tmp", "title": "codex", "command": "codex", "target": "work", "focus": true})
-	openResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("3"), Method: "mux/open", Params: openParams})
+	openResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("3"), Method: "mux/open", Params: openParams})
 	if openResp.Error != nil {
 		t.Fatalf("open error: %+v", openResp.Error)
 	}
 
 	// ReadScreen
 	rsParams, _ := json.Marshal(map[string]any{"target": "42"})
-	rsResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("4"), Method: "mux/readScreen", Params: rsParams})
+	rsResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("4"), Method: "mux/readScreen", Params: rsParams})
 	if rsResp.Error != nil || rsResp.Result.(map[string]any)["text"] != "Claude ready > " {
 		t.Fatalf("unexpected readScreen: %+v", rsResp)
 	}
 
 	// Send
 	sendParams, _ := json.Marshal(map[string]any{"target": "42", "text": "status", "enter": true})
-	sendResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("5"), Method: "mux/send", Params: sendParams})
+	sendResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("5"), Method: "mux/send", Params: sendParams})
 	if sendResp.Error != nil {
 		t.Fatalf("send error: %+v", sendResp.Error)
 	}
@@ -144,22 +144,22 @@ func TestWezTermAdapterOperations(t *testing.T) {
 
 	// Close
 	closeParams, _ := json.Marshal(map[string]any{"target": "42"})
-	closeResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("6"), Method: "mux/close", Params: closeParams})
+	closeResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("6"), Method: "mux/close", Params: closeParams})
 	if closeResp.Error != nil {
 		t.Fatalf("close error: %+v", closeResp.Error)
 	}
 
 	// Place contract: refuse moving live panes, refuse missing command, refuse missing tab (no silent fallback).
-	movePaneParams, _ := json.Marshal(map[string]any{"pane": "42", "destination": muxLocation{SessionID: "work", WindowID: "tab-11"}})
-	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("7"), Method: "mux/place", Params: movePaneParams}); resp.Error == nil {
+	movePaneParams, _ := json.Marshal(map[string]any{"pane": "42", "destination": adapter.MuxLocation{SessionID: "work", WindowID: "tab-11"}})
+	if resp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("7"), Method: "mux/place", Params: movePaneParams}); resp.Error == nil {
 		t.Fatalf("expected error when attempting to move existing live pane in WezTerm")
 	}
-	missingTabParams, _ := json.Marshal(map[string]any{"command": "claude", "destination": muxLocation{SessionID: "work", WindowID: "tab-999"}})
-	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("8"), Method: "mux/place", Params: missingTabParams}); resp.Error == nil {
+	missingTabParams, _ := json.Marshal(map[string]any{"command": "claude", "destination": adapter.MuxLocation{SessionID: "work", WindowID: "tab-999"}})
+	if resp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("8"), Method: "mux/place", Params: missingTabParams}); resp.Error == nil {
 		t.Fatalf("expected error when destination tab does not exist (must not silently spawn)")
 	}
-	emptyCmdParams, _ := json.Marshal(map[string]any{"destination": muxLocation{SessionID: "work"}})
-	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("9"), Method: "mux/place", Params: emptyCmdParams}); resp.Error == nil {
+	emptyCmdParams, _ := json.Marshal(map[string]any{"destination": adapter.MuxLocation{SessionID: "work"}})
+	if resp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("9"), Method: "mux/place", Params: emptyCmdParams}); resp.Error == nil {
 		t.Fatalf("expected error when place command is empty")
 	}
 }

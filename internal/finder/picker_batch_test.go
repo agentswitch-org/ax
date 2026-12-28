@@ -3,6 +3,7 @@ package finder
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
@@ -16,19 +17,22 @@ func TestPlaceSessionsPartialFailureKeepsFailedMarks(t *testing.T) {
 	b := session.Session{Details: session.Details{ID: "sess-b", Title: "B"}}
 	p := newTestPicker([]session.Session{a, b}, nil)
 	p.marks = map[string]bool{"sess-a": true, "sess-b": true}
-	dst := mux.Location{Instance: "srv", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	p.mx = &movePickerMux{}
+	p.Config.DefaultLocation = "all"
 	p.OnPlace = func(_ config.Config, picked, _ []session.Session, target mux.Location) (mux.Location, map[string]error) {
 		return target, map[string]error{"sess-b": errors.New("pane busy")}
 	}
-	p.placeSessions([]session.Session{a, b}, dst)
+	frame := runViewKeys(t, p, "M", "w", "enter", "esc")
 	if p.marks["sess-a"] {
 		t.Fatal("succeeded session should not remain marked")
 	}
 	if !p.marks["sess-b"] {
 		t.Fatal("failed session should stay marked for retry")
 	}
-	if p.notice == "" {
-		t.Fatal("expected move error notice")
+	if !strings.Contains(frame, "Move failed for 1 of 2 Sessions") || !strings.Contains(frame, "pane busy") ||
+		!strings.Contains(frame, "Session: sess-b") || strings.Contains(frame, "Session: sess-a") {
+		t.Fatalf("wrong partial failure details:\n%s", frame)
 	}
 }
 

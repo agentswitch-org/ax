@@ -2,8 +2,10 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -35,13 +37,7 @@ func (b *ompBlock) action(at time.Time) TraceItem {
 			label = summarizeToolCall(b.Name, nil, "")
 		}
 	}
-	cat := toolCategory(b.Name)
-	kind := "tool"
-	if cat == "subagent" {
-		kind = "subagent"
-	}
-	return TraceItem{Kind: kind, ID: b.ID, Name: b.Name, Category: cat,
-		Summary: clipStatusText(label, 92), Time: at, Status: "running"}
+	return newToolItem(b.ID, b.Name, clipStatusText(label, 92), "", "running", at)
 }
 
 type ompJob struct {
@@ -103,14 +99,35 @@ func (s *ompActivity) settleJobs(jobs []ompJob, at time.Time) {
 	}
 }
 
-func (s *ompActivity) add(r *ompRecord) {
+func decodeOMPContent(raw json.RawMessage) ([]ompBlock, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrMalformedRecord, err)
+		}
+		return []ompBlock{{Type: "text", Text: text}}, nil
+	}
+	var blocks []ompBlock
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformedRecord, err)
+	}
+	return blocks, nil
+}
+
+func (s *ompActivity) add(r *ompRecord) { _ = s.addRecord(r, false) }
+
+func (s *ompActivity) addRecord(r *ompRecord, strict bool) error {
 	at := parseTime(r.Timestamp)
 	if r.Type == "custom_message" && r.CustomType == "async-result" {
 		s.settleJobs(r.Details.Jobs, at)
-		return
+		return nil
 	}
 	if r.Type != "message" {
-		return
+		return nil
 	}
 	m := &r.Message
 	if s.started.IsZero() {
@@ -121,6 +138,11 @@ func (s *ompActivity) add(r *ompRecord) {
 		s.working, s.started = true, at
 		clear(s.jobs)
 		if !s.live {
+			if strict {
+				if _, err := decodeOMPContent(m.Content); err != nil {
+					return err
+				}
+			}
 			s.settleRunning()
 			s.addMessage("user", extractText(m.Content), at, "", nil)
 		}
@@ -162,13 +184,14 @@ func (s *ompActivity) add(r *ompRecord) {
 				rec := messageRecord{Message: m.messageBody}
 				s.addMessage("error", rec.failure(false), at, m.Model, tok)
 			}
-			return
+			return nil
 		}
-		var blocks []ompBlock
-		if len(m.Content) > 0 && m.Content[0] == '"' {
-			blocks = []ompBlock{{Type: "text", Text: extractText(m.Content)}}
-		} else if json.Unmarshal(m.Content, &blocks) != nil {
-			return
+		blocks, err := decodeOMPContent(m.Content)
+		if err != nil {
+			if strict {
+				return err
+			}
+			return nil
 		}
 		var text []string
 		flush := func() {
@@ -200,6 +223,7 @@ func (s *ompActivity) add(r *ompRecord) {
 			s.settleRunning()
 		}
 	}
+	return nil
 }
 
 // RecentOMPTrace expands a fixed snapshot backwards instead of jumping from
@@ -223,11 +247,7 @@ func RecentOMPTrace(path string, limit int, summary bool) []Turn {
 		start := max(0, end-window)
 		r := bufio.NewReaderSize(io.NewSectionReader(f, start, end-start), 64<<10)
 		if start > 0 {
-			for {
-				if _, err := r.ReadSlice('\n'); err != bufio.ErrBufferFull {
-					break
-				}
-			}
+			discardPartialLine(r)
 		}
 		turns := readOMPTrace(r, summary)
 		// A leading trace may be just the suffix of a contiguous tool group.
@@ -240,11 +260,7 @@ func RecentOMPTrace(path string, limit int, summary bool) []Turn {
 
 func readOMPTrace(r io.Reader, summary bool) []Turn {
 	s := ompActivity{traceStream: newTraceStream(), summary: summary}
-	dec := newRecordDecoder[ompRecord](r)
-	for dec.Next() {
-		s.add(&dec.Record)
-	}
-	return s.finish()
+	return decodeTrace(r, func(rec ompRecord) { s.add(&rec) }, s.finish)
 }
 
 func parseOMPLiveStatus(lines [][]byte) LiveStatus {

@@ -217,7 +217,7 @@ func TestVisualYankOnlyConcreteTargets(t *testing.T) {
 	mx.inv.LiveSessions = map[string]mux.Pane{"0": {Location: a}, "1": {Location: b}}
 	p.applyLocations(&mx.inv, nil)
 	locationKeys(p, "gvjjy") // All Locations through the parent, but no children
-	expectYank(t, p, "", "no live Session IDs in selected Targets")
+	expectYank(t, p, "", "no live Session IDs in selected Locations")
 	if !p.visualActive() {
 		t.Fatal("virtual rows ended visual mode")
 	}
@@ -253,7 +253,7 @@ func TestVisualYankEmptyAndClipboardError(t *testing.T) {
 				}
 			} else {
 				locationKeys(p, "kVy") // parent mark, cursor on live child
-				expectYank(t, p, "", "no live Session IDs in selected Targets")
+				expectYank(t, p, "", "no live Session IDs in selected Locations")
 				if !p.locations.hasSelection() {
 					t.Fatal("empty yank cleared Location mark")
 				}

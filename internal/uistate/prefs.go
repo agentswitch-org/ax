@@ -115,9 +115,7 @@ func (p Prefs) CollapsedFor(groupBy string) map[string]bool {
 	return set
 }
 
-func Path() string {
-	return axdir.StatePath("ui.json")
-}
+func Path() string { return axdir.StatePath("ui.json") }
 
 func lockPath() string {
 	axdir.State()
@@ -131,95 +129,63 @@ func Load() Prefs {
 }
 
 func Save(p Prefs) error {
-	return axdir.WithLock(lockPath(), func() error {
-		return axdir.WriteJSON(Path(), p)
-	})
+	return axdir.WithLock(lockPath(), func() error { return axdir.WriteJSON(Path(), p) })
 }
 
 func SavePicker(p Prefs) error {
 	return axdir.WithLock(lockPath(), func() error {
 		cur := Load()
-		p.WebTheme = cur.WebTheme
-		p.WebThemeAuto = cur.WebThemeAuto
-		p.WebThemeRandom = cur.WebThemeRandom
-		p.WebThemeDark = cur.WebThemeDark
-		p.WebThemeLight = cur.WebThemeLight
+		p.WebTheme, p.WebThemeAuto, p.WebThemeRandom, p.WebThemeDark, p.WebThemeLight =
+			cur.WebTheme, cur.WebThemeAuto, cur.WebThemeRandom, cur.WebThemeDark, cur.WebThemeLight
 		return axdir.WriteJSON(Path(), p)
 	})
+}
+
+func applyPtr[T any](dst, src *T) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+func applySlice[T any](dst, src *[]T) {
+	if src != nil {
+		*dst = slices.Clone(*src)
+	}
 }
 
 func Update(patch Patch) (Prefs, error) {
 	var updated Prefs
 	err := axdir.WithLock(lockPath(), func() error {
 		p := Load()
-		if patch.HideClosedLocations != nil {
-			p.HideClosedLocations = *patch.HideClosedLocations
-		}
-		if patch.HideLocations != nil {
-			p.HideLocations = *patch.HideLocations
-		}
-		if patch.HideNonAgentPanes != nil {
-			p.HideNonAgentPanes = *patch.HideNonAgentPanes
-		}
-		if patch.LocationsWidth != nil {
-			p.LocationsWidth = *patch.LocationsWidth
-		}
-		if patch.LocationsDescending != nil {
-			p.LocationsDescending = *patch.LocationsDescending
-		}
-		if patch.LocationsGroupBy != nil {
-			p.LocationsGroupBy = *patch.LocationsGroupBy
-		}
-		if patch.StackedPreviewPercent != nil {
-			p.StackedPreviewPercent = *patch.StackedPreviewPercent
-		}
-		if patch.SidePreviewPercent != nil {
-			p.SidePreviewPercent = *patch.SidePreviewPercent
-		}
-		if patch.Layout != nil {
-			p.Layout = *patch.Layout
-		}
-		if patch.WebTheme != nil {
-			p.WebTheme = *patch.WebTheme
-		}
-		if patch.WebThemeAuto != nil {
-			p.WebThemeAuto = *patch.WebThemeAuto
-		}
-		if patch.WebThemeRandom != nil {
-			p.WebThemeRandom = *patch.WebThemeRandom
-		}
-		if patch.WebThemeDark != nil {
-			p.WebThemeDark = *patch.WebThemeDark
-		}
-		if patch.WebThemeLight != nil {
-			p.WebThemeLight = *patch.WebThemeLight
-		}
+		applyPtr(&p.HideClosedLocations, patch.HideClosedLocations)
+		applyPtr(&p.HideLocations, patch.HideLocations)
+		applyPtr(&p.HideNonAgentPanes, patch.HideNonAgentPanes)
+		applyPtr(&p.LocationsWidth, patch.LocationsWidth)
+		applyPtr(&p.LocationsDescending, patch.LocationsDescending)
+		applyPtr(&p.LocationsGroupBy, patch.LocationsGroupBy)
+		applyPtr(&p.StackedPreviewPercent, patch.StackedPreviewPercent)
+		applyPtr(&p.SidePreviewPercent, patch.SidePreviewPercent)
+		applyPtr(&p.Layout, patch.Layout)
+		applyPtr(&p.WebTheme, patch.WebTheme)
+		applyPtr(&p.WebThemeAuto, patch.WebThemeAuto)
+		applyPtr(&p.WebThemeRandom, patch.WebThemeRandom)
+		applyPtr(&p.WebThemeDark, patch.WebThemeDark)
+		applyPtr(&p.WebThemeLight, patch.WebThemeLight)
 		if patch.GroupBy != nil {
 			if p.GroupBy != *patch.GroupBy && patch.Collapsed == nil && patch.Expanded == nil {
-				p.Collapsed = nil
-				p.Expanded = nil
+				p.Collapsed, p.Expanded = nil, nil
 			}
 			p.GroupBy = *patch.GroupBy
 		}
-		if patch.SortCol != nil {
-			p.SortCol = *patch.SortCol
-		}
+		applyPtr(&p.SortCol, patch.SortCol)
 		if patch.SortDesc != nil {
 			v := *patch.SortDesc
 			p.SortDesc = &v
 		}
-		if patch.Collapsed != nil {
-			p.Collapsed = slices.Clone(*patch.Collapsed)
-		}
-		if patch.Expanded != nil {
-			p.Expanded = slices.Clone(*patch.Expanded)
-		}
-		if patch.CollapsedLocations != nil {
-			p.CollapsedLocations = slices.Clone(*patch.CollapsedLocations)
-		}
-		if patch.Columns != nil {
-			p.Columns = slices.Clone(*patch.Columns)
-		}
+		applySlice(&p.Collapsed, patch.Collapsed)
+		applySlice(&p.Expanded, patch.Expanded)
+		applySlice(&p.CollapsedLocations, patch.CollapsedLocations)
+		applySlice(&p.Columns, patch.Columns)
 		if err := axdir.WriteJSON(Path(), p); err != nil {
 			return err
 		}
@@ -229,14 +195,9 @@ func Update(patch Patch) (Prefs, error) {
 	return updated, err
 }
 
-func boolPtrEqual(a, b *bool) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
 func Equal(a, b Prefs) bool {
+	sortDescEq := (a.SortDesc == nil && b.SortDesc == nil) ||
+		(a.SortDesc != nil && b.SortDesc != nil && *a.SortDesc == *b.SortDesc)
 	return a.HideClosedLocations == b.HideClosedLocations &&
 		a.HideLocations == b.HideLocations &&
 		a.HideNonAgentPanes == b.HideNonAgentPanes &&
@@ -253,7 +214,7 @@ func Equal(a, b Prefs) bool {
 		a.WebThemeLight == b.WebThemeLight &&
 		a.GroupBy == b.GroupBy &&
 		a.SortCol == b.SortCol &&
-		boolPtrEqual(a.SortDesc, b.SortDesc) &&
+		sortDescEq &&
 		slices.Equal(a.Collapsed, b.Collapsed) &&
 		slices.Equal(a.Expanded, b.Expanded) &&
 		slices.Equal(a.CollapsedLocations, b.CollapsedLocations) &&

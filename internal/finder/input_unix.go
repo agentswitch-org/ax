@@ -48,7 +48,7 @@ func startInputReader(tty *os.File, out chan ev, stop chan struct{}, done chan s
 	go func() {
 		defer close(done)
 		reader := bufio.NewReaderSize(tty, 256)
-		decodeInput(func(timeout time.Duration) (byte, error) {
+		decodeInputWithPaste(func(timeout time.Duration) (byte, error) {
 			if reader.Buffered() == 0 {
 				deadline := time.Time{}
 				if timeout > 0 {
@@ -59,15 +59,8 @@ func startInputReader(tty *os.File, out chan ev, stop chan struct{}, done chan s
 				}
 			}
 			return reader.ReadByte()
-		}, out, stop)
-		select {
-		case <-stop:
-		default:
-			select {
-			case out <- ev{t: evEOF}:
-			default:
-			}
-		}
+		}, out, stop, &bracketedPasteMode)
+		emitEOF(out, stop)
 	}()
 	return func() { tty.Close(); <-done }, nil
 }

@@ -84,12 +84,7 @@ func codexLoadedThreads(harnesses []config.Harness, useCache bool) []CodexLoaded
 				continue
 			}
 			seenSock[socket] = true
-			var threads []CodexLoadedThread
-			if useCache {
-				threads, err = cachedCodexLoadedThreads(socket)
-			} else {
-				threads, err = freshCodexLoadedThreads(socket)
-			}
+			threads, err := loadCodexLoadedThreads(socket, useCache)
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "connection refused") {
 					return nil
@@ -102,32 +97,23 @@ func codexLoadedThreads(harnesses []config.Harness, useCache bool) []CodexLoaded
 	return out
 }
 
-func freshCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
-	threads, err := ReadCodexLoadedThreads(socket)
-	codexLoadedCache.Lock()
-	if err != nil {
-		delete(codexLoadedCache.bySocket, socket)
-		codexLoadedCache.Unlock()
-		return nil, err
-	}
-	if len(codexLoadedCache.bySocket) >= 32 {
-		clear(codexLoadedCache.bySocket)
-	}
-	codexLoadedCache.bySocket[socket] = codexLoadedCacheEntry{at: time.Now(), threads: threads}
-	codexLoadedCache.Unlock()
-	return threads, nil
-}
-
-func cachedCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
+func loadCodexLoadedThreads(socket string, useCache bool) ([]CodexLoadedThread, error) {
 	const ttl = 2 * time.Second
-	codexLoadedCache.Lock()
-	entry, ok := codexLoadedCache.bySocket[socket]
-	codexLoadedCache.Unlock()
-	if ok && time.Since(entry.at) < ttl {
-		return entry.threads, nil
+	if useCache {
+		codexLoadedCache.Lock()
+		entry, ok := codexLoadedCache.bySocket[socket]
+		codexLoadedCache.Unlock()
+		if ok && time.Since(entry.at) < ttl {
+			return entry.threads, nil
+		}
 	}
 	threads, err := ReadCodexLoadedThreads(socket)
 	if err != nil {
+		if !useCache {
+			codexLoadedCache.Lock()
+			delete(codexLoadedCache.bySocket, socket)
+			codexLoadedCache.Unlock()
+		}
 		return nil, err
 	}
 	codexLoadedCache.Lock()
@@ -178,6 +164,25 @@ func (c *codexRPC) call(method string, params, result any) error {
 	return errors.New("no matching Codex response")
 }
 
+type codexThread struct {
+	ID, Name, Cwd, Path string
+	Status              struct{ Type string }
+}
+
+func (c *codexRPC) readThread(id string) (codexThread, error) {
+	var r struct{ Thread codexThread }
+	err := c.call("thread/read", map[string]any{"threadId": id, "includeTurns": false}, &r)
+	return r.Thread, err
+}
+
+func codexListParams(cursor string) map[string]any {
+	params := map[string]any{"limit": 100}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
+	return params
+}
+
 // ReadCodexLoadedThreads reads the loaded thread IDs and their (name, cwd)
 // metadata from a local Codex control socket.
 func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
@@ -197,15 +202,11 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 			Data       []string
 			NextCursor string
 		}
-		params := map[string]any{"limit": 100}
-		if cursor != "" {
-			params["cursor"] = cursor
-		}
-		if err := c.call("thread/loaded/list", params, &r); err != nil {
+		if err := c.call("thread/loaded/list", codexListParams(cursor), &r); err != nil {
 			return nil, err
 		}
 		for _, id := range r.Data {
-			if len(id) == 36 && uuid.Validate(id) == nil && !loaded[id] {
+			if isUUID(id) && !loaded[id] {
 				loaded[id] = true
 				order = append(order, id)
 			}
@@ -228,15 +229,8 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 		// thread/read on just the loaded thread IDs is O(loaded) (~0.5ms each),
 		// whereas thread/list scans every historical rollout file on disk (~600ms+).
 		for _, id := range order {
-			var r struct {
-				Thread struct {
-					ID   string `json:"id"`
-					Name string `json:"name"`
-					Cwd  string `json:"cwd"`
-				} `json:"thread"`
-			}
-			if err := c.call("thread/read", map[string]any{"threadId": id, "includeTurns": false}, &r); err == nil && r.Thread.ID == id {
-				byID[id] = CodexLoadedThread{ID: id, Name: strings.TrimSpace(r.Thread.Name), Cwd: r.Thread.Cwd}
+			if t, err := c.readThread(id); err == nil && t.ID == id {
+				byID[id] = CodexLoadedThread{ID: id, Name: strings.TrimSpace(t.Name), Cwd: t.Cwd}
 			}
 		}
 	}
@@ -244,18 +238,10 @@ func ReadCodexLoadedThreads(socket string) ([]CodexLoadedThread, error) {
 		cursor = ""
 		for range 6 {
 			var r struct {
-				Data []struct {
-					ID   string `json:"id"`
-					Name string `json:"name"`
-					Cwd  string `json:"cwd"`
-				} `json:"data"`
-				NextCursor string `json:"nextCursor"`
+				Data       []codexThread `json:"data"`
+				NextCursor string        `json:"nextCursor"`
 			}
-			params := map[string]any{"limit": 100}
-			if cursor != "" {
-				params["cursor"] = cursor
-			}
-			if err := c.call("thread/list", params, &r); err != nil {
+			if err := c.call("thread/list", codexListParams(cursor), &r); err != nil {
 				break
 			}
 			for _, item := range r.Data {
@@ -336,28 +322,23 @@ func SendLoadedCodexText(ctx context.Context, h config.Harness, file, id, reques
 		return false, err
 	}
 	defer c.Close()
-	var read struct {
-		Thread struct {
-			ID, Path string
-			Status   struct{ Type string }
-		}
-	}
-	if err := c.call("thread/read", map[string]any{"threadId": id, "includeTurns": false}, &read); err != nil {
+	thread, err := c.readThread(id)
+	if err != nil {
 		return false, err
 	}
-	if read.Thread.ID != id || read.Thread.Path == "" {
+	if thread.ID != id || thread.Path == "" {
 		return false, nil
 	}
 	expected, err := os.Stat(file)
 	if err != nil {
 		return false, err
 	}
-	actual, err := os.Stat(read.Thread.Path)
+	actual, err := os.Stat(thread.Path)
 	if err != nil || !os.SameFile(expected, actual) {
 		return false, err
 	}
 	var method string
-	switch read.Thread.Status.Type {
+	switch thread.Status.Type {
 	case "active":
 		method = "thread/queue/add"
 	case "idle":

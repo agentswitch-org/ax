@@ -11,6 +11,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,17 +29,11 @@ import (
 // lean stdlib AWS Signature V4 signing and HTTP Range requests for fast remote
 // .axbak ZIP inspection without external SDK dependencies.
 type s3Store struct {
-	bucket    string
-	prefix    string
-	region    string
-	endpoint  string
-	pathStyle bool
-	profile   string
-	accessKey string
-	secretKey string
-	sessionTk string
-	client    *http.Client
-	nowFn     func() time.Time
+	bucket, prefix, region, endpoint, profile string
+	pathStyle                                 bool
+	accessKey, secretKey, sessionTk           string
+	client                                    *http.Client
+	nowFn                                     func() time.Time
 }
 
 func newS3Store(loc config.BackupLocation, u *url.URL) (*s3Store, error) {
@@ -46,43 +41,19 @@ func newS3Store(loc config.BackupLocation, u *url.URL) (*s3Store, error) {
 	if bucket == "" {
 		return nil, fmt.Errorf("s3 URI %q missing bucket name", u.String())
 	}
-	prefix := strings.Trim(u.Path, "/")
 	profile := cmp.Or(loc.Profile, strings.TrimSpace(os.Getenv("AWS_PROFILE")), "default")
 	fileCreds := loadAWSSharedConfig(profile)
-
-	region := cmp.Or(
-		loc.Region,
-		strings.TrimSpace(os.Getenv("AWS_REGION")),
-		strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")),
-		fileCreds.region,
-		"us-east-1",
-	)
-	endpoint := cmp.Or(
-		loc.Endpoint,
-		strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_S3")),
-		strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL")),
-		fileCreds.endpoint,
-	)
-	accessKey := cmp.Or(strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")), fileCreds.accessKey)
-	secretKey := cmp.Or(strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")), fileCreds.secretKey)
-	sessionTk := cmp.Or(strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN")), fileCreds.sessionToken)
-
-	pathStyle := loc.PathStyle
-	if endpoint != "" && !loc.PathStyle {
-		// Custom S3-compatible endpoints (MinIO, Garage, local tests) default to path-style.
-		pathStyle = true
-	}
+	region := cmp.Or(loc.Region, strings.TrimSpace(os.Getenv("AWS_REGION")), strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")), fileCreds.region, "us-east-1")
+	endpoint := cmp.Or(loc.Endpoint, strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_S3")), strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL")), fileCreds.endpoint)
+	// Custom S3-compatible endpoints (MinIO, Garage, local tests) default to path-style.
+	pathStyle := loc.PathStyle || endpoint != ""
 
 	return &s3Store{
-		bucket:    bucket,
-		prefix:    prefix,
-		region:    region,
-		endpoint:  strings.TrimRight(endpoint, "/"),
-		pathStyle: pathStyle,
-		profile:   profile,
-		accessKey: accessKey,
-		secretKey: secretKey,
-		sessionTk: sessionTk,
+		bucket: bucket, prefix: strings.Trim(u.Path, "/"), region: region,
+		endpoint: strings.TrimRight(endpoint, "/"), pathStyle: pathStyle, profile: profile,
+		accessKey: cmp.Or(strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")), fileCreds.accessKey),
+		secretKey: cmp.Or(strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")), fileCreds.secretKey),
+		sessionTk: cmp.Or(strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN")), fileCreds.sessionToken),
 		client:    &http.Client{Timeout: 60 * time.Second},
 		nowFn:     func() time.Time { return time.Now().UTC() },
 	}, nil
@@ -97,11 +68,8 @@ func (s *s3Store) Location() string {
 
 func (s *s3Store) objectKey(name string) string {
 	name = strings.TrimLeft(strings.ReplaceAll(name, "\\", "/"), "/")
-	if s.prefix == "" {
-		return name
-	}
-	if name == "" {
-		return s.prefix
+	if s.prefix == "" || name == "" {
+		return cmp.Or(s.prefix, name)
 	}
 	return s.prefix + "/" + name
 }
@@ -110,8 +78,7 @@ func (s *s3Store) objectURL(key string, query url.Values) (string, string, error
 	var base *url.URL
 	var err error
 	if s.endpoint != "" {
-		base, err = url.Parse(s.endpoint)
-		if err != nil {
+		if base, err = url.Parse(s.endpoint); err != nil {
 			return "", "", fmt.Errorf("invalid s3 endpoint %q: %w", s.endpoint, err)
 		}
 	} else if s.pathStyle {
@@ -119,22 +86,18 @@ func (s *s3Store) objectURL(key string, query url.Values) (string, string, error
 	} else {
 		base = &url.URL{Scheme: "https", Host: fmt.Sprintf("%s.s3.%s.amazonaws.com", s.bucket, s.region)}
 	}
+	if base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
+		return "", "", fmt.Errorf("invalid S3 endpoint")
+	}
 
-	var rawPath string
+	rawPath := "/"
 	if s.pathStyle {
-		rawPath = "/" + s3EncodePath(s.bucket)
+		rawPath += s3EncodePath(s.bucket)
 		if key != "" {
 			rawPath += "/" + s3EncodePath(key)
 		}
-	} else {
-		rawPath = "/"
-		if key != "" {
-			rawPath += s3EncodePath(key)
-		}
-	}
-
-	if base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
-		return "", "", fmt.Errorf("invalid S3 endpoint")
+	} else if key != "" {
+		rawPath += s3EncodePath(key)
 	}
 	rawPath = strings.TrimRight(base.EscapedPath(), "/") + rawPath
 	full := base.Scheme + "://" + base.Host + rawPath
@@ -171,9 +134,7 @@ func (s *s3Store) doSigned(ctx context.Context, method, key string, query url.Va
 
 func (s *s3Store) signRequest(req *http.Request, canonURI string, query url.Values, payload []byte) error {
 	now := s.nowFn().UTC()
-	amzDate := now.Format("20060102T150405Z")
-	dateStamp := now.Format("20060102")
-
+	amzDate, dateStamp := now.Format("20060102T150405Z"), now.Format("20060102")
 	sum := sha256.Sum256(payload)
 	payloadHash := hex.EncodeToString(sum[:])
 
@@ -183,15 +144,12 @@ func (s *s3Store) signRequest(req *http.Request, canonURI string, query url.Valu
 	if s.sessionTk != "" {
 		req.Header.Set("X-Amz-Security-Token", s.sessionTk)
 	}
-
 	// Allow anonymous/unsigned access to public buckets when no credentials are configured.
 	if s.accessKey == "" || s.secretKey == "" {
 		return nil
 	}
 
-	headerKeys := make([]string, 0, len(req.Header)+1)
 	canonMap := map[string]string{"host": req.URL.Host}
-	headerKeys = append(headerKeys, "host")
 	for k, vals := range req.Header {
 		lk := strings.ToLower(k)
 		if lk == "host" || lk == "authorization" || lk == "user-agent" {
@@ -202,46 +160,21 @@ func (s *s3Store) signRequest(req *http.Request, canonURI string, query url.Valu
 			trimmed[i] = strings.Join(strings.Fields(strings.TrimSpace(v)), " ")
 		}
 		canonMap[lk] = strings.Join(trimmed, ",")
-		headerKeys = append(headerKeys, lk)
 	}
-	slices.Sort(headerKeys)
-
+	headerKeys := slices.Sorted(maps.Keys(canonMap))
 	var canonHeaders strings.Builder
 	for _, k := range headerKeys {
-		canonHeaders.WriteString(k)
-		canonHeaders.WriteByte(':')
-		canonHeaders.WriteString(canonMap[k])
-		canonHeaders.WriteByte('\n')
+		canonHeaders.WriteString(k + ":" + canonMap[k] + "\n")
 	}
 	signedHeaders := strings.Join(headerKeys, ";")
-
-	canonRequest := strings.Join([]string{
-		req.Method,
-		canonURI,
-		s3CanonicalQuery(query),
-		canonHeaders.String(),
-		signedHeaders,
-		payloadHash,
-	}, "\n")
-
+	canonRequest := strings.Join([]string{req.Method, canonURI, s3CanonicalQuery(query), canonHeaders.String(), signedHeaders, payloadHash}, "\n")
 	crSum := sha256.Sum256([]byte(canonRequest))
 	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, s.region)
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		scope,
-		hex.EncodeToString(crSum[:]),
-	}, "\n")
+	stringToSign := strings.Join([]string{"AWS4-HMAC-SHA256", amzDate, scope, hex.EncodeToString(crSum[:])}, "\n")
 
-	kDate := hmacSHA256([]byte("AWS4"+s.secretKey), dateStamp)
-	kRegion := hmacSHA256(kDate, s.region)
-	kService := hmacSHA256(kRegion, "s3")
-	kSigning := hmacSHA256(kService, "aws4_request")
-	signature := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
-
-	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		s.accessKey, scope, signedHeaders, signature)
-	req.Header.Set("Authorization", authHeader)
+	kSigning := hmacSHA256(hmacSHA256(hmacSHA256(hmacSHA256([]byte("AWS4"+s.secretKey), dateStamp), s.region), "s3"), "aws4_request")
+	sig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", s.accessKey, scope, signedHeaders, sig))
 	return nil
 }
 
@@ -276,13 +209,8 @@ func s3CanonicalQuery(q url.Values) string {
 	if len(q) == 0 {
 		return ""
 	}
-	keys := make([]string, 0, len(q))
-	for k := range q {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
 	var pairs []string
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(q)) {
 		vals := slices.Clone(q[k])
 		slices.Sort(vals)
 		ek := s3EncodeSegment(k)
@@ -303,6 +231,25 @@ type s3ListResult struct {
 	} `xml:"Contents"`
 }
 
+func (s *s3Store) doChecked(ctx context.Context, method, key string, query url.Values, headers map[string]string, payload []byte, op, target string) (*http.Response, []byte, error) {
+	resp, err := s.doSigned(ctx, method, key, query, headers, payload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("s3 %s %s: %w", op, target, err)
+	}
+	raw, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if method == http.MethodGet && readErr != nil {
+		return nil, nil, readErr
+	}
+	if resp.StatusCode >= 300 {
+		if method == http.MethodHead {
+			return nil, nil, fmt.Errorf("s3 %s %s failed (%d)", op, target, resp.StatusCode)
+		}
+		return nil, nil, fmt.Errorf("s3 %s %s failed (%d): %s", op, target, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return resp, raw, nil
+}
+
 func (s *s3Store) List(ctx context.Context) ([]ObjectInfo, error) {
 	var out []ObjectInfo
 	var token string
@@ -311,44 +258,30 @@ func (s *s3Store) List(ctx context.Context) ([]ObjectInfo, error) {
 	if listPrefix != "" {
 		listPrefix += "/"
 	}
-
 	for {
-		q := url.Values{
-			"list-type": {"2"},
-		}
+		q := url.Values{"list-type": {"2"}}
 		if listPrefix != "" {
 			q.Set("prefix", listPrefix)
 		}
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
-		resp, err := s.doSigned(ctx, http.MethodGet, "", q, nil, nil)
+		_, raw, err := s.doChecked(ctx, http.MethodGet, "", q, nil, nil, "list", s.Location())
 		if err != nil {
-			return nil, fmt.Errorf("s3 list %s: %w", s.Location(), err)
-		}
-		raw, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		if resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("s3 list %s failed (%d): %s", s.Location(), resp.StatusCode, strings.TrimSpace(string(raw)))
+			return nil, err
 		}
 		var parsed s3ListResult
 		if err := xml.Unmarshal(raw, &parsed); err != nil {
 			return nil, fmt.Errorf("decode s3 list xml: %w", err)
 		}
 		for _, item := range parsed.Contents {
-			if !strings.HasSuffix(strings.ToLower(item.Key), ArchiveExt) {
-				continue
+			if strings.HasSuffix(strings.ToLower(item.Key), ArchiveExt) {
+				out = append(out, ObjectInfo{
+					Name: strings.TrimPrefix(item.Key, listPrefix),
+					URI:  "s3://" + s.bucket + "/" + item.Key,
+					Size: item.Size, ModTime: item.LastModified.UTC(),
+				})
 			}
-			rel := strings.TrimPrefix(item.Key, listPrefix)
-			out = append(out, ObjectInfo{
-				Name:    rel,
-				URI:     "s3://" + s.bucket + "/" + item.Key,
-				Size:    item.Size,
-				ModTime: item.LastModified.UTC(),
-			})
 		}
 		if !parsed.IsTruncated {
 			break
@@ -359,21 +292,15 @@ func (s *s3Store) List(ctx context.Context) ([]ObjectInfo, error) {
 		}
 		seen[token] = true
 	}
-
 	sortObjectsNewestFirst(out)
 	return out, nil
 }
 
 func (s *s3Store) Stat(ctx context.Context, name string) (ObjectInfo, error) {
 	key := s.objectKey(name)
-	resp, err := s.doSigned(ctx, http.MethodHead, key, nil, nil, nil)
+	resp, _, err := s.doChecked(ctx, http.MethodHead, key, nil, nil, nil, "head", key)
 	if err != nil {
-		return ObjectInfo{}, fmt.Errorf("s3 head %s: %w", key, err)
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return ObjectInfo{}, fmt.Errorf("s3 head %s failed (%d)", key, resp.StatusCode)
+		return ObjectInfo{}, err
 	}
 	size := resp.ContentLength
 	if size < 0 {
@@ -390,12 +317,7 @@ func (s *s3Store) Stat(ctx context.Context, name string) (ObjectInfo, error) {
 	if lm := resp.Header.Get("Last-Modified"); lm != "" {
 		mod, _ = http.ParseTime(lm)
 	}
-	return ObjectInfo{
-		Name:    name,
-		URI:     "s3://" + s.bucket + "/" + key,
-		Size:    size,
-		ModTime: mod.UTC(),
-	}, nil
+	return ObjectInfo{Name: name, URI: "s3://" + s.bucket + "/" + key, Size: size, ModTime: mod.UTC()}, nil
 }
 
 func (s *s3Store) OpenReaderAt(ctx context.Context, name string) (ReaderAtCloser, int64, error) {
@@ -405,10 +327,7 @@ func (s *s3Store) OpenReaderAt(ctx context.Context, name string) (ReaderAtCloser
 	}
 	key := s.objectKey(name)
 	ra := newRangeBlockReader(info.Size, 64<<10, func(start, end int64) ([]byte, error) {
-		hdr := map[string]string{
-			"Range": fmt.Sprintf("bytes=%d-%d", start, end),
-		}
-		resp, err := s.doSigned(ctx, http.MethodGet, key, nil, hdr, nil)
+		resp, err := s.doSigned(ctx, http.MethodGet, key, nil, map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", start, end)}, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -436,26 +355,14 @@ func (s *s3Store) Put(ctx context.Context, name string, r io.Reader) (int64, err
 		return 0, err
 	}
 	key := s.objectKey(name)
-	resp, err := s.doSigned(ctx, http.MethodPut, key, nil, map[string]string{
-		"Content-Type": "application/zip",
-	}, payload)
-	if err != nil {
-		return 0, fmt.Errorf("s3 put %s: %w", key, err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("s3 put %s failed (%d): %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
+	if _, _, err := s.doChecked(ctx, http.MethodPut, key, nil, map[string]string{"Content-Type": "application/zip"}, payload, "put", key); err != nil {
+		return 0, err
 	}
 	return int64(len(payload)), nil
 }
 
 type awsSharedCreds struct {
-	accessKey    string
-	secretKey    string
-	sessionToken string
-	region       string
-	endpoint     string
+	accessKey, secretKey, sessionToken, region, endpoint string
 }
 
 func loadAWSSharedConfig(profile string) awsSharedCreds {
@@ -464,20 +371,15 @@ func loadAWSSharedConfig(profile string) awsSharedCreds {
 	if err != nil || home == "" {
 		return out
 	}
-	credPath := cmp.Or(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), filepath.Join(home, ".aws", "credentials"))
-	if kv := readINISection(credPath, profile); len(kv) > 0 {
-		out.accessKey = kv["aws_access_key_id"]
-		out.secretKey = kv["aws_secret_access_key"]
-		out.sessionToken = kv["aws_session_token"]
+	if kv := readINISection(cmp.Or(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), filepath.Join(home, ".aws", "credentials")), profile); len(kv) > 0 {
+		out.accessKey, out.secretKey, out.sessionToken = kv["aws_access_key_id"], kv["aws_secret_access_key"], kv["aws_session_token"]
 	}
-	cfgPath := cmp.Or(os.Getenv("AWS_CONFIG_FILE"), filepath.Join(home, ".aws", "config"))
 	cfgSec := profile
 	if profile != "default" {
 		cfgSec = "profile " + profile
 	}
-	if kv := readINISection(cfgPath, cfgSec); len(kv) > 0 {
-		out.region = kv["region"]
-		out.endpoint = kv["endpoint_url"]
+	if kv := readINISection(cmp.Or(os.Getenv("AWS_CONFIG_FILE"), filepath.Join(home, ".aws", "config")), cfgSec); len(kv) > 0 {
+		out.region, out.endpoint = kv["region"], kv["endpoint_url"]
 	}
 	return out
 }
@@ -497,15 +399,13 @@ func readINISection(path, section string) map[string]string {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			sec := strings.TrimSpace(line[1 : len(line)-1])
-			inSec = sec == section
+			inSec = strings.TrimSpace(line[1:len(line)-1]) == section
 			continue
 		}
-		if !inSec {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			out[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+		if inSec {
+			if k, v, ok := strings.Cut(line, "="); ok {
+				out[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+			}
 		}
 	}
 	return out

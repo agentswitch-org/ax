@@ -1,11 +1,13 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -25,20 +27,23 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/google/uuid"
 )
 
 const (
-	MaxAttachmentBytes    = 50 << 20
-	MaxMediaBytes         = 50 << 20
-	remoteInlineMediaCap  = 2 << 20
-	remoteSliceChunkSize  = 2 << 20
-	remoteStageOutCap     = 8192
-	uploadRetainAge       = 30 * 24 * time.Hour
-	uploadPruneInterval   = 10 * time.Minute
-	uploadPruneScanBudget = 250 * time.Millisecond
+	MaxAttachmentBytes      = 50 << 20
+	MaxMediaBytes           = 50 << 20
+	remoteInlineMediaCap    = 2 << 20
+	remoteSliceChunkSize    = 2 << 20
+	remoteUploadOutCap      = 64 << 10
+	maxSSHUploadHeaderBytes = 64 << 10
+	maxSSHUploadItems       = 64
+	uploadRetainAge         = 30 * 24 * time.Hour
+	uploadPruneInterval     = 10 * time.Minute
+	uploadPruneScanBudget   = 250 * time.Millisecond
 )
 
 type AttachmentUpload struct {
@@ -291,11 +296,27 @@ func sanitizeUploadName(rawName, mimeType string) (stored, display string) {
 	return stored, display
 }
 
+type pruneThrottle struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func (p *pruneThrottle) allow(key string, interval time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Since(p.last[key]) < interval {
+		return false
+	}
+	if p.last == nil {
+		p.last = map[string]time.Time{}
+	}
+	p.last[key] = time.Now()
+	return true
+}
+
 var (
 	remoteHostExecStdin func(context.Context, []string, []byte) ([]byte, error)
-	pruneMu             sync.Mutex
-	pruneLastLocal      time.Time
-	pruneLastRemote     = map[string]time.Time{}
+	mediaPruneThrottle  pruneThrottle
 )
 
 func isPowerShellHost(h config.Host) bool {
@@ -321,17 +342,27 @@ func remotePosixCommand(h config.Host, script string, args ...string) (remoteCmd
 	return remoteCmd{bin: bin, args: argv}, nil
 }
 
-func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []byte, limit int64) ([]byte, error) {
+func execRemoteHostBounded(ctx context.Context, cmd remoteCmd, stdin []byte, withStdin bool, limit int64, limitMsg string) ([]byte, error) {
 	remoteHostExecMu.RLock()
-	fn := remoteHostExecStdin
+	fn, fnStdin := remoteHostExec, remoteHostExecStdin
 	remoteHostExecMu.RUnlock()
-	if fn != nil {
-		out, err := fn(ctx, cmd.argv(), stdin)
+	if withStdin && fnStdin != nil {
+		out, err := fnStdin(ctx, cmd.argv(), stdin)
 		if err != nil {
 			return nil, err
 		}
 		if int64(len(out)) > limit {
-			return nil, fmt.Errorf("%w: remote output exceeds limit", ErrInvalidInput)
+			return nil, fmt.Errorf("%w: %s", ErrInvalidInput, limitMsg)
+		}
+		return out, nil
+	}
+	if !withStdin && fn != nil {
+		out, err := fn(ctx, cmd.argv())
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(out)) > limit {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidInput, limitMsg)
 		}
 		return out, nil
 	}
@@ -341,7 +372,9 @@ func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c := exec.CommandContext(runCtx, cmd.bin, cmd.args...)
-	c.Stdin = bytes.NewReader(stdin)
+	if withStdin {
+		c.Stdin = bytes.NewReader(stdin)
+	}
 	var stderrBuf cappedBuffer
 	c.Stderr = &stderrBuf
 	stdout, err := c.StdoutPipe()
@@ -355,7 +388,7 @@ func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []
 	if int64(len(data)) > limit {
 		cancel()
 		_ = c.Wait()
-		return nil, fmt.Errorf("%w: remote output exceeds limit", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: %s", ErrInvalidInput, limitMsg)
 	}
 	waitErr := c.Wait()
 	if readErr != nil {
@@ -369,6 +402,10 @@ func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []
 		return nil, waitErr
 	}
 	return data, nil
+}
+
+func execRemoteHostWithStdinLimited(ctx context.Context, cmd remoteCmd, stdin []byte, limit int64) ([]byte, error) {
+	return execRemoteHostBounded(ctx, cmd, stdin, true, limit, "remote output exceeds limit")
 }
 
 type cappedBuffer struct {
@@ -379,11 +416,7 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 	const capBytes = 8192
 	rem := capBytes - b.buf.Len()
 	if rem > 0 {
-		if len(p) > rem {
-			_, _ = b.buf.Write(p[:rem])
-		} else {
-			_, _ = b.buf.Write(p)
-		}
+		_, _ = b.buf.Write(p[:min(len(p), rem)])
 	}
 	return len(p), nil
 }
@@ -393,72 +426,11 @@ func (b *cappedBuffer) Bytes() []byte {
 }
 
 func execRemoteHostLimited(ctx context.Context, cmd remoteCmd, limit int64) ([]byte, error) {
-	remoteHostExecMu.RLock()
-	fn := remoteHostExec
-	remoteHostExecMu.RUnlock()
-	if fn != nil {
-		out, err := fn(ctx, cmd.argv())
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(out)) > limit {
-			return nil, fmt.Errorf("%w: remote media exceeds size limit", ErrInvalidInput)
-		}
-		return out, nil
-	}
-	if cmd.bin == "" {
-		return nil, errors.New("empty remote command")
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	c := exec.CommandContext(runCtx, cmd.bin, cmd.args...)
-	var stderrBuf cappedBuffer
-	c.Stderr = &stderrBuf
-	stdout, err := c.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := c.Start(); err != nil {
-		return nil, err
-	}
-	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
-	if int64(len(data)) > limit {
-		cancel()
-		_ = c.Wait()
-		return nil, fmt.Errorf("%w: remote media exceeds size limit", ErrInvalidInput)
-	}
-	waitErr := c.Wait()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if waitErr != nil {
-		var ee *exec.ExitError
-		if errors.As(waitErr, &ee) && len(ee.Stderr) == 0 {
-			ee.Stderr = stderrBuf.Bytes()
-		}
-		return nil, waitErr
-	}
-	return data, nil
+	return execRemoteHostBounded(ctx, cmd, nil, false, limit, "remote media exceeds size limit")
 }
 
 func shouldPruneLocal() bool {
-	pruneMu.Lock()
-	defer pruneMu.Unlock()
-	if time.Since(pruneLastLocal) < uploadPruneInterval {
-		return false
-	}
-	pruneLastLocal = time.Now()
-	return true
-}
-
-func shouldPruneRemote(host string) bool {
-	pruneMu.Lock()
-	defer pruneMu.Unlock()
-	if time.Since(pruneLastRemote[host]) < uploadPruneInterval {
-		return false
-	}
-	pruneLastRemote[host] = time.Now()
-	return true
+	return mediaPruneThrottle.allow("uploads:local", uploadPruneInterval)
 }
 
 func pruneOldUploadsBounded(dir string, loadSessions func() []session.Session) {
@@ -512,51 +484,414 @@ func pruneOldUploadsBounded(dir string, loadSessions func() []session.Session) {
 	}
 }
 
-func RemoveLocalUpload(storedPath string) {
-	uploadDir := axdir.State("uploads")
-	if uploadDir == "" || storedPath == "" {
-		return
-	}
-	rel, err := filepath.Rel(uploadDir, filepath.Clean(storedPath))
-	if err != nil || rel == "" || rel == "." || !filepath.IsLocal(rel) || strings.Contains(rel, string(filepath.Separator)) {
-		return
-	}
-	root, err := os.OpenRoot(uploadDir)
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	_ = root.Remove(rel)
+type sshUploadRequest struct {
+	SessionID string                `json:"session_id"`
+	Items     []sshUploadItemHeader `json:"items"`
 }
 
-func validStagedRemotePath(raw, expectedBase string) (string, bool) {
-	p := strings.TrimRight(raw, "\r\n")
-	if p == "" || !strings.HasPrefix(p, "/") {
+type sshUploadItemHeader struct {
+	Name string `json:"name"`
+	MIME string `json:"mime,omitempty"`
+	Size int64  `json:"size"`
+}
+
+type sshUploadResponse struct {
+	Attachments []AttachmentResult `json:"attachments"`
+}
+
+type attachmentStream struct {
+	name string
+	mime string
+	size int64
+	r    io.Reader
+}
+
+func validStagedRemotePathForDisplay(raw, expectedDisplay string) (string, bool) {
+	if raw == "" || !strings.HasPrefix(raw, "/") || expectedDisplay == "" {
 		return "", false
 	}
-	for _, r := range p {
+	for _, r := range raw {
 		if r < 0x20 || r == 0x7f {
 			return "", false
 		}
 	}
-	if path.Clean(p) != p || path.Base(p) != expectedBase {
+	if path.Clean(raw) != raw {
 		return "", false
 	}
-	return p, true
+	if dir := path.Dir(raw); dir == "/" || dir == "." {
+		return "", false
+	}
+	base := path.Base(raw)
+	const hexPrefixLen = 12
+	if len(base) != hexPrefixLen+1+len(expectedDisplay) || base[hexPrefixLen] != '-' || base[hexPrefixLen+1:] != expectedDisplay {
+		return "", false
+	}
+	for i := range hexPrefixLen {
+		c := base[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", false
+		}
+	}
+	return raw, true
 }
 
-func cleanupRemoteUploads(ctx context.Context, h config.Host, storedNames []string) {
-	if len(storedNames) == 0 || isPowerShellHost(h) {
-		return
+func readBoundedLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(line)+len(frag) > limit {
+			return nil, fmt.Errorf("%w: upload header exceeds limit", ErrInvalidInput)
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return line[:len(line)-1], nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return nil, fmt.Errorf("%w: incomplete upload header", ErrInvalidInput)
 	}
-	const script = `d="${XDG_STATE_HOME:-$HOME/.local/state}/ax/uploads"; [ ! -L "$d" ] && [ -d "$d" ] || exit 0; for f in "$@"; do rm -f -- "$d/$f"; done`
-	cmd, err := remotePosixCommand(h, script, storedNames...)
+}
+
+func (s *Service) resolveLocalAttachmentSession(cfg config.Config, m mux.Multiplexer, trimmedID string) ([]session.Session, error) {
+	sess, sessions, err := s.resolveLocalSession(cfg, trimmedID)
 	if err != nil {
-		return
+		// Allow staging the first prompt's files before the transcript
+		// exists only for a verified active Pi or omp identity.
+		if !errors.Is(err, ErrNotFound) || uuid.Validate(trimmedID) != nil || m == nil || !m.Active() {
+			return nil, err
+		}
+		p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), trimmedID)
+		if paneErr != nil {
+			return nil, paneErr
+		}
+		if p.Managed || !verifiedRoutedSession(p, trimmedID) {
+			return nil, err
+		}
+		return sessions, nil
 	}
-	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	_, _ = execRemoteHostLimited(pctx, cmd, 1024)
+	if sess.Managed {
+		if _, _, err := managedOwner(sess.ID, sess); err != nil {
+			return nil, err
+		}
+	}
+	return sessions, nil
+}
+
+func (s *Service) stageLocalAttachmentStreams(
+	ctx context.Context,
+	cfg config.Config,
+	localSessions []session.Session,
+	items []attachmentStream,
+	afterWrite func([]AttachmentResult) error,
+) ([]AttachmentResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	uploadDir := axdir.State("uploads")
+	if info, err := os.Lstat(uploadDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, fmt.Errorf("%w: invalid uploads directory", ErrInvalidInput)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := os.MkdirAll(uploadDir, 0o700); err != nil {
+		return nil, err
+	}
+	if info, err := os.Lstat(uploadDir); err != nil {
+		return nil, err
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: invalid uploads directory", ErrInvalidInput)
+	}
+	root, err := os.OpenRoot(uploadDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	results := make([]AttachmentResult, 0, len(items))
+	written := make([]string, 0, len(items))
+	rollback := func() {
+		for _, name := range written {
+			_ = root.Remove(name)
+		}
+	}
+
+	var headBuf [512]byte
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			rollback()
+			return nil, err
+		}
+		storedName, displayName := sanitizeUploadName(it.name, it.mime)
+		_, kind, isMedia := MediaInfoForPath(storedName)
+		if !isMedia {
+			kind = "file"
+		}
+		headN := int(min(it.size, int64(len(headBuf))))
+		if _, rErr := io.ReadFull(it.r, headBuf[:headN]); rErr != nil {
+			rollback()
+			if errors.Is(rErr, io.EOF) || errors.Is(rErr, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("%w: truncated attachment payload", ErrInvalidInput)
+			}
+			return nil, rErr
+		}
+		detectedMIME := strings.TrimSpace(strings.Split(it.mime, ";")[0])
+		if m, _, ok := MediaInfoForPath(storedName); ok {
+			detectedMIME = m
+		} else if detectedMIME == "" {
+			detectedMIME = http.DetectContentType(headBuf[:headN])
+		}
+
+		f, oErr := root.OpenFile(storedName, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if oErr != nil {
+			rollback()
+			return nil, oErr
+		}
+		if _, wErr := f.Write(headBuf[:headN]); wErr != nil {
+			_ = f.Close()
+			_ = root.Remove(storedName)
+			rollback()
+			return nil, wErr
+		}
+		if rem := it.size - int64(headN); rem > 0 {
+			n, cpErr := io.CopyN(f, it.r, rem)
+			if cpErr != nil || n != rem {
+				_ = f.Close()
+				_ = root.Remove(storedName)
+				rollback()
+				if errors.Is(cpErr, io.EOF) || errors.Is(cpErr, io.ErrUnexpectedEOF) {
+					return nil, fmt.Errorf("%w: truncated attachment payload", ErrInvalidInput)
+				}
+				if cpErr != nil {
+					return nil, cpErr
+				}
+				return nil, fmt.Errorf("%w: truncated attachment payload", ErrInvalidInput)
+			}
+		}
+		if cErr := f.Close(); cErr != nil {
+			_ = root.Remove(storedName)
+			rollback()
+			return nil, cErr
+		}
+		written = append(written, storedName)
+		results = append(results, AttachmentResult{
+			Path: filepath.Join(uploadDir, storedName),
+			Name: displayName,
+			MIME: detectedMIME,
+			Size: it.size,
+			Kind: kind,
+		})
+	}
+	if err := ctx.Err(); err != nil {
+		rollback()
+		return nil, err
+	}
+	if afterWrite != nil {
+		if err := afterWrite(results); err != nil {
+			rollback()
+			return nil, err
+		}
+	}
+	if shouldPruneLocal() {
+		pruneOldUploadsBounded(uploadDir, func() []session.Session {
+			if localSessions != nil {
+				return localSessions
+			}
+			return s.indexFn(cfg)
+		})
+	}
+	return results, nil
+}
+
+func (s *Service) sshSaveAttachments(ctx context.Context, h config.Host, remoteID string, items []AttachmentUpload) ([]AttachmentResult, error) {
+	if len(items) > maxSSHUploadItems {
+		return nil, fmt.Errorf("%w: at most %d attachments per upload", ErrInvalidInput, maxSSHUploadItems)
+	}
+	type expectedItem struct {
+		displayName string
+		mime        string
+		kind        string
+		size        int64
+	}
+	req := sshUploadRequest{
+		SessionID: remoteID,
+		Items:     make([]sshUploadItemHeader, 0, len(items)),
+	}
+	expected := make([]expectedItem, 0, len(items))
+	var totalBytes int64
+	for _, it := range items {
+		_, firstDisplay := sanitizeUploadName(it.Name, it.MIME)
+		detectedMIME := strings.TrimSpace(strings.Split(it.MIME, ";")[0])
+		if !noControlChars(detectedMIME) {
+			detectedMIME = ""
+		}
+		if m, _, ok := MediaInfoForPath(firstDisplay); ok {
+			detectedMIME = m
+		} else if detectedMIME == "" {
+			detectedMIME = http.DetectContentType(it.Data)
+		}
+		// Compute the exact display name the receiver produces from the wire header.
+		storedName, wantDisplay := sanitizeUploadName(firstDisplay, detectedMIME)
+		_, kind, isMedia := MediaInfoForPath(storedName)
+		if !isMedia {
+			kind = "file"
+		}
+		sz := int64(len(it.Data))
+		totalBytes += sz
+		req.Items = append(req.Items, sshUploadItemHeader{
+			Name: firstDisplay,
+			MIME: detectedMIME,
+			Size: sz,
+		})
+		expected = append(expected, expectedItem{
+			displayName: wantDisplay,
+			mime:        detectedMIME,
+			kind:        kind,
+			size:        sz,
+		})
+	}
+
+	hdrBytes, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	if len(hdrBytes)+1 > maxSSHUploadHeaderBytes {
+		return nil, fmt.Errorf("%w: upload header exceeds limit", ErrInvalidInput)
+	}
+	stdinBuf := make([]byte, 0, len(hdrBytes)+1+int(totalBytes))
+	stdinBuf = append(stdinBuf, hdrBytes...)
+	stdinBuf = append(stdinBuf, '\n')
+	for _, it := range items {
+		stdinBuf = append(stdinBuf, it.Data...)
+	}
+
+	// Never bypass the receiving peer's current [peer_policy] with a raw shell
+	// script; fail closed on older peers that do not implement `serve --upload`.
+	cmd, err := remoteAXAction(ctx, h, false, "serve", "--upload")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	out, err := execSSHCommandStdin(ctx, h, cmd, peerUploadTimeout, "upload attachment", stdinBuf, remoteUploadOutCap)
+	if err != nil {
+		if !errors.Is(err, ErrForbidden) && (strings.Contains(err.Error(), `unknown argument "--upload"`) || strings.Contains(err.Error(), `unknown flag "--upload"`)) {
+			if !errors.Is(err, ErrInvalidInput) {
+				return nil, fmt.Errorf("%w: %v (upgrade ax on %s to latest)", ErrInvalidInput, err, h.Name)
+			}
+			return nil, fmt.Errorf("%w (upgrade ax on %s to latest)", err, h.Name)
+		}
+		return nil, err
+	}
+
+	var resp sshUploadResponse
+	if err := decodeStrictJSON(bytes.NewReader(out), remoteUploadOutCap, &resp); err != nil {
+		return nil, fmt.Errorf("remote host %q returned invalid upload response", h.Name)
+	}
+	if len(resp.Attachments) != len(items) {
+		return nil, fmt.Errorf("remote host %q returned %d attachments, want %d", h.Name, len(resp.Attachments), len(items))
+	}
+	results := make([]AttachmentResult, 0, len(items))
+	for i, att := range resp.Attachments {
+		exp := expected[i]
+		remotePath, valid := validStagedRemotePathForDisplay(att.Path, exp.displayName)
+		if !valid {
+			return nil, fmt.Errorf("remote host %q returned invalid staged path", h.Name)
+		}
+		if att.Size != exp.size {
+			return nil, fmt.Errorf("remote host %q returned mismatched upload size", h.Name)
+		}
+		results = append(results, AttachmentResult{
+			Path: remotePath,
+			Name: exp.displayName,
+			MIME: exp.mime,
+			Size: exp.size,
+			Kind: exp.kind,
+		})
+	}
+	return results, nil
+}
+
+// ServeAttachmentUpload handles one local attachment upload batch over SSH
+// stdin/stdout, checking the receiving peer's current [peer_policy] before
+// staging any file and never forwarding to another peer hop.
+func (s *Service) ServeAttachmentUpload(ctx context.Context, in io.Reader, out io.Writer) error {
+	if s == nil {
+		return ErrInvalidInput
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.requirePeerPolicy(ScopeSessionInteract); err != nil {
+		return err
+	}
+	br := bufio.NewReaderSize(in, 32<<10)
+	hdrLine, err := readBoundedLine(br, maxSSHUploadHeaderBytes)
+	if err != nil {
+		return err
+	}
+	var req sshUploadRequest
+	if err := decodeStrictJSON(bytes.NewReader(hdrLine), maxSSHUploadHeaderBytes, &req); err != nil {
+		return ErrInvalidInput
+	}
+	if req.SessionID == "" || req.SessionID != strings.TrimSpace(req.SessionID) || !validPeerSessionID(req.SessionID) {
+		return fmt.Errorf("%w: invalid local session id", ErrInvalidInput)
+	}
+	if len(req.Items) == 0 {
+		return fmt.Errorf("%w: empty attachment batch", ErrInvalidInput)
+	}
+	if len(req.Items) > maxSSHUploadItems {
+		return fmt.Errorf("%w: at most %d attachments per upload", ErrInvalidInput, maxSSHUploadItems)
+	}
+	var totalBytes int64
+	streams := make([]attachmentStream, 0, len(req.Items))
+	for _, it := range req.Items {
+		if it.Size <= 0 || it.Size > MaxAttachmentBytes {
+			return fmt.Errorf("%w: attachment size out of bounds", ErrInvalidInput)
+		}
+		if it.Size > MaxAttachmentBytes-totalBytes {
+			return fmt.Errorf("%w: total upload exceeds %d MiB limit", ErrInvalidInput, MaxAttachmentBytes>>20)
+		}
+		if !noControlChars(it.MIME) {
+			return fmt.Errorf("%w: invalid attachment MIME", ErrInvalidInput)
+		}
+		totalBytes += it.Size
+		streams = append(streams, attachmentStream{
+			name: it.Name,
+			mime: it.MIME,
+			size: it.Size,
+			r:    io.LimitReader(br, it.Size),
+		})
+	}
+
+	cfg, m, err := s.configAndMux()
+	if err != nil {
+		return err
+	}
+	if err := requirePeerPolicyScope(cfg, ScopeSessionInteract); err != nil {
+		return err
+	}
+	localSessions, err := s.resolveLocalAttachmentSession(cfg, m, req.SessionID)
+	if err != nil {
+		return err
+	}
+
+	_, err = s.stageLocalAttachmentStreams(ctx, cfg, localSessions, streams, func(results []AttachmentResult) error {
+		var extra [1]byte
+		if n, rErr := br.Read(extra[:]); n > 0 || (rErr != nil && !errors.Is(rErr, io.EOF)) {
+			return fmt.Errorf("%w: unexpected trailing upload data", ErrInvalidInput)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(sshUploadResponse{Attachments: results}); err != nil {
+			return err
+		}
+		_, err := out.Write(buf.Bytes())
+		return err
+	})
+	return err
 }
 
 func (s *Service) SaveSessionAttachment(ctx context.Context, id, filename, mimeType string, data []byte) (AttachmentResult, error) {
@@ -575,18 +910,14 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if caps, ok := CapabilitiesFromContext(ctx); ok && !caps.Has(ScopeSessionInteract) {
+		return nil, fmt.Errorf("%w: missing scope %s", ErrForbidden, ScopeSessionInteract)
+	}
 	if len(items) == 0 {
 		return nil, fmt.Errorf("%w: empty attachment batch", ErrInvalidInput)
 	}
 	var totalBytes int64
-	type prepared struct {
-		storedName  string
-		displayName string
-		mime        string
-		kind        string
-		data        []byte
-	}
-	prepped := make([]prepared, 0, len(items))
+	streams := make([]attachmentStream, 0, len(items))
 	for _, it := range items {
 		if len(it.Data) == 0 {
 			return nil, fmt.Errorf("%w: empty attachment", ErrInvalidInput)
@@ -594,27 +925,15 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 		if len(it.Data) > MaxAttachmentBytes {
 			return nil, fmt.Errorf("%w: attachment exceeds %d MiB limit", ErrInvalidInput, MaxAttachmentBytes>>20)
 		}
-		totalBytes += int64(len(it.Data))
-		if totalBytes > MaxAttachmentBytes {
+		if int64(len(it.Data)) > MaxAttachmentBytes-totalBytes {
 			return nil, fmt.Errorf("%w: total upload exceeds %d MiB limit", ErrInvalidInput, MaxAttachmentBytes>>20)
 		}
-		storedName, displayName := sanitizeUploadName(it.Name, it.MIME)
-		detectedMIME := strings.TrimSpace(strings.Split(it.MIME, ";")[0])
-		if m, _, ok := MediaInfoForPath(storedName); ok {
-			detectedMIME = m
-		} else if detectedMIME == "" {
-			detectedMIME = http.DetectContentType(it.Data)
-		}
-		_, kind, isMedia := MediaInfoForPath(storedName)
-		if !isMedia {
-			kind = "file"
-		}
-		prepped = append(prepped, prepared{
-			storedName:  storedName,
-			displayName: displayName,
-			mime:        detectedMIME,
-			kind:        kind,
-			data:        it.Data,
+		totalBytes += int64(len(it.Data))
+		streams = append(streams, attachmentStream{
+			name: it.Name,
+			mime: it.MIME,
+			size: int64(len(it.Data)),
+			r:    bytes.NewReader(it.Data),
 		})
 	}
 
@@ -626,20 +945,20 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 	var localSessions []session.Session
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID != "" {
-		if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, trimmedID); isPeer {
+		if r, isPeer, pErr := s.resolvePeerRouteInfo(cfg, trimmedID, nil); isPeer {
 			if pErr != nil {
 				return nil, pErr
 			}
-			wantOwner := "ssh"
-			if useRelay {
-				wantOwner = "relay"
+			if caps, ok := CapabilitiesFromContext(ctx); ok && !caps.Has(ScopeRemoteWrite) {
+				return nil, fmt.Errorf("%w: missing scope %s", ErrForbidden, ScopeRemoteWrite)
 			}
-			if _, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner, relayConn); err != nil {
+			if _, _, err := s.resolveSessionFreshForOwner(ctx, cfg, r.host+"/"+r.id, r.ownerKind(), r.conn); err != nil {
 				return nil, err
 			}
-			if useRelay {
-				return s.relaySaveAttachments(ctx, host, remoteID, items, relayConn)
+			if r.relay {
+				return s.relaySaveAttachments(ctx, r.host, r.id, items, r.conn)
 			}
+			host := r.host
 			h, ok := findConfiguredHost(cfg, host)
 			if !ok {
 				return nil, fmt.Errorf("%w: unknown host %q", ErrNotFound, host)
@@ -647,119 +966,18 @@ func (s *Service) SaveSessionAttachments(ctx context.Context, id string, items [
 			if isPowerShellHost(h) {
 				return nil, fmt.Errorf("%w: remote uploads are not supported on PowerShell hosts", ErrInvalidInput)
 			}
-			const stageScript = `umask 077; d="${XDG_STATE_HOME:-$HOME/.local/state}/ax/uploads"; ` +
-				`[ ! -L "$d" ] || exit 43; mkdir -p "$d" && chmod 700 "$d" && [ ! -L "$d" ] || exit 43; ` +
-				`tmp="$d/.ax-tmp-$2"; out="$d/$1"; trap 'rm -f -- "$tmp"' EXIT; ` +
-				`set -C; cat > "$tmp" || exit 45; ` +
-				`ln "$tmp" "$out" 2>/dev/null || { [ ! -e "$out" ] && mv -f -- "$tmp" "$out"; } || exit 45; ` +
-				`rm -f -- "$tmp"; trap - EXIT; ` +
-				`if [ "$3" = "1" ]; then find "$d" -maxdepth 1 -type f -mtime +90 -delete 2>/dev/null || true; fi; ` +
-				`printf '%s\n' "$out"`
-			results := make([]AttachmentResult, 0, len(prepped))
-			stagedNames := make([]string, 0, len(prepped))
-			for idx, p := range prepped {
-				pruneFlag := "0"
-				if idx == len(prepped)-1 && shouldPruneRemote(host) {
-					pruneFlag = "1"
-				}
-				cmd, cErr := remotePosixCommand(h, stageScript, p.storedName, randomHexToken(8), pruneFlag)
-				if cErr != nil {
-					cleanupRemoteUploads(context.Background(), h, stagedNames)
-					return nil, cErr
-				}
-				pctx, cancel := context.WithTimeout(ctx, peerUploadTimeout)
-				out, execErr := execRemoteHostWithStdinLimited(pctx, cmd, p.data, remoteStageOutCap)
-				cancel()
-				if execErr != nil {
-					cleanupRemoteUploads(context.Background(), h, stagedNames)
-					return nil, peerExecErr("stage attachment", host, execErr)
-				}
-				remotePath, valid := validStagedRemotePath(string(out), p.storedName)
-				if !valid {
-					cleanupRemoteUploads(context.Background(), h, append(stagedNames, p.storedName))
-					return nil, fmt.Errorf("remote host %q returned invalid staged path", host)
-				}
-				stagedNames = append(stagedNames, p.storedName)
-				results = append(results, AttachmentResult{
-					Path: remotePath,
-					Name: p.displayName,
-					MIME: p.mime,
-					Size: int64(len(p.data)),
-					Kind: p.kind,
-				})
-			}
-			return results, nil
-		}
-		var sessions []session.Session
-		if _, sessions, err = s.resolveLocalSession(cfg, trimmedID); err != nil {
-			// Allow staging the first prompt's files before the transcript
-			// exists only for a verified active Pi or omp identity.
-			if !errors.Is(err, ErrNotFound) || uuid.Validate(trimmedID) != nil || m == nil || !m.Active() {
+			if err := s.checkSSHPeerScope(ctx, h, ScopeSessionInteract); err != nil {
 				return nil, err
 			}
-			p, paneErr := discoverSessionPane(m, sessions, cfg.HarnessNames(), trimmedID)
-			if paneErr != nil {
-				return nil, paneErr
-			}
-			if !verifiedRoutedSession(p, trimmedID) {
-				return nil, err
-			}
+			return s.sshSaveAttachments(ctx, h, r.id, items)
 		}
-		localSessions = sessions
+		localSessions, err = s.resolveLocalAttachmentSession(cfg, m, trimmedID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	uploadDir := axdir.State("uploads")
-	if err := os.MkdirAll(uploadDir, 0o700); err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(uploadDir)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-
-	results := make([]AttachmentResult, 0, len(prepped))
-	written := make([]string, 0, len(prepped))
-	rollback := func() {
-		for _, name := range written {
-			_ = root.Remove(name)
-		}
-	}
-	for _, p := range prepped {
-		f, oErr := root.OpenFile(p.storedName, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-		if oErr != nil {
-			rollback()
-			return nil, oErr
-		}
-		if _, wErr := f.Write(p.data); wErr != nil {
-			_ = f.Close()
-			_ = root.Remove(p.storedName)
-			rollback()
-			return nil, wErr
-		}
-		if cErr := f.Close(); cErr != nil {
-			_ = root.Remove(p.storedName)
-			rollback()
-			return nil, cErr
-		}
-		written = append(written, p.storedName)
-		results = append(results, AttachmentResult{
-			Path: filepath.Join(uploadDir, p.storedName),
-			Name: p.displayName,
-			MIME: p.mime,
-			Size: int64(len(p.data)),
-			Kind: p.kind,
-		})
-	}
-	if shouldPruneLocal() {
-		pruneOldUploadsBounded(uploadDir, func() []session.Session {
-			if localSessions != nil {
-				return localSessions
-			}
-			return s.indexFn(cfg)
-		})
-	}
-	return results, nil
+	return s.stageLocalAttachmentStreams(ctx, cfg, localSessions, streams, nil)
 }
 
 func normalizeMediaRequestPath(raw string) (string, error) {
@@ -987,6 +1205,28 @@ func (s *Service) OpenSessionMedia(ctx context.Context, id, rawPath string) (*Me
 	return s.OpenSessionMediaWithOptions(ctx, id, rawPath, MediaOpenOptions{})
 }
 
+func resolveLocalMediaPath(sess session.Session, cleanReq string) (string, error) {
+	isUNC := func(p string) bool { return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") }
+	if isUNC(cleanReq) {
+		return "", fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
+	}
+	expanded := config.ExpandHome(cleanReq)
+	if isUNC(expanded) {
+		return "", fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
+	}
+	if !filepath.IsAbs(expanded) {
+		if strings.TrimSpace(sess.Dir) == "" {
+			return "", fmt.Errorf("%w: relative media path without session directory", ErrInvalidInput)
+		}
+		expanded = filepath.Join(sess.Dir, expanded)
+	}
+	expanded = filepath.Clean(expanded)
+	if isUNC(expanded) {
+		return "", fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
+	}
+	return expanded, nil
+}
+
 func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath string, opts MediaOpenOptions) (*MediaFile, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1005,27 +1245,23 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		return nil, err
 	}
 
-	if host, remoteID, isPeer, useRelay, relayConn, pErr := s.resolvePeerKey(cfg, id); isPeer {
+	if r, isPeer, pErr := s.resolvePeerRouteInfo(cfg, id, nil); isPeer {
 		if pErr != nil {
 			return nil, pErr
 		}
-		wantOwner := "ssh"
-		if useRelay {
-			wantOwner = "relay"
-		}
-		sess, _, err := s.resolveSessionFreshForOwner(ctx, cfg, host+"/"+remoteID, wantOwner, relayConn)
+		sess, _, err := s.resolveSessionFreshForOwner(ctx, cfg, r.host+"/"+r.id, r.ownerKind(), r.conn)
 		if err != nil {
 			return nil, err
 		}
-		if useRelay {
-			return s.relayOpenMedia(ctx, host, remoteID, cleanReq, ext, mediaMIME, kind, opts, relayConn)
+		if r.relay {
+			return s.relayOpenMedia(ctx, r.host, r.id, cleanReq, ext, mediaMIME, kind, opts, r.conn)
 		}
-		h, ok := findConfiguredHost(cfg, host)
+		h, ok := findConfiguredHost(cfg, r.host)
 		if !ok {
-			return nil, fmt.Errorf("%w: unknown host %q", ErrNotFound, host)
+			return nil, fmt.Errorf("%w: unknown host %q", ErrNotFound, r.host)
 		}
 		opts.codexID = codexMediaID(sess)
-		return readRemoteSessionMedia(ctx, h, remoteID, sess.Dir, sess.File, cleanReq, ext, mediaMIME, kind, opts)
+		return readRemoteSessionMedia(ctx, h, r.id, sess.Dir, sess.File, cleanReq, ext, mediaMIME, kind, opts)
 	}
 
 	sess, _, err := s.resolveLocalSession(cfg, id)
@@ -1033,22 +1269,9 @@ func (s *Service) OpenSessionMediaWithOptions(ctx context.Context, id, rawPath s
 		return nil, err
 	}
 
-	if strings.HasPrefix(cleanReq, `\\`) || strings.HasPrefix(cleanReq, "//") {
-		return nil, fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
-	}
-	expanded := config.ExpandHome(cleanReq)
-	if strings.HasPrefix(expanded, `\\`) || strings.HasPrefix(expanded, "//") {
-		return nil, fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
-	}
-	if !filepath.IsAbs(expanded) {
-		if strings.TrimSpace(sess.Dir) == "" {
-			return nil, fmt.Errorf("%w: relative media path without session directory", ErrInvalidInput)
-		}
-		expanded = filepath.Join(sess.Dir, expanded)
-	}
-	expanded = filepath.Clean(expanded)
-	if strings.HasPrefix(expanded, `\\`) || strings.HasPrefix(expanded, "//") {
-		return nil, fmt.Errorf("%w: network share media paths are not permitted", ErrInvalidInput)
+	expanded, err := resolveLocalMediaPath(sess, cleanReq)
+	if err != nil {
+		return nil, err
 	}
 
 	reqVol := filepath.VolumeName(expanded)
@@ -1382,23 +1605,27 @@ type remoteMediaReadSeeker struct {
 	hasRange bool
 }
 
-func (r *remoteMediaReadSeeker) Seek(offset int64, whence int) (int64, error) {
+func seekBounded(pos *int64, size, offset int64, whence int) (int64, error) {
 	var next int64
 	switch whence {
 	case io.SeekStart:
 		next = offset
 	case io.SeekCurrent:
-		next = r.pos + offset
+		next = *pos + offset
 	case io.SeekEnd:
-		next = r.size + offset
+		next = size + offset
 	default:
 		return 0, fmt.Errorf("%w: invalid seek whence", ErrInvalidInput)
 	}
 	if next < 0 {
 		return 0, fmt.Errorf("%w: negative seek position", ErrInvalidInput)
 	}
-	r.pos = next
-	return r.pos, nil
+	*pos = next
+	return *pos, nil
+}
+
+func (r *remoteMediaReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return seekBounded(&r.pos, r.size, offset, whence)
 }
 
 func (r *remoteMediaReadSeeker) Read(p []byte) (int, error) {

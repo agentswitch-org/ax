@@ -2,6 +2,7 @@ package convert
 
 import (
 	"bytes"
+	"cmp"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -34,13 +35,6 @@ func database(path, mode string) (*sql.DB, error) {
 	q := url.Values{"mode": {mode}, "_pragma": {"busy_timeout(5000)"}}
 	u.RawQuery = q.Encode()
 	return sql.Open("sqlite", u.String())
-}
-
-func (c *Conversation) readAntigravity() error {
-	if err := c.readAntigravitySteps(); err != nil {
-		return err
-	}
-	return c.validate()
 }
 
 func (c *Conversation) readAntigravitySteps() error {
@@ -216,24 +210,24 @@ func (c Conversation) writeAntigravity(root string, result Result, now time.Time
 		if len(text) == 0 && len(toolCalls) == 0 && m.Role != "tool" {
 			continue
 		}
-		kind, field := agyUser, 19
-		status := 3
+		kind, field, status := agyUser, 19, 3
+		joined := strings.Join(text, "\n")
 		var failure []byte
-		body := protoText(2, strings.Join(text, "\n"))
+		body := protoText(2, joined)
 		switch m.Role {
 		case "user":
 			lastUser = len(steps)
 		case "assistant":
 			kind, field = agyAssistant, 20
-			body = protoJoin(protoText(1, strings.Join(text, "\n")), protoText(6, "ax-"+result.ID), toolCalls)
+			body = protoJoin(protoText(1, joined), protoText(6, "ax-"+result.ID), toolCalls)
 		case "tool":
 			kind, field = agyResult, 140
 			call := calls[m.CallID]
 			metadata = append(metadata, protoBytes(4, protoJoin(protoText(1, m.CallID), protoText(2, call.Name), protoBytes(3, call.Arguments)))...)
-			body = protoBytes(2, protoText(1, strings.Join(text, "\n")))
+			body = protoBytes(2, protoText(1, joined))
 			if m.Error {
 				status = 7
-				failure = protoJoin(protoText(2, strings.Join(text, "\n")), protoText(3, strings.Join(text, "\n")))
+				failure = protoJoin(protoText(2, joined), protoText(3, joined))
 			}
 		}
 		payload := protoJoin(protoNumber(1, uint64(kind)), protoNumber(4, uint64(status)), protoBytes(5, metadata), protoBytes(field, body))
@@ -241,7 +235,7 @@ func (c Conversation) writeAntigravity(root string, result Result, now time.Time
 			payload = append(payload, protoBytes(31, failure)...)
 		}
 		steps = append(steps, step{kind, status, metadata, payload, failure})
-		record := object{"step_index": len(steps) - 1, "type": map[int]string{agyUser: "USER_INPUT", agyAssistant: "PLANNER_RESPONSE", agyResult: "GENERIC"}[kind], "created_at": at.Format(time.RFC3339Nano), "content": strings.Join(text, "\n")}
+		record := object{"step_index": len(steps) - 1, "type": map[int]string{agyUser: "USER_INPUT", agyAssistant: "PLANNER_RESPONSE", agyResult: "GENERIC"}[kind], "created_at": at.Format(time.RFC3339Nano), "content": joined}
 		if m.Role == "assistant" {
 			record["axConversion"] = importMetadata{UsageUnknown: true}
 		}
@@ -256,11 +250,8 @@ func (c Conversation) writeAntigravity(root string, result Result, now time.Time
 		}
 	}
 	result.Messages = len(steps)
-	if len(c.Losses) > 0 && !allowLoss {
-		return result, fmt.Errorf("conversion would omit or change unsupported content; inspect losses and use --allow-loss to accept them")
-	}
-	if len(steps) == 0 {
-		return result, fmt.Errorf("no portable messages remain for Antigravity")
+	if err := c.checkOutput("Antigravity", len(steps), allowLoss); err != nil {
+		return result, err
 	}
 	dir := filepath.Join(root, "conversations")
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -350,11 +341,7 @@ CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);`)
 
 func (c Conversation) registerAntigravity(root, id, trajectory string, count, lastUser int, at time.Time, metadata []byte, uri string) error {
 	path := filepath.Join(root, "conversation_summaries.db")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err == nil {
-		err = f.Close()
-	}
-	if err != nil && !os.IsExist(err) {
+	if err := ensureDBFile(path); err != nil {
 		return err
 	}
 	db, err := database(path, "rw")
@@ -371,15 +358,7 @@ last_user_input_time DATETIME NOT NULL, last_user_input_step_index INTEGER NOT N
 	if err != nil {
 		return err
 	}
-	title := c.Source.Title
-	if title == "" {
-		for _, m := range c.Messages {
-			if m.Role == "user" && len(m.Parts) > 0 && m.Parts[0].Kind == "text" {
-				title = m.Parts[0].Text
-				break
-			}
-		}
-	}
+	title := cmp.Or(c.Source.Title, c.firstUserText())
 	stamp := protoTimestamp(at)
 	summary := protoJoin(protoText(1, title), protoNumber(2, uint64(count)), protoBytes(3, stamp), protoText(4, trajectory), protoNumber(5, 1), protoBytes(7, stamp), protoBytes(9, protoText(1, uri)), protoBytes(10, stamp), protoText(15, title), protoNumber(16, uint64(lastUser)), protoBytes(17, metadata))
 	workspaces, err := json.Marshal([]string{uri})

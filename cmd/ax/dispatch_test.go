@@ -26,6 +26,40 @@ func cfgNoDefault() config.Config {
 	}
 }
 
+func TestObserverRejectsUnpinnedReads(t *testing.T) {
+	for _, args := range [][]string{
+		{"read", "--watch-tern"},
+		{"read", "--watch-tern", "prefix"},
+		{"read", "--watch-tern", "host/id"},
+		{"read", "--watch-tern", "id", "extra"},
+		{"read", "--observe-tern"},
+		{"read", "--observe-tern", "prefix", "pane", "source"},
+		{"read", "--observe-tern", "host/id", "pane", "source", "extra"},
+	} {
+		if handled, err := managedCommand(args); !handled || err == nil {
+			t.Fatalf("invalid observer fell through or was accepted: %v", args)
+		}
+	}
+}
+
+func TestPopupViewerRequiresSource(t *testing.T) {
+	for _, args := range [][]string{
+		{"__ax_view", "id", "run", ""},
+		{"__ax_view", "id", "run", "--yolo"},
+		{"__ax_terminal", "id", "run", "extra"},
+		{"__ax_handoff_dir", "extra"},
+		{"__ax_peer_view", "host", "id", "run"},
+		{"__ax_peer_view", "-bad", "id", "0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef"},
+		{"__ax_peer_attach", "host", "id", "clean"},
+		{"__ax_peer_attach", "host", "id", "bogus", "0123456789abcdef"},
+		{"serve", "--start-terminal", "unexpected"},
+	} {
+		if handled, err := managedCommand(args); !handled || err == nil {
+			t.Fatalf("invalid popup fell through or was accepted: %v", args)
+		}
+	}
+}
+
 func TestClassifyCmd_NoArgs(t *testing.T) {
 	action, name, args := classifyCmd(nil, cfgNoDefault())
 	if action != actionPick || name != "" || len(args) != 0 {
@@ -190,10 +224,13 @@ func TestClassifyCmd_UnrecognizedDashedArgGoesToPicker(t *testing.T) {
 }
 
 func TestIsKnownVerb(t *testing.T) {
-	for _, v := range []string{"new", "list", "kill", "read", "send", "metrics", "hook", "skill", "version", "help"} {
+	for _, v := range []string{"new", "list", "query", "kill", "read", "send", "metrics", "hook", "skill", "version", "help"} {
 		if !isKnownVerb(v) {
 			t.Errorf("isKnownVerb(%q) = false, want true", v)
 		}
+	}
+	if isKnownVerb("xql") {
+		t.Error("isKnownVerb(xql) = true, want false (no XQL alias)")
 	}
 	if isKnownVerb("bogus") {
 		t.Error("isKnownVerb(bogus) = true, want false")
@@ -203,10 +240,18 @@ func TestIsKnownVerb(t *testing.T) {
 	}
 }
 
+func TestQueryDispatchWithDefaultHarness(t *testing.T) {
+	action, name, args := classifyCmd([]string{"query", "--list"}, cfgWithDefault("pi"))
+	if action != actionVerb || name != "query" || !slices.Equal(args, []string{"--list"}) {
+		t.Fatalf("query dispatched as %v %s %v", action, name, args)
+	}
+}
+
 func TestNearVerbTypos(t *testing.T) {
 	for command, want := range map[string]string{
 		"pic": "pick", "piick": "pick", "pivk": "pick", "pikc": "", "pi": "",
 		"killl": "kill", "convertz": "convert", "attac": "attach", "listt": "list",
+		"quey": "query", "queryy": "query",
 		"réad": "", "readé": "", "unknown": "",
 	} {
 		if got := nearVerb(command); got != want {

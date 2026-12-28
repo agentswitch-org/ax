@@ -15,6 +15,21 @@ import (
 	"github.com/agentswitch-org/ax/internal/mux"
 )
 
+func TestCensusAntigravityCommands(t *testing.T) {
+	cfg := config.Default()
+	panes := []mux.Pane{
+		{Cmd: "agy", Start: "agy --prompt 'one shot'"},
+		{Cmd: "agy", Start: "agy -p 'one shot'"},
+		{Cmd: "agy", Start: "agy --prompt-interactive 'hello'"},
+	}
+	mux.IdentifyPanesForConfig(panes, cfg)
+	for i, want := range []string{"", "", "agy"} {
+		if got := panes[i].Harness(cfg.HarnessNames()); got != want {
+			t.Errorf("%q: got harness %q, want %q", panes[i].Start, got, want)
+		}
+	}
+}
+
 func TestDirectPiRoute(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const launch = "12345678-1234-4321-9876-000000000001"

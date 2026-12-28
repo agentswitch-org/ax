@@ -3,13 +3,14 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"unicode"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 )
 
 // Names without IDs are a draft. Only the launch step allocates IDs.
@@ -18,9 +19,20 @@ type sessionDestination struct {
 	controls      mux.LocationControls
 	owners        []mux.Location // live locations from the picker, not history
 	newTargetName string
+	closed        *mux.ClosedLaunch
 }
 
 func (d sessionDestination) specified() bool { return d.SessionID != "" || d.Session != "" }
+
+func (d sessionDestination) launch(cfg config.Config, m mux.Multiplexer, group string, req mux.AgentPlacement) error {
+	if d.closed == nil {
+		return service.LaunchInteractiveWindow(cfg, m, d.Location, d.newTargetName, group, req)
+	}
+	return d.closed.WithDestination(m, cfg, d.newTargetName, func(parent mux.Location) error {
+		req.CreateOnly, req.NoRelocate = true, true
+		return service.LaunchInteractiveWindow(cfg, m, parent, d.newTargetName, "", req)
+	})
+}
 
 func (d sessionDestination) heading() string {
 	if d.newTargetName != "" {
@@ -54,25 +66,7 @@ func targetComponent(f finder.Finder, label, prefix, defaultName string) (string
 }
 
 func (d sessionDestination) resolveOwner(name string) (mux.Location, error) {
-	selected := d.Location
-	selected.Window, selected.WindowID = "", ""
-	if selected.SessionID != "" && name == selected.DisplayName() {
-		return selected, nil
-	}
-	var found mux.Location
-	for _, loc := range d.owners {
-		if loc.DisplayName() != name {
-			continue
-		}
-		if found.SessionID != "" && found.ParentKey() != loc.ParentKey() {
-			return mux.Location{}, fmt.Errorf("multiple locations named %q; select the one you want in Locations first", name)
-		}
-		found = loc
-	}
-	if found.SessionID == "" {
-		return mux.Location{Session: name}, nil
-	}
-	return found, nil
+	return service.ResolveLaunchParent(d.Location, d.owners, name)
 }
 
 // Both creation menus use the same two fields. An existing first component
@@ -88,11 +82,20 @@ func (d *sessionDestination) promptTarget(f finder.Finder) error {
 	if err != nil {
 		return err
 	}
+	d.closed = nil // explicit New Location replaces the saved destination
 	return d.promptChild(f, owner)
 }
 
 func (d *sessionDestination) promptChild(f finder.Finder, owner mux.Location) error {
-	child, err := targetComponent(f, d.controls.ChildName+" name", owner.DisplayName()+" / ", "")
+	controls := d.controls
+	if backend, _, wrapped := mux.UnwrapLocation(owner); wrapped {
+		controls = mux.Controls(backend)
+	}
+	childLabel := controls.ChildName
+	if childLabel == "" || strings.EqualFold(childLabel, "target") {
+		childLabel = "child Location"
+	}
+	child, err := targetComponent(f, childLabel+" name", owner.DisplayName()+" / ", "")
 	if err != nil {
 		return err
 	}
@@ -103,7 +106,7 @@ func (d *sessionDestination) promptChild(f finder.Finder, owner mux.Location) er
 func (d *sessionDestination) choose(f finder.Finder, prompt string, items []string) (string, error) {
 	for {
 		choices, action := items, ""
-		if d.IsTarget() {
+		if d.IsTarget() || d.closed != nil && d.closed.Child() != "" {
 			action = finder.NewTargetLabel
 			for slices.Contains(items, action) {
 				action += " (create)"

@@ -62,6 +62,7 @@ func TestHelpShowsEveryBinding(t *testing.T) {
 		}
 	}
 	for _, s := range []string{"enter", "esc", "MOVE", "PREVIEW", "SESSION", "QUIT",
+		"focus open view in this client first", "viewer-only inline switch", "always join inline here",
 		"ax " + build.Display(), "support@agentswitch.org"} {
 		if !strings.Contains(out, s) {
 			t.Errorf("expected %q in help output", s)
@@ -76,8 +77,8 @@ func TestLocationHelpSeparatesReorderAndSwap(t *testing.T) {
 	locations = strings.Join(strings.Fields(locations), " ")
 	for _, want := range []string{
 		"t create an empty Location",
-		"M move Target or reorder tab left/right",
-		"S swap Targets in tmux",
+		"M move Location or reorder tab left/right",
+		"S swap Locations in tmux",
 		"s reverse Location sort order",
 		"o show or hide closed Locations",
 	} {
@@ -92,10 +93,10 @@ func TestHelpKeyColumnAligned(t *testing.T) {
 	out := Help(km, 60, 200)
 
 	probes := map[string]string{
-		"detach the attached window": "w",
-		"open a window and reattach": "o",
-		"resume the session with no": "e",
-		"stop the selected sessions": "x",
+		"detach the attached window":   "w",
+		"open a window and reattach":   "o",
+		"resume the session with no":   "e",
+		"stop confirmed live sessions": "x",
 	}
 	col := -1
 	for _, l := range strings.Split(StripANSI(out), "\n") {
@@ -127,6 +128,14 @@ func TestHelpKeepsVersionInCompactHeader(t *testing.T) {
 func TestHelpFilteredMatchesDescriptionsAndKeys(t *testing.T) {
 	km := keys.Build[[]string](nil)
 
+	locNav := StripANSI(HelpFiltered(keys.Build(map[string][]string{"go_to_target": {"ctrl-y"}}), 40, 140, "go to location"))
+	if !strings.Contains(locNav, "ctrl-y") || !strings.Contains(locNav, "go to Location of highlighted Session") {
+		t.Fatalf("missing configured Location navigation:\n%s", locNav)
+	}
+	if strings.Contains(StripANSI(Help(km, 60, 200)), "Target") {
+		t.Fatalf("legacy Target nomenclature leaked into help:\n%s", StripANSI(Help(km, 60, 200)))
+	}
+
 	yolo := StripANSI(HelpFiltered(km, 40, 140, "yolo"))
 	if !strings.Contains(yolo, "toggle YOLO") || !strings.Contains(yolo, "1 match") {
 		t.Fatalf("expected yolo filter match:\n%s", yolo)
@@ -135,13 +144,14 @@ func TestHelpFilteredMatchesDescriptionsAndKeys(t *testing.T) {
 		t.Fatalf("unmatched section MOVE should be omitted:\n%s", yolo)
 	}
 
-	muxOut := StripANSI(HelpFiltered(km, 40, 140, "multiplexer"))
-	if !strings.Contains(muxOut, "cycle active multiplexer filter") || !strings.Contains(muxOut, "multiplexer keybindings") {
-		t.Fatalf("expected multiplexer filter matches:\n%s", muxOut)
+	muxOut := StripANSI(HelpFiltered(km, 40, 140, "Client"))
+	if !strings.Contains(muxOut, "cycle active Client filter") || !strings.Contains(muxOut, "Client keybindings") ||
+		!strings.Contains(muxOut, "terminal type (tmux, Tern, Rex") || !strings.Contains(muxOut, "local visits and activity by connection") {
+		t.Fatalf("expected Client filter matches:\n%s", muxOut)
 	}
 
 	states := StripANSI(HelpFiltered(km, 40, 90, "subagent"))
-	for _, want := range []string{"All / Live", "ax.parent=ID", "All + subagents", "Live + subagents", "only non-archived subagents", "Needs you"} {
+	for _, want := range []string{"Top-level", "Live top-level", "ax.parent=ID", "All + subagents", "Live + subagents", "only non-archived subagents", "Needs you", "i + ID", "8+ prefix"} {
 		if !strings.Contains(states, want) {
 			t.Fatalf("missing %q in subagent help:\n%s", want, states)
 		}
@@ -150,6 +160,36 @@ func TestHelpFilteredMatchesDescriptionsAndKeys(t *testing.T) {
 	closedLoc := StripANSI(HelpFiltered(km, 40, 140, "closed location"))
 	if !strings.Contains(closedLoc, "show or hide closed Locations") {
 		t.Fatalf("expected multi-token closed location match:\n%s", closedLoc)
+	}
+
+	axqlHelp := StripANSI(HelpFiltered(km, 40, 140, "axql"))
+	if !strings.Contains(axqlHelp, "switch AX / AXQL") || !strings.Contains(axqlHelp, "e hide/show editor") || !strings.Contains(axqlHelp, "NORMAL") || !strings.Contains(axqlHelp, "VISUAL") || !strings.Contains(axqlHelp, "Shift-Enter") || !strings.Contains(axqlHelp, "{/}") {
+		t.Fatalf("expected AXQL query editor help match:\n%s", axqlHelp)
+	}
+
+	if !strings.Contains(axqlHelp, `'%term%' or %term%: % and _ are wildcards`) || !strings.Contains(axqlHelp, "use = for literals") {
+		t.Fatalf("missing AXQL LIKE pattern and literal guidance:\n%s", axqlHelp)
+	}
+	if !strings.Contains(axqlHelp, "Ctrl-X") || !strings.Contains(axqlHelp, "external editor") {
+		t.Fatalf("missing worksheet editor handoff in help:\n%s", axqlHelp)
+	}
+	presetHelp := StripANSI(HelpFiltered(km, 40, 140, "preset"))
+	for _, want := range []string{
+		"toggle filters, presets, and AXQL views",
+		"Location state, filters, and presets",
+		"group Locations (Host, Client, or custom preset)",
+		"toggle or choose non-agent panes preset",
+	} {
+		if !strings.Contains(presetHelp, want) {
+			t.Fatalf("missing %q in preset help:\n%s", want, presetHelp)
+		}
+	}
+	if axqlGrid := StripANSI(HelpFiltered(km, 40, 140, "axql")); !strings.Contains(axqlGrid, "f view") {
+		t.Fatalf("missing 'f view' in AXQL grid help:\n%s", axqlGrid)
+	}
+	filterHelp := StripANSI(HelpFiltered(keys.Build(map[string][]string{"filters": {"F"}}), 40, 140, "filters"))
+	if !strings.Contains(filterHelp, "F") || !strings.Contains(filterHelp, "OR within set, AND across sets & State") {
+		t.Fatalf("expected remapped Filters key and set semantics in help:\n%s", filterHelp)
 	}
 
 	none := StripANSI(HelpFiltered(km, 40, 140, "zzzznonexistent"))

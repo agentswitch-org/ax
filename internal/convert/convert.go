@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
 )
@@ -56,31 +57,118 @@ type Result struct {
 	Notes    map[string]int `json:"notes,omitempty"`
 }
 
+var errLossDenied = errors.New("conversion would omit or change unsupported content; inspect losses and use --allow-loss to accept them")
+
+func newConversation(source session.Session) Conversation {
+	return Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
+}
+
+func normFormat(format string) string {
+	norm := strings.ToLower(strings.TrimSpace(format))
+	if norm == "agy" {
+		return "antigravity"
+	}
+	return norm
+}
+
+func validRole(role string) bool {
+	return role == "user" || role == "assistant" || role == "tool"
+}
+
+func validCallArgs(raw json.RawMessage) bool {
+	return json.Valid(raw) && strings.HasPrefix(strings.TrimSpace(string(raw)), "{")
+}
+
+func parseDataURL(u string) (mime, data string, isData, ok bool) {
+	raw, isData := strings.CutPrefix(u, "data:")
+	if !isData {
+		return "", "", false, false
+	}
+	mime, data, ok = strings.Cut(raw, ";base64,")
+	return mime, data, true, ok
+}
+
+func imageDataURL(p Part) string {
+	if p.URL != "" {
+		return p.URL
+	}
+	return "data:" + p.MIME + ";base64," + p.Data
+}
+
+func (c Conversation) checkLosses(allowLoss bool) error {
+	if len(c.Losses) > 0 && !allowLoss {
+		return errLossDenied
+	}
+	return nil
+}
+
+func (c Conversation) checkOutput(target string, count int, allowLoss bool) error {
+	if err := c.checkLosses(allowLoss); err != nil {
+		return err
+	}
+	if count == 0 {
+		return fmt.Errorf("no portable messages remain for %s", target)
+	}
+	return nil
+}
+
+func (c Conversation) firstUserText() string {
+	for _, m := range c.Messages {
+		if m.Role == "user" && len(m.Parts) > 0 && m.Parts[0].Kind == "text" {
+			return m.Parts[0].Text
+		}
+	}
+	return ""
+}
+
+func (c Conversation) messageTime(m Message, now time.Time, firstAt, lastAt *time.Time) time.Time {
+	at := m.Time
+	if at.IsZero() {
+		at = now
+		c.Notes["missing message timestamp replaced with conversion time"]++
+	}
+	if firstAt != nil && (firstAt.IsZero() || at.Before(*firstAt)) {
+		*firstAt = at
+	}
+	if lastAt != nil && at.After(*lastAt) {
+		*lastAt = at
+	}
+	return at
+}
+
+func ensureDBFile(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		return f.Close()
+	}
+	if os.IsExist(err) {
+		return nil
+	}
+	return err
+}
+
 func Load(format string, source session.Session) (Conversation, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
+	c := newConversation(source)
+	var err error
 	switch format {
 	case "antigravity", "agy":
-		err := c.readAntigravity()
-		return c, err
+		err = c.readAntigravitySteps()
 	case "opencode":
-		if err := c.readOpenCode(); err != nil {
-			return c, err
-		}
-		return c, c.validate()
+		err = c.readOpenCode()
 	case "grok":
-		if err := c.readGrok(); err != nil {
-			return c, err
-		}
-		return c, c.validate()
+		err = c.readGrok()
 	case "codex", "claude", "pi", "omp":
-		c, _, err := loadJSONL(format, source, "")
-		if err != nil {
-			return c, err
-		}
-		return c, c.validate()
+		c, _, err = loadJSONL(format, source, "")
 	default:
 		return c, fmt.Errorf("conversion from %q is not supported", format)
 	}
+	if err != nil {
+		return c, err
+	}
+	return c, c.validate()
 }
 
 func validateImage(p Part) error {
@@ -102,7 +190,7 @@ func (c Conversation) validate() error {
 	calls, complete := map[string]string{}, map[string]bool{}
 	for i := range c.Messages {
 		m := &c.Messages[i]
-		if !slices.Contains([]string{"user", "assistant", "tool"}, m.Role) {
+		if !validRole(m.Role) {
 			return fmt.Errorf("unsupported message role %q", m.Role)
 		}
 		for j := range m.Parts {
@@ -113,7 +201,7 @@ func (c Conversation) validate() error {
 				}
 			}
 			if p.Kind == "call" {
-				if m.Role != "assistant" || p.ID == "" || p.Name == "" || calls[p.ID] != "" || !json.Valid(p.Arguments) || !strings.HasPrefix(strings.TrimSpace(string(p.Arguments)), "{") {
+				if m.Role != "assistant" || p.ID == "" || p.Name == "" || calls[p.ID] != "" || !validCallArgs(p.Arguments) {
 					return fmt.Errorf("invalid or duplicate tool call %q", p.ID)
 				}
 				calls[p.ID] = p.Name
@@ -148,8 +236,28 @@ func Write(c Conversation, target config.Harness, allowLoss bool) (Result, error
 	return WriteWithID(c, target, "", allowLoss)
 }
 
-// WriteWithID encodes c into target's native store using explicitID when
-// non-empty (otherwise generating a fresh UUID).
+// ValidSessionID checks the destination's native ID, not just path safety.
+// uuid.Validate alone also accepts compact, braced and URN spellings.
+func ValidSessionID(format, id string) bool {
+	if format == "opencode" {
+		return live.ValidOpenCodeID(id)
+	}
+	return len(id) == 36 && uuid.Validate(id) == nil
+}
+
+// NewSessionID allocates the ID before a writer chooses paths or related row IDs.
+func NewSessionID(format string) (string, error) {
+	if format == "opencode" {
+		return "ses_" + rand.Text(), nil
+	}
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return "", err
+	}
+	return id.String(), nil
+}
+
+// WriteWithID uses the exact planned ID or, if empty, allocates a new one.
 func WriteWithID(c Conversation, target config.Harness, explicitID string, allowLoss bool) (Result, error) {
 	native := len(c.PiEntries) != 0 && piFormat(target.Format)
 	if native {
@@ -200,14 +308,15 @@ func WriteWithID(c Conversation, target config.Harness, explicitID string, allow
 	if err != nil {
 		return result, err
 	}
-	if explicitID != "" {
-		result.ID = explicitID
-	} else {
-		id, err := uuid.NewRandom()
+	if explicitID == "" {
+		result.ID, err = NewSessionID(target.Format)
 		if err != nil {
 			return result, err
 		}
-		result.ID = id.String()
+	} else if !ValidSessionID(target.Format, explicitID) {
+		return result, fmt.Errorf("invalid %s Session ID %q", target.Format, explicitID)
+	} else {
+		result.ID = explicitID
 	}
 	now := time.Now().UTC()
 	switch target.Format {
@@ -223,22 +332,22 @@ func WriteWithID(c Conversation, target config.Harness, explicitID string, allow
 	if err != nil {
 		return result, err
 	}
-	if len(c.Losses) > 0 && !allowLoss {
-		return result, fmt.Errorf("conversion would omit or change unsupported content; inspect losses and use --allow-loss to accept them")
+	if err := c.checkLosses(allowLoss); err != nil {
+		return result, err
 	}
-	project := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
-			return r
-		}
-		return '-'
-	}, c.Source.Dir)
 	var relPath string
 	switch target.Format {
 	case "claude":
+		project := strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+				return r
+			}
+			return '-'
+		}, c.Source.Dir)
 		relPath = filepath.Join("projects", project, result.ID+".jsonl")
 	case "pi", "omp":
 		clean := strings.NewReplacer("/", "-", "\\", "-", ":", "-")
-		project = "--" + clean.Replace(strings.TrimLeft(c.Source.Dir, "/\\")) + "--"
+		project := "--" + clean.Replace(strings.TrimLeft(c.Source.Dir, "/\\")) + "--"
 		if target.Format == "omp" {
 			if home, err := os.UserHomeDir(); err == nil {
 				if rel, err := filepath.Rel(home, c.Source.Dir); err == nil && filepath.IsLocal(rel) && rel != "." {
@@ -295,25 +404,6 @@ func writeFileExclusiveInRoot(root, relPath string, data []byte, perm os.FileMod
 }
 
 func targetRoot(h config.Harness) (string, error) {
-	if h.Format == "antigravity" {
-		for _, store := range h.EffectiveStores() {
-			if store.Xlate != "" {
-				continue
-			}
-			if filepath.Base(store.DB) == "conversation_summaries.db" {
-				return filepath.Abs(filepath.Dir(store.DB))
-			}
-		}
-	}
-	if h.Format == "opencode" {
-		for _, store := range h.EffectiveStores() {
-			if store.Xlate != "" || store.DB == "" {
-				continue
-			}
-			return filepath.Abs(store.DB)
-		}
-		return "", fmt.Errorf("%s has no configured native destination store", h.Name)
-	}
 	suffix := map[string]string{
 		"claude": "/projects/*/*.jsonl",
 		"pi":     "/sessions/*/*.jsonl",
@@ -321,17 +411,24 @@ func targetRoot(h config.Harness) (string, error) {
 		"codex":  "/sessions/*/*/*/rollout-*.jsonl",
 		"grok":   "/sessions/*/*/summary.json",
 	}[h.Format]
-	if suffix == "" {
+	if suffix == "" && h.Format != "antigravity" && h.Format != "opencode" {
 		return "", fmt.Errorf("conversion to %q is not supported", h.Format)
 	}
 	for _, store := range h.EffectiveStores() {
 		if store.Xlate != "" {
 			continue
 		}
-		path := filepath.ToSlash(store.Glob)
-		if strings.HasSuffix(path, suffix) {
-			root := strings.TrimSuffix(path, suffix)
-			if root != "" && !strings.ContainsAny(root, "*?[") {
+		switch h.Format {
+		case "antigravity":
+			if filepath.Base(store.DB) == "conversation_summaries.db" {
+				return filepath.Abs(filepath.Dir(store.DB))
+			}
+		case "opencode":
+			if store.DB != "" {
+				return filepath.Abs(store.DB)
+			}
+		default:
+			if root, ok := strings.CutSuffix(filepath.ToSlash(store.Glob), suffix); ok && root != "" && !strings.ContainsAny(root, "*?[") {
 				return filepath.Abs(filepath.FromSlash(root))
 			}
 		}

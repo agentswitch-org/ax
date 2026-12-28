@@ -12,10 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/follow"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 )
@@ -55,6 +58,30 @@ func TestTagAcceptsRunAndDeprecatedGroup(t *testing.T) {
 				t.Fatalf("Tag with %s: meta.Group = %q, want %q", flag, got, "myrun")
 			}
 		})
+	}
+}
+
+func TestTagArchivedPrefixAndUnindexedLaunch(t *testing.T) {
+	home := isolate(t)
+	const id = "3bef7e09-842d-4d3e-8dfc-8a98b7c755ad"
+	writeClaudeTranscript(t, home, id, "saved")
+	seed := meta.Meta{Labels: []string{"keep", "team=old"}}
+	seed.SetArchive(true, "")
+	if err := meta.Save(id, seed); err != nil {
+		t.Fatal(err)
+	}
+	a := App{}
+	a.Tag([]string{id[:8], "--name", "renamed", "--run", "dev", "--add-label", "team=red", "--add-label", "temp", "--rm-label", "temp"})
+	got := meta.Load(id)
+	if got.Name != "renamed" || got.Group != "dev" || !slices.Equal(got.Labels, []string{"keep", "team=red"}) ||
+		!got.Archived || !got.ArchivedAt.Equal(seed.ArchivedAt) || !got.ArchiveEdit.Equal(seed.ArchiveEdit) || meta.Load(id[:8]).Name != "" {
+		t.Fatalf("archived Session edit: %+v", got)
+	}
+	const launch = "32bbfefa-15a2-4543-8085-f7f4f9a53fa0"
+	t.Setenv("AX_SESSION_ID", launch)
+	a.Tag([]string{"--add-label=ax.parent=" + id})
+	if got := meta.Load(launch); !slices.Equal(got.Labels, []string{"ax.parent=" + id}) {
+		t.Fatalf("launch metadata: %+v", got)
 	}
 }
 
@@ -225,7 +252,9 @@ func TestReadOMPFailureCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := follow.Target{ID: "worker", Format: "omp", File: path}
-	out := captureStdout(t, func() { readOnce(target, readOpts{since: 1, format: "json"}, nil) })
+	out := captureStdout(t, func() {
+		readOnceWithID(config.Config{}, target.ID, "", target, readOpts{since: 1, format: "json"}, nil)
+	})
 	var row readRow
 	if err := json.Unmarshal([]byte(out), &row); err != nil || row.Cursor != 6 || len(row.Turns) != 4 || row.Turns[3].Seq != 6 || row.Turns[3].Model != "second" {
 		t.Fatalf("unexpected read: %s", out)
@@ -307,6 +336,10 @@ func TestReadTargetRejectsAmbiguityAndRemoteMatches(t *testing.T) {
 			t.Fatalf("read %s = %+v / %v", tc.id, got, err)
 		}
 	}
+	sessions[0].AmbiguousHistory = true
+	if _, err := readTarget(config.Config{}, sessions, "chat", readOpts{format: "json", trace: true}); !errors.Is(err, service.ErrAmbiguousID) {
+		t.Fatalf("SSH recovery selected a namesake: %v", err)
+	}
 	var ambiguous errReadAmbiguous
 	if _, err := readTarget(config.Config{}, sessions, "cha", readOpts{}); !errors.As(err, &ambiguous) || ambiguous.n != 2 {
 		t.Fatalf("ambiguous selection = %v", err)
@@ -358,8 +391,115 @@ func TestYoloOverride(t *testing.T) {
 	}
 }
 
+type cliMoveMux struct {
+	inspectedPaneMux
+	windows map[string]mux.LocationRecord
+	moves   []mux.AgentPlacement
+	dst     mux.Location
+}
+
+func (m *cliMoveMux) Inventory() (mux.Inventory, error) {
+	inv, err := m.inspectedPaneMux.Inventory()
+	inv.Windows = m.windows
+	return inv, err
+}
+
+func (m *cliMoveMux) PlaceAgent(dst mux.Location, req mux.AgentPlacement) (mux.Location, error) {
+	m.moves = append(m.moves, req)
+	m.dst = dst
+	return dst, nil
+}
+
+func TestCLIMoveLiveOnly(t *testing.T) {
+	home := isolate(t)
+	if err := os.WriteFile(config.Path(), []byte("auto_stores = false\nmux = \"tmux\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const id = "11111111-0000-4000-8000-000000000001"
+	const stopped = "22222222-0000-4000-8000-000000000002"
+	for _, key := range []string{id, stopped} {
+		writeClaudeTranscript(t, home, key, "fixture")
+		if err := meta.Save(key, meta.Meta{Group: "review", Labels: []string{"team=review"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := mux.Location{Instance: "tmux::1:1", SessionID: "$1", WindowID: "@1"}
+	dst := mux.Location{Instance: src.Instance, SessionID: "$2", Session: "ax-review", WindowID: "@2"}
+	m := &cliMoveMux{windows: map[string]mux.LocationRecord{dst.Key(): {Location: dst}}}
+	p := mux.Pane{ID: "tmux::%1", Tag: id, SessionID: id, SessionVerified: true, PID: 123, Cmd: "claude", Locator: "work:1.0", Location: src}
+	m.panes = []mux.Pane{p}
+	old := exitFn
+	t.Cleanup(func() { exitFn = old })
+	for _, args := range [][]string{{id[:8], "--to", "review"}, {"--run", "review"}, {"--group", "review"}, {"--tag", "team=review"}} {
+		m.moves = nil
+		code := 0
+		exitFn = func(c int) { code = c }
+		var stdout string
+		stderr := captureStderr(t, func() {
+			stdout = captureStdout(t, func() { App{mux: m}.Move(args) })
+		})
+		if stdout != "moved 11111111 -> review\n" || len(m.moves) != 1 || m.moves[0].Pane != p.ID || m.moves[0].NativePID != p.PID || m.moves[0].Agent != id || m.moves[0].Command != "" || m.dst.SessionID != "$2" || m.dst.Session != "ax-review" || m.dst.WindowID != "" {
+			t.Fatalf("%v: %q %q moves=%+v dst=%+v", args, stdout, stderr, m.moves, m.dst)
+		}
+		if len(args) == 2 && (code != 1 || !strings.Contains(stderr, "skip 22222222:")) || len(args) == 3 && (code != 0 || stderr != "") {
+			t.Fatalf("%v: exit=%d stderr=%q", args, code, stderr)
+		}
+	}
+}
+
+func TestCLIEditRequiresCurrentOwner(t *testing.T) {
+	isolate(t)
+	const id = "11111111-0000-4000-8000-000000000001"
+	p := mux.Pane{ID: "%1", Tag: id, SessionID: id, SessionVerified: true, PID: 123, Cmd: "claude", Locator: "work:1.0", Location: mux.Location{Instance: "1:1", SessionID: "$1", WindowID: "@1"}}
+	other := p
+	other.ID, other.PID, other.Locator = "%2", 124, "work:1.1"
+	switched := p
+	switched.SessionID = "other"
+	cfg := loadConfig()
+	row := session.Session{Details: session.Details{ID: id, Harness: "claude"}}
+	for _, tc := range []struct {
+		name  string
+		panes []mux.Pane
+	}{
+		{"switched", []mux.Pane{switched}},
+		{"ambiguous", []mux.Pane{p, other}},
+		{"observed", []mux.Pane{p}},
+		{"stale run", []mux.Pane{p}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := row
+			selected.ObservedOnly = tc.name == "observed"
+			if tc.name == "stale run" {
+				selected.Managed, selected.ManagedRunID = true, "expired"
+			}
+			rows := []session.Session{selected}
+			m := &cliMoveMux{}
+			m.panes = slices.Clone(tc.panes)
+			if err := service.New(service.Options{Mux: m}).MoveLive(t.Context(), cfg, rows, id, "review", mux.Location{}); err == nil || len(m.moves) != 0 {
+				t.Fatalf("moved unverified owner: %v %+v", err, m.moves)
+			}
+			k := &killMux{}
+			k.panes = slices.Clone(tc.panes)
+			if err := service.New(service.Options{Mux: k}).KillLocal(t.Context(), cfg, rows, id); err == nil || len(k.closed) != 0 {
+				t.Fatalf("closed unverified owner: %v %+v", err, k.closed)
+			}
+		})
+	}
+	k := &killMux{}
+	k.panes = []mux.Pane{p}
+	svc := service.New(service.Options{Mux: k})
+	k.panes[0].SessionVerified = false
+	if err := svc.KillLocal(t.Context(), cfg, nil, id); err == nil || len(k.closed) != 0 {
+		t.Fatalf("closed by unsaved tag: %v %+v", err, k.closed)
+	}
+	k.panes[0] = p
+	if err := svc.KillLocal(t.Context(), cfg, nil, id); err != nil || !slices.Equal(k.closed, []string{p.ID}) {
+		t.Fatalf("verified unsaved owner: %v %+v", err, k.closed)
+	}
+}
+
 type killMux struct {
-	recordingWindowMux
+	inspectedPaneMux
 	closed []string
 	err    error
 }
@@ -369,41 +509,75 @@ func (m *killMux) CloseWindow(id string) error {
 	return m.err
 }
 
-func TestKillNativePaneWithoutProcessRecord(t *testing.T) {
+func nativeKillFixture(t *testing.T) (*killMux, string) {
+	t.Helper()
 	isolate(t)
 	m := &killMux{}
-	if err := state.WriteHook("native", "working"); err != nil {
+	m.panes = []mux.Pane{{
+		ID: "%9", Locator: "fixture:1.0", Cmd: "claude", PID: os.Getpid(),
+		Location: mux.Location{Instance: "1:1", SessionID: "$1", WindowID: "@1"},
+	}}
+	rows, _, _, err := adopt.Discover(m, nil, config.Default().HarnessNames())
+	if err != nil || len(rows) != 1 || !adopt.IsNativeID(rows[0].ID) || rows[0].LivePane != "%9" {
+		t.Fatalf("native discovery: rows=%+v err=%v", rows, err)
+	}
+	id := rows[0].ID
+	if err := state.WriteHook(id, "working"); err != nil {
 		t.Fatal(err)
 	}
-	if err := (App{mux: m}).killLocal("native"); err != nil {
+	return m, id
+}
+
+func nativeWorking(id string) bool {
+	return state.ComputeAll([]session.Session{{Details: session.Details{ID: id}}}, map[string]string{id: "fixture:1.0"})[id].Activity == state.Working
+}
+
+func TestKillNativePaneWithoutProcessRecord(t *testing.T) {
+	m, id := nativeKillFixture(t)
+	if !nativeWorking(id) {
+		t.Fatal("native activity missing before close")
+	}
+	if err := service.New(service.Options{Mux: m}).KillLocal(t.Context(), loadConfig(), nil, id); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(m.closed, []string{"native"}) {
-		t.Fatalf("closed %v", m.closed)
+	if !reflect.DeepEqual(m.closed, []string{"%9"}) || m.reads != 3 {
+		t.Fatalf("closed %v after %d inventories (list, resolve, verify)", m.closed, m.reads)
 	}
-	if got := state.ComputeAll([]session.Session{{Details: session.Details{ID: "native"}}}, map[string]string{"native": "fixture-pane"})["native"].Activity; got == state.Working {
+	if nativeWorking(id) {
 		t.Fatal("stale activity remains after successful stop")
 	}
 }
 
-func TestKillFailureKeepsActivityAndReturnsNonzero(t *testing.T) {
-	isolate(t)
-	m := &killMux{err: errors.New("pane disappeared")}
-	if err := state.WriteHook("native", "working"); err != nil {
-		t.Fatal(err)
+func TestKillRefusesUnverifiedPane(t *testing.T) {
+	m, id := nativeKillFixture(t)
+	uninspectable := struct{ mux.Multiplexer }{m}
+	if err := service.New(service.Options{Mux: uninspectable}).KillLocal(t.Context(), loadConfig(), nil, id); err == nil {
+		t.Fatal("closed without an inventory")
 	}
+	m.panes[0].PID++
+	if err := service.New(service.Options{Mux: m}).KillLocal(t.Context(), loadConfig(), nil, id); err == nil {
+		t.Fatal("closed a replacement process")
+	}
+	if len(m.closed) != 0 || !nativeWorking(id) {
+		t.Fatalf("unverified stop changed activity or closed %v", m.closed)
+	}
+}
+
+func TestKillFailureKeepsActivityAndReturnsNonzero(t *testing.T) {
+	m, id := nativeKillFixture(t)
+	m.err = errors.New("pane disappeared")
 	old := exitFn
 	t.Cleanup(func() { exitFn = old })
 	code := 0
 	exitFn = func(c int) { code = c }
-	output := captureStderr(t, func() { App{mux: m}.Kill([]string{"native"}) })
-	if code != 1 || !strings.Contains(output, "pane disappeared") {
+	output := captureStderr(t, func() { App{mux: m}.Kill([]string{id}) })
+	if code != 1 || !strings.Contains(output, "pane disappeared") || !reflect.DeepEqual(m.closed, []string{"%9"}) {
 		t.Fatalf("failed stop: status=%d output=%q", code, output)
 	}
-	if got := state.ComputeAll([]session.Session{{Details: session.Details{ID: "native"}}}, map[string]string{"native": "fixture-pane"})["native"].Activity; got != state.Working {
+	if !nativeWorking(id) {
 		t.Fatal("failed stop cleared activity")
 	}
-	if err := (App{mux: inactiveMux{}}).killLocal("unknown"); err == nil {
+	if err := service.New(service.Options{Mux: inactiveMux{}}).KillLocal(t.Context(), loadConfig(), nil, "unknown"); err == nil {
 		t.Fatal("unknown process reported as stopped")
 	}
 }

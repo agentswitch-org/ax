@@ -1,76 +1,75 @@
 package convert
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
 func SupportsWrite(format string) bool {
-	switch strings.ToLower(strings.TrimSpace(format)) {
-	case "claude", "codex", "pi", "omp", "antigravity", "agy", "opencode", "grok":
+	switch normFormat(format) {
+	case "claude", "codex", "pi", "omp", "antigravity", "opencode", "grok":
 		return true
 	default:
 		return false
 	}
 }
 
-func LoadForFork(format string, source session.Session) (Conversation, error) {
-	return LoadForForkTo(format, source, "")
+func LoadForFork(cfg config.Config, format string, source session.Session) (Conversation, error) {
+	return LoadForForkTo(cfg, format, source, "")
 }
 
 // With a known compatible destination, pass through native entries without
 // interpreting the contents of messages or running the portable converter.
-func LoadForForkTo(format string, source session.Session, destination string) (Conversation, error) {
-	norm := strings.ToLower(strings.TrimSpace(format))
-	if norm == "agy" {
-		norm = "antigravity"
-	}
+func LoadForForkTo(cfg config.Config, format string, source session.Session, destination string) (Conversation, error) {
+	norm := normFormat(format)
+	c := newConversation(source)
+	var err error
 	switch norm {
 	case "antigravity":
-		c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-		if err := c.readAntigravitySteps(); err != nil {
-			return c, err
-		}
-		c.sanitizeForFork()
-		return c, c.validate()
-	case "codex", "claude", "pi", "omp":
-		var lastErr error
-		for attempt := 0; attempt < 3; attempt++ {
-			c, changed, err := loadJSONL(norm, source, destination)
-			if err == nil {
-				if piFormat(destination) && len(c.PiEntries) > 0 {
-					return c, nil
-				}
-				c.sanitizeForFork()
-				return c, c.validate()
-			}
-			lastErr = err
-			if !changed || attempt == 2 {
-				break
-			}
-			time.Sleep(120 * time.Millisecond)
-		}
-		return Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}, lastErr
+		err = c.readAntigravitySteps()
 	case "grok":
-		return loadGrokForFork(source)
+		err = c.readGrok()
 	case "opencode":
-		return loadOpenCodeForFork(source)
+		err = c.readOpenCode()
+	case "codex", "claude", "pi", "omp":
+		c, err = loadJSONLWithRetry(norm, source, destination)
+		if err == nil && piFormat(destination) && len(c.PiEntries) > 0 {
+			return c, nil
+		}
 	default:
-		return loadFallbackTurnsForFork(norm, source)
+		return loadFallbackTurnsForFork(cfg, norm, source)
 	}
+	if err != nil {
+		return c, err
+	}
+	c.sanitizeForFork()
+	return c, c.validate()
+}
+
+func loadJSONLWithRetry(format string, source session.Session, destination string) (Conversation, error) {
+	var lastErr error
+	for attempt := range 3 {
+		c, changed, err := loadJSONL(format, source, destination)
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+		if !changed || attempt == 2 {
+			break
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	return newConversation(source), lastErr
 }
 
 func loadJSONL(format string, source session.Session, destination string) (Conversation, bool, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
+	c := newConversation(source)
 	f, err := os.Open(source.File)
 	if err != nil {
 		return c, false, err
@@ -148,45 +147,19 @@ func loadJSONL(format string, source session.Session, destination string) (Conve
 	return c, false, nil
 }
 
-func loadGrokForFork(source session.Session) (Conversation, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	if err := c.readGrok(); err != nil {
-		return c, err
-	}
-	c.sanitizeForFork()
-	return c, c.validate()
-}
-
-func loadOpenCodeForFork(source session.Session) (Conversation, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	if err := c.readOpenCode(); err != nil {
-		return c, err
-	}
-	c.sanitizeForFork()
-	return c, c.validate()
-}
-
-func loadFallbackTurnsForFork(format string, source session.Session) (Conversation, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
+func loadFallbackTurnsForFork(cfg config.Config, format string, source session.Session) (Conversation, error) {
+	c := newConversation(source)
 	const maxFallbackTurns = 500
-	turns := session.RecentTextForSession(format, source.ID, source.File, maxFallbackTurns+1, false)
+	turns := session.RecentTextForSessionWithConfig(cfg, format, source.ID, source.File, maxFallbackTurns+1, false)
 	if len(turns) > maxFallbackTurns {
 		turns = turns[len(turns)-maxFallbackTurns:]
 		c.Losses["older turns omitted (fallback export capped at 500 turns)"]++
 	}
 	for _, t := range turns {
-		if t.Role != "user" && t.Role != "assistant" {
+		if (t.Role != "user" && t.Role != "assistant") || t.Text == "" {
 			continue
 		}
-		text := t.Text
-		if text == "" {
-			continue
-		}
-		c.Messages = append(c.Messages, Message{
-			Role:  t.Role,
-			Time:  t.Time,
-			Parts: []Part{{Kind: "text", Text: text}},
-		})
+		c.Messages = append(c.Messages, Message{Role: t.Role, Time: t.Time, Parts: []Part{{Kind: "text", Text: t.Text}}})
 	}
 	if len(c.Messages) > 0 {
 		c.Notes["portable text turns exported from "+format]++
@@ -198,31 +171,27 @@ func (c *Conversation) sanitizeForFork() {
 	if c.Notes == nil {
 		c.Notes = map[string]int{}
 	}
-	callIdx := map[string]int{}
-	matched := map[string]bool{}
-	seenResult := map[string]bool{}
+	callIdx, matched := map[string]int{}, map[string]bool{}
 	for i, m := range c.Messages {
 		if m.Role == "assistant" {
 			for _, p := range m.Parts {
-				if p.Kind == "call" && p.ID != "" && p.Name != "" && json.Valid(p.Arguments) && strings.HasPrefix(strings.TrimSpace(string(p.Arguments)), "{") {
+				if p.Kind == "call" && p.ID != "" && p.Name != "" && validCallArgs(p.Arguments) {
 					if _, dup := callIdx[p.ID]; !dup {
 						callIdx[p.ID] = i
 					}
 				}
 			}
 		} else if m.Role == "tool" && m.CallID != "" {
-			if ci, ok := callIdx[m.CallID]; ok && ci < i && !seenResult[m.CallID] {
+			if ci, ok := callIdx[m.CallID]; ok && ci < i && !matched[m.CallID] {
 				matched[m.CallID] = true
-				seenResult[m.CallID] = true
 			}
 		}
 	}
 
-	emittedCall := map[string]bool{}
-	emittedRes := map[string]bool{}
+	emittedCall, emittedRes := map[string]bool{}, map[string]bool{}
 	cleaned := make([]Message, 0, len(c.Messages))
 	for _, m := range c.Messages {
-		if !slices.Contains([]string{"user", "assistant", "tool"}, m.Role) {
+		if !validRole(m.Role) {
 			continue
 		}
 		if m.Role == "tool" {
@@ -250,7 +219,7 @@ func (c *Conversation) sanitizeForFork() {
 				emittedCall[p.ID] = true
 				parts = append(parts, p)
 			case "image":
-				if !validImagePart(p) {
+				if validateImage(p) != nil {
 					c.Notes["invalid image omitted in fork"]++
 					continue
 				}
@@ -266,13 +235,4 @@ func (c *Conversation) sanitizeForFork() {
 		cleaned = append(cleaned, m)
 	}
 	c.Messages = cleaned
-}
-
-func validImagePart(p Part) bool {
-	if p.URL != "" {
-		u, err := url.Parse(p.URL)
-		return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && p.Data == ""
-	}
-	data, err := base64.StdEncoding.DecodeString(p.Data)
-	return err == nil && len(data) > 0 && strings.HasPrefix(p.MIME, "image/")
 }

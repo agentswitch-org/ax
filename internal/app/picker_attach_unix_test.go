@@ -19,24 +19,40 @@ import (
 )
 
 func TestBatchOpeningAdoptsExistingHarnesses(t *testing.T) {
+	home := isolate(t)
 	setupPickerAttachState(t)
-	dir := t.TempDir()
-	s := session.Session{Details: session.Details{ID: "unmanaged", Harness: "claude", Dir: dir}, Created: time.Now()}
-	other := session.Session{Details: session.Details{ID: "other", Harness: "claude", Dir: t.TempDir()}, Created: time.Now()}
+	const id = "10000000-0000-4000-8000-000000000018"
+	s := session.Session{Details: session.Details{ID: id, Harness: "claude", Dir: t.TempDir()}, Created: time.Now()}
+	other := session.Session{Details: session.Details{ID: "other", Harness: "claude", Dir: s.Dir}, Created: s.Created}
+	pid := os.Getpid()
+	writeClaudeRegistration(t, home, id, pid, live.ProcessStartedAt(pid))
+	choice := nomuxChoice(s, other)
+	choice.Config = loadConfig()
+	choice.Sessions = choice.Picked
+	expectExit(t, 1)
 	for _, background := range []bool{false, true} {
-		mx := &recordingWindowMux{loc: map[string]string{"other": "%2"}, panes: []mux.Pane{
-			{ID: "%1", Locator: "fixture:0.0", Cmd: "claude", Cwd: dir, PID: os.Getpid()},
-		}}
-		choice := nomuxChoice(s, other)
-		choice.Sessions = append(append([]session.Session(nil), choice.Picked...), choice.Picked...)
-		a := App{mux: mx}
-		if background {
-			a.openWindows(choice.Config, choice.Picked, choice.Sessions, nil)
-		} else {
-			a.act(choice)
+		// The writer vetoes a duplicate, but this inventory cannot route it.
+		mx := &inspectedPaneMux{}
+		mx.panes = []mux.Pane{
+			{ID: "%1", Locator: "fixture:0.0", Cmd: "claude", Cwd: s.Dir, PID: pid, Location: mux.Location{SessionID: "$0", WindowID: "@1"}},
+			{ID: "%2", Locator: "fixture:1.0", Cmd: "claude", Cwd: s.Dir, Tag: other.ID, SessionID: other.ID, SessionVerified: true, Location: mux.Location{SessionID: "$0", WindowID: "@2"}},
 		}
-		if len(mx.opens) != 0 || len(mx.focuses) != 0 {
-			t.Fatalf("background=%v: existing harness duplicated or focused: opens=%d focuses=%d", background, len(mx.opens), len(mx.focuses))
+		a := App{mux: mx}
+		var failure string
+		if background {
+			opened, err := a.openWindows(choice.Config, choice.Picked, choice.Sessions, nil)
+			if opened != 0 || err == nil {
+				t.Fatalf("opened=%d err=%v", opened, err)
+			}
+			failure = err.Error()
+		} else {
+			failure = captureStderr(t, func() { a.act(choice) })
+		}
+		if !strings.Contains(failure, id) || !strings.Contains(failure, "Claude has this Session open") || strings.Contains(failure, other.ID+":") {
+			t.Fatalf("background=%v: expected only the unroutable writer to fail: %s", background, failure)
+		}
+		if mx.reads != 1 || len(mx.opens) != 0 || len(mx.focuses) != 0 {
+			t.Fatalf("background=%v: scans=%d opens=%v focuses=%v", background, mx.reads, mx.opens, mx.focuses)
 		}
 	}
 }

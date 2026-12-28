@@ -35,6 +35,44 @@ const previousStub = "---\n" +
 	"`ax skill show`, then run `ax skill show`. If it isn't listed, use the commands\n" +
 	"in `ax help` instead. Don't open the interactive picker to inspect sessions.\n"
 
+// Both spellings shipped before the AXQL discovery pointer. Match their
+// exact contents so setup can upgrade them without adopting edited skills.
+const preQueryStub = "---\n" +
+	"name: ax\n" +
+	"description: Use ax when starting, resuming, managing, or checking coding-agent sessions, including requests to delegate work to Grok, Codex, Claude Code, Pi, OpenCode, or another harness, even when ax is not named.\n" +
+	"---\n" +
+	"<!-- Installed by ax skill setup. Remove with ax skill remove. -->\n\n" +
+	"Before launching or delegating, check for `ax` and a live supported mux. When\n" +
+	"both are available, manage the Session through ax in a visible mux Target.\n" +
+	"Use a verified live Session or launch `ax <harness>` interactively there.\n" +
+	"Never silently substitute a direct or headless run. Delegate only when asked.\n\n" +
+	"Read the operating guide from the installed `ax` executable. Check `ax help` for\n" +
+	"`ax skill show`, then run `ax skill show`. If it isn't listed, use the commands\n" +
+	"in `ax help` instead. Don't open the interactive picker to inspect sessions.\n"
+
+func preQueryUpperStub() string {
+	return strings.NewReplacer("Use ax when", "Use AX when", "even when ax", "even when AX", "through ax in", "through AX in").Replace(preQueryStub)
+}
+
+// Shipped before user-facing Target nomenclature changed to Location.
+const preLocationStub = "---\n" +
+	"name: ax\n" +
+	"description: Use ax when starting, resuming, managing, or checking coding-agent sessions, querying Sessions, Locations or hosts with AXQL, or delegating work to Grok, Codex, Claude Code, Pi, OpenCode, or another harness, even when ax is not named.\n" +
+	"---\n" +
+	"<!-- Installed by ax skill setup. Remove with ax skill remove. -->\n\n" +
+	"Before launching or delegating, check for `ax` and a live supported mux. When\n" +
+	"both are available, manage the Session through ax in a visible mux Target.\n" +
+	"Use a verified live Session or launch `ax <harness>` interactively there.\n" +
+	"Never silently substitute a direct or headless run. Delegate only when asked.\n\n" +
+	"Read the operating guide from the installed `ax` executable. Check `ax help` for\n" +
+	"`ax skill show`, then run `ax skill show`. If it isn't listed, use the commands\n" +
+	"in `ax help` instead. Don't open the interactive picker to inspect sessions.\n" +
+	"For AXQL discovery, scoped reads, paging and archive approval, see “Query with\n" +
+	"AXQL” in `ax skill show`. Start with SELECT. Never auto-confirm or retry a write.\n"
+
+// The last loader before Client terminology used Location instead of Target.
+var preClientStub = strings.Replace(preLocationStub, "visible mux Target", "visible mux Location", 1)
+
 const usage = `Usage:
   ax skill show                         Print the embedded operating guide
   ax skill setup [--dry-run] [--json]   Install discovery stubs for this user
@@ -203,7 +241,7 @@ func manage(t target, cmd string, dry bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !st.Mode().IsRegular() || (st.Size() != int64(len(stub)) && st.Size() != int64(len(previousStub))) {
+	if !st.Mode().IsRegular() || (st.Size() != int64(len(stub)) && st.Size() != int64(len(previousStub)) && st.Size() != int64(len(preQueryStub)) && st.Size() != int64(len(preLocationStub)) && st.Size() != int64(len(preClientStub))) {
 		return "conflict", nil
 	}
 	b, err := os.ReadFile(path)
@@ -212,7 +250,7 @@ func manage(t target, cmd string, dry bool) (string, error) {
 	}
 	switch string(b) {
 	case stub:
-	case previousStub, strings.NewReplacer("Use ax when", "Use AX when", "even when ax", "even when AX", "through ax in", "through AX in").Replace(stub):
+	case previousStub, preQueryStub, preQueryUpperStub(), preLocationStub, preClientStub:
 		if cmd == "status" {
 			return "outdated", nil
 		}

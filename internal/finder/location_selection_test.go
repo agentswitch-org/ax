@@ -99,14 +99,15 @@ func TestLocationRangeDoesNotGrowOnRefresh(t *testing.T) {
 	}
 }
 
-func TestLocationSelectionRejectsLiveRowsAndClearsBeforeFilter(t *testing.T) {
+func TestLocationSelectionConfirmsMixedRowsAndClearsBeforeFilter(t *testing.T) {
 	live, closed := historyLocation("work", "live"), historyLocation("work", "old")
 	p, _ := historyPicker(t, []mux.Location{live}, mux.LocationRecord{Location: closed})
-	p.confirmFn = func(msg string) bool { t.Fatalf("unexpected destructive prompt: %s", msg); return true }
+	var prompt string
+	p.confirmFn = func(msg string) bool { prompt = msg; return false }
 	p.chooseLocation(locationRow{Location: live})
 	locationKeys(p, "vjx")
-	if !strings.Contains(p.notice, "live Location") || len(p.locations.selection()) != 2 {
-		t.Fatal("mixed selection was not rejected", p.notice)
+	if !strings.Contains(prompt, "Close 1 live Location including terminals") || !strings.Contains(prompt, "forget") || len(p.locations.selection()) != 2 {
+		t.Fatal("cancel changed mixed selection or failed to warn", prompt)
 	}
 	p.handle(ev{t: evEsc})
 	if p.locations.hasSelection() || !p.locations.focused {
@@ -122,6 +123,84 @@ func TestLocationSelectionRejectsLiveRowsAndClearsBeforeFilter(t *testing.T) {
 	locationKeys(p, "vo")
 	if p.locations.hasSelection() {
 		t.Fatal("hidden rows stayed selected")
+	}
+}
+
+func TestLocationRemovalRefusesPartialMarks(t *testing.T) {
+	a, b := historyLocation("work", "a"), historyLocation("work", "b")
+	p, _ := historyPicker(t, []mux.Location{a})
+	p.locations.marks = map[string]bool{a.Key(): true, b.Key(): true}
+	p.confirmFn = func(msg string) bool { t.Fatalf("partial close: %s", msg); return true }
+	locationKeys(p, "xD")
+	if !strings.Contains(p.notice, "Locations changed") || len(p.locations.marks) != 2 || len(p.locations.dismissed) != 0 {
+		t.Fatalf("changed selection: %v, %q", p.locations.marks, p.notice)
+	}
+}
+
+func TestLocationRemovalSurvivesRefreshAndResets(t *testing.T) {
+	a, b, c := historyLocation("work", "a"), historyLocation("work", "b"), historyLocation("work", "c")
+	for _, scenario := range []string{"unsupported", "offline", "hide only", "new split"} {
+		t.Run(scenario, func(t *testing.T) {
+			p, mx := historyPicker(t, []mux.Location{a, b, c})
+			l := &p.locations
+			l.hideClosed = true
+			l.unavailable = scenario == "offline"
+			l.rebuild()
+			p.chooseLocation(locationRow{Location: a})
+			p.confirmFn = func(msg string) bool {
+				if scenario == "offline" || scenario == "hide only" {
+					if !strings.Contains(msg, "Terminals stay open") {
+						t.Fatal(msg)
+					}
+				} else if !strings.Contains(msg, "Close 2 live Locations including terminals") {
+					t.Fatal(msg)
+				}
+				if scenario == "new split" {
+					mx.inv.Panes = []mux.Pane{{Location: a, ID: "new"}, {Location: b, ID: "another"}}
+				}
+				return true
+			}
+			key := "x"
+			if scenario == "hide only" {
+				key = "D"
+			}
+			locationKeys(p, "vj"+key)
+			if l.hasSelection() || l.selected.Location != c || !strings.Contains(p.notice, "Hidden") {
+				t.Fatalf("selection after removal: %+v %q", l.selected, p.notice)
+			}
+			if scenario == "new split" && !strings.Contains(p.notice, "changed Location") {
+				t.Fatalf("new terminal reached close: %s", p.notice)
+			}
+			// Tern renumbers unnamed tabs after other tabs close.
+			renamed := a
+			renamed.Window = "Tab 2"
+			mx.inv.Windows[a.Key()] = mux.LocationRecord{Location: renamed}
+			p.applyLocations(&mx.inv, nil)
+			for _, row := range l.rows {
+				if row.Key() == a.Key() || row.Key() == b.Key() {
+					t.Fatalf("refresh resurrected %+v", row)
+				}
+			}
+			p.resetView()
+			if len(l.records) != 3 || l.childCounts[a.ParentKey()] != 3 {
+				t.Fatalf("reset lost live Targets: %+v", l.rows)
+			}
+		})
+	}
+}
+
+func TestLocationCloseParentCoversChildrenOnce(t *testing.T) {
+	a, b := historyLocation("work", "a"), historyLocation("work", "b")
+	p, _ := historyPicker(t, []mux.Location{a, b})
+	locationKeys(p, "gjjvj")
+	selected := p.locations.selectedLocations()
+	if len(selected) != 1 || selected[0].WindowID != "" || selected[0].SessionID != "work" {
+		t.Fatalf("overlapping close: %+v", selected)
+	}
+	p.confirmFn = func(msg string) bool { return strings.Contains(msg, "Close all terminals") }
+	locationKeys(p, "x")
+	if p.locations.childCounts[a.ParentKey()] != 0 || p.locations.hasSelection() {
+		t.Fatal("parent dismissal left selected children behind")
 	}
 }
 
@@ -191,7 +270,7 @@ func TestForgetUnusedClosedLocations(t *testing.T) {
 	}
 	confirmed := false
 	p.confirmFn = func(msg string) bool {
-		if msg != "Forget 203 unused closed Locations in this mux?" {
+		if msg != "Forget 203 unused closed Locations for this Client?" {
 			t.Fatal(msg)
 		}
 		return confirmed

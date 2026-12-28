@@ -149,6 +149,14 @@ func managedByPlatform(string) string { return "" }
 
 func holdPathFor(exePath string) string { return exePath + ".update-hold" }
 
+func defaultReplaceOptions() replacePlatformOptions {
+	return replacePlatformOptions{
+		stagePattern: ".ax-stage-*",
+		chmodStage:   true,
+		swap:         os.Rename,
+	}
+}
+
 func applyPlatform(ctx context.Context, path string, current func() Info, verify func(context.Context, string, string) error, req transfer, data []byte) (string, error) {
 	return replace(ctx, path, current, verify, req, data)
 }

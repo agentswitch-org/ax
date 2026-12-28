@@ -65,6 +65,9 @@ func (a App) setArchived(args []string, verb string, archived bool) {
 		var grokOwners live.GrokOwners
 		grokRead := false
 		for _, s := range sessions {
+			if s.Managed {
+				liveIDs[s.ID] = true
+			}
 			if liveIDs[s.ID] {
 				continue
 			}

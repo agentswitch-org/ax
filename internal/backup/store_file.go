@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -13,13 +14,9 @@ type fileStore struct {
 	dir string
 }
 
-func newFileStore(dir string) *fileStore {
-	return &fileStore{dir: filepath.Clean(dir)}
-}
+func newFileStore(dir string) *fileStore { return &fileStore{dir: filepath.Clean(dir)} }
 
-func (s *fileStore) Location() string {
-	return s.dir
-}
+func (s *fileStore) Location() string { return s.dir }
 
 func (s *fileStore) resolveSafe(name string) (string, error) {
 	if strings.TrimSpace(name) == "" || strings.ContainsRune(name, '\x00') {
@@ -44,40 +41,31 @@ func (s *fileStore) List(ctx context.Context) ([]ObjectInfo, error) {
 		return nil, err
 	}
 	var out []ObjectInfo
-	addFile := func(rel string, info os.FileInfo) {
-		if info == nil || !info.Mode().IsRegular() || !strings.HasSuffix(strings.ToLower(rel), ArchiveExt) {
+	addEntry := func(rel string, e os.DirEntry) {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(rel), ArchiveExt) {
 			return
 		}
-		out = append(out, ObjectInfo{
-			Name:    filepath.ToSlash(rel),
-			URI:     filepath.Join(s.dir, rel),
-			Size:    info.Size(),
-			ModTime: info.ModTime().UTC(),
-		})
+		if info, err := e.Info(); err == nil && info.Mode().IsRegular() {
+			out = append(out, ObjectInfo{
+				Name: filepath.ToSlash(rel), URI: filepath.Join(s.dir, rel),
+				Size: info.Size(), ModTime: info.ModTime().UTC(),
+			})
+		}
 	}
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if e.IsDir() {
-			// Also discover 1-level per-host/node subdirectories (e.g. <root>/cx-001/*.axbak).
-			sub, err := os.ReadDir(filepath.Join(s.dir, e.Name()))
-			if err != nil {
-				continue
-			}
-			for _, se := range sub {
-				if se.IsDir() || !strings.HasSuffix(strings.ToLower(se.Name()), ArchiveExt) {
-					continue
-				}
-				if info, err := se.Info(); err == nil {
-					addFile(filepath.Join(e.Name(), se.Name()), info)
+			// Also discover 1-level per-host/node subdirectories (e.g. <root>/srv-01/*.axbak).
+			if sub, err := os.ReadDir(filepath.Join(s.dir, e.Name())); err == nil {
+				for _, se := range sub {
+					addEntry(filepath.Join(e.Name(), se.Name()), se)
 				}
 			}
 			continue
 		}
-		if info, err := e.Info(); err == nil {
-			addFile(e.Name(), info)
-		}
+		addEntry(e.Name(), e)
 	}
 	sortObjectsNewestFirst(out)
 	return out, nil
@@ -100,12 +88,7 @@ func (s *fileStore) Stat(ctx context.Context, name string) (ObjectInfo, error) {
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	return ObjectInfo{
-		Name:    filepath.ToSlash(name),
-		URI:     filepath.Join(s.dir, p),
-		Size:    info.Size(),
-		ModTime: info.ModTime().UTC(),
-	}, nil
+	return ObjectInfo{Name: filepath.ToSlash(name), URI: filepath.Join(s.dir, p), Size: info.Size(), ModTime: info.ModTime().UTC()}, nil
 }
 
 func (s *fileStore) OpenReaderAt(ctx context.Context, name string) (ReaderAtCloser, int64, error) {
@@ -164,16 +147,8 @@ func (s *fileStore) Put(ctx context.Context, name string, r io.Reader) (int64, e
 		return 0, err
 	}
 	n, copyErr := io.Copy(tmp, r)
-	syncErr := tmp.Sync()
-	closeErr := tmp.Close()
-	if copyErr != nil {
-		return n, copyErr
-	}
-	if syncErr != nil {
-		return n, syncErr
-	}
-	if closeErr != nil {
-		return n, closeErr
+	if err := cmp.Or(copyErr, tmp.Sync(), tmp.Close()); err != nil {
+		return n, err
 	}
 	if err := root.Rename(tmpPath, p); err != nil {
 		return n, err

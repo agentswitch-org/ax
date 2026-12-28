@@ -53,7 +53,7 @@ func formatTernChord(c Chord) (string, bool) {
 	case ">", "f21", "f22", "f23", "f24":
 		return "", false
 	}
-	return FormatHerdrChord(c)
+	return formatPlusChord(c)
 }
 
 var ternActions = map[string]string{
@@ -178,7 +178,7 @@ func applyTern(h History, launcher bool) error {
 		if entries, e := os.ReadDir(filepath.Dir(path)); e != nil && !os.IsNotExist(e) {
 			return e
 		} else if len(entries) > 1 || len(entries) == 1 && entries[0].Name() != ".ax-bindings.lock" {
-			return fmt.Errorf("existing Tern plugin directory %s is not managed by AX", filepath.Dir(path))
+			return fmt.Errorf("existing Tern plugin directory %s is not managed by AgentSwitch", filepath.Dir(path))
 		}
 	}
 	h.Prefix = cmp.Or(h.Prefix, "C-s")
@@ -186,7 +186,7 @@ func applyTern(h History, launcher bool) error {
 		cfg := ternConfig{Keys: map[string]string{}}
 		if len(raw) > 0 {
 			if old["window"].After != digest(string(raw)) {
-				return nil, nil, errors.New("Tern plugin was edited outside AX; move it aside before applying")
+				return nil, nil, errors.New("Tern plugin was edited outside AgentSwitch; move it aside before applying")
 			}
 			// Only an exact receipt lets us replace a previous plugin revision.
 			if launcher {

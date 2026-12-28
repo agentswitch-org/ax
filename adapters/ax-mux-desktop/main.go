@@ -28,8 +28,6 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -43,6 +41,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/agentswitch-org/ax/internal/adapter"
 )
 
 const cmdTimeout = 5 * time.Second
@@ -55,65 +55,10 @@ type runner interface {
 type execRunner struct{}
 
 func (execRunner) Run(ctx context.Context, bin string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, cmdTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
-		}
-		if msg != "" {
-			return "", fmt.Errorf("%s %s: %w: %s", bin, strings.Join(args, " "), err, msg)
-		}
-		return "", fmt.Errorf("%s %s: %w", bin, strings.Join(args, " "), err)
-	}
-	return stdout.String(), nil
+	return adapter.RunCommand(ctx, cmdTimeout, "", bin, args...)
 }
 
-func (execRunner) LookPath(bin string) (string, error) {
-	return exec.LookPath(bin)
-}
-
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-type rpcResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
-}
-
-type muxLocation struct {
-	Instance  string `json:"instance,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	Session   string `json:"session,omitempty"`
-	WindowID  string `json:"window_id,omitempty"`
-	Window    string `json:"window,omitempty"`
-}
-
-type muxPane struct {
-	Location muxLocation `json:"location"`
-	ID       string      `json:"id"`
-	Window   string      `json:"window,omitempty"`
-	Locator  string      `json:"locator,omitempty"`
-	Cmd      string      `json:"cmd,omitempty"`
-	Cwd      string      `json:"cwd,omitempty"`
-	PID      int         `json:"pid,omitempty"`
-}
+func (execRunner) LookPath(bin string) (string, error) { return exec.LookPath(bin) }
 
 type server struct {
 	requestedBackend string
@@ -123,12 +68,18 @@ type server struct {
 }
 
 func newServer(backend string, run runner) *server {
-	return &server{
-		requestedBackend: strings.ToLower(strings.TrimSpace(backend)),
-		run:              run,
-		getenv:           os.Getenv,
-		goos:             runtime.GOOS,
+	return &server{requestedBackend: strings.ToLower(strings.TrimSpace(backend)), run: run, getenv: os.Getenv, goos: runtime.GOOS}
+}
+
+func (s *server) hasBin(bin string) bool { _, err := s.run.LookPath(bin); return err == nil }
+
+func (s *server) wtBinary() (string, bool) {
+	for _, bin := range []string{"wt", "wt.exe"} {
+		if s.hasBin(bin) {
+			return bin, true
+		}
 	}
+	return "", false
 }
 
 func (s *server) detectBackend() string {
@@ -136,31 +87,17 @@ func (s *server) detectBackend() string {
 	case "hyprland", "sway", "aerospace", "wt":
 		return s.requestedBackend
 	}
-	if s.getenv("HYPRLAND_INSTANCE_SIGNATURE") != "" {
-		if _, err := s.run.LookPath("hyprctl"); err == nil {
-			return "hyprland"
-		}
-	}
-	if s.getenv("SWAYSOCK") != "" {
-		if _, err := s.run.LookPath("swaymsg"); err == nil {
-			return "sway"
-		}
-	}
-	if s.getenv("I3SOCK") != "" {
-		if _, err := s.run.LookPath("i3-msg"); err == nil {
-			return "sway"
-		}
-	}
-	if s.goos == "darwin" {
-		if _, err := s.run.LookPath("aerospace"); err == nil {
-			return "aerospace"
-		}
-	}
-	if s.getenv("WT_SESSION") != "" || s.goos == "windows" {
-		if _, err := s.run.LookPath("wt"); err == nil {
-			return "wt"
-		}
-		if _, err := s.run.LookPath("wt.exe"); err == nil {
+	switch {
+	case s.getenv("HYPRLAND_INSTANCE_SIGNATURE") != "" && s.hasBin("hyprctl"):
+		return "hyprland"
+	case s.getenv("SWAYSOCK") != "" && s.hasBin("swaymsg"):
+		return "sway"
+	case s.getenv("I3SOCK") != "" && s.hasBin("i3-msg"):
+		return "sway"
+	case s.goos == "darwin" && s.hasBin("aerospace"):
+		return "aerospace"
+	case s.getenv("WT_SESSION") != "" || s.goos == "windows":
+		if _, ok := s.wtBinary(); ok {
 			return "wt"
 		}
 	}
@@ -168,14 +105,10 @@ func (s *server) detectBackend() string {
 }
 
 func (s *server) capabilities(backend string) []string {
-	switch backend {
-	case "hyprland", "sway", "aerospace":
-		return []string{"inventory", "focus", "open", "close"}
-	case "wt":
+	if backend == "wt" {
 		return []string{"open"}
-	default:
-		return []string{"inventory", "focus", "open", "close"}
 	}
+	return []string{"inventory", "focus", "open", "close"}
 }
 
 func (s *server) swayBinary() string {
@@ -185,130 +118,98 @@ func (s *server) swayBinary() string {
 	if s.getenv("I3SOCK") != "" {
 		return "i3-msg"
 	}
-	if _, err := s.run.LookPath("swaymsg"); err == nil {
+	if s.hasBin("swaymsg") {
 		return "swaymsg"
 	}
 	return "i3-msg"
 }
 
 func (s *server) serve(r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4<<20)
-	enc := json.NewEncoder(w)
-
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var req rpcRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			_ = enc.Encode(rpcResponse{
-				JSONRPC: "2.0",
-				Error:   &rpcError{Code: -32700, Message: "parse error"},
-			})
-			continue
-		}
-		resp := s.handle(context.Background(), req)
-		if err := enc.Encode(resp); err != nil {
-			return err
-		}
-	}
-	return scanner.Err()
+	return adapter.ServeStdio(context.Background(), r, w, s.dispatch)
 }
 
-func (s *server) handle(ctx context.Context, req rpcRequest) rpcResponse {
-	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
+func (s *server) handle(ctx context.Context, req adapter.RPCRequest) adapter.RPCResponse {
+	return adapter.HandleRPC(ctx, req, s.dispatch)
+}
+
+func (s *server) dispatch(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	backend := s.detectBackend()
-	var (
-		res any
-		err error
-	)
-	switch req.Method {
-	case "adapter/describe":
-		res = map[string]any{
-			"protocol_version": 1,
-			"name":             "desktop",
-			"version":          "0.1.0",
-			"kinds":            []string{"mux"},
-			"capabilities":     s.capabilities(backend),
-			"description":      "Desktop window manager / GUI terminal Layer-2 multiplexer adapter for AgentSwitch (Hyprland, Sway/i3, AeroSpace, Windows Terminal)",
-		}
-	case "adapter/probe":
-		res = s.probe(ctx, backend)
-	case "mux/inventory":
-		res, err = s.inventory(ctx, backend)
-	case "mux/focus":
-		res, err = s.focus(ctx, backend, req.Params)
-	case "mux/open":
-		res, err = s.open(ctx, backend, req.Params)
-	case "mux/close":
-		res, err = s.closeWindow(ctx, backend, req.Params)
+	switch method {
+	case adapter.MethodDescribe:
+		return map[string]any{
+			"protocol_version": adapter.ProtocolVersion, "name": "desktop", "version": "0.1.0",
+			"kinds": []string{adapter.KindMux}, "capabilities": s.capabilities(backend),
+			"description": "AgentSwitch Client adapter for desktop window managers and GUI terminals (Hyprland, Sway/i3, AeroSpace, Windows Terminal)",
+		}, nil
+	case adapter.MethodProbe:
+		return s.probe(ctx, backend), nil
+	case adapter.MethodMuxInventory:
+		return s.inventory(ctx, backend)
+	case adapter.MethodMuxFocus:
+		return s.focus(ctx, backend, params)
+	case adapter.MethodMuxOpen:
+		return s.open(ctx, backend, params)
+	case adapter.MethodMuxClose:
+		return s.closeWindow(ctx, backend, params)
 	default:
-		resp.Error = &rpcError{Code: -32601, Message: fmt.Sprintf("method %q not found", req.Method)}
-		return resp
+		return nil, adapter.MethodNotFoundError{Method: method}
 	}
-	if err != nil {
-		resp.Error = &rpcError{Code: -32000, Message: err.Error()}
-		return resp
-	}
-	resp.Result = res
-	return resp
 }
 
 func (s *server) probe(ctx context.Context, backend string) map[string]any {
+	probeCheck := func(product, bin string, checkArgs, verArgs []string) map[string]any {
+		if _, err := s.run.Run(ctx, bin, checkArgs...); err != nil {
+			return map[string]any{"available": false, "product": product, "reason": err.Error()}
+		}
+		res := map[string]any{"available": true, "product": product, "capabilities": s.capabilities(backend)}
+		if len(verArgs) > 0 {
+			ver, _ := s.run.Run(ctx, bin, verArgs...)
+			res["version"] = firstLine(ver)
+		}
+		return res
+	}
 	switch backend {
 	case "hyprland":
-		if _, err := s.run.Run(ctx, "hyprctl", "-j", "clients"); err != nil {
-			return map[string]any{"available": false, "product": "Hyprland", "reason": err.Error()}
-		}
-		ver, _ := s.run.Run(ctx, "hyprctl", "version")
-		return map[string]any{
-			"available":    true,
-			"product":      "Hyprland",
-			"version":      firstLine(ver),
-			"capabilities": s.capabilities("hyprland"),
-		}
+		return probeCheck("Hyprland", "hyprctl", []string{"-j", "clients"}, []string{"version"})
 	case "sway":
 		bin := s.swayBinary()
-		if _, err := s.run.Run(ctx, bin, "-t", "get_tree"); err != nil {
-			return map[string]any{"available": false, "product": bin, "reason": err.Error()}
-		}
-		return map[string]any{
-			"available":    true,
-			"product":      cmp.Or(bin, "sway"),
-			"capabilities": s.capabilities("sway"),
-		}
+		return probeCheck(cmp.Or(bin, "sway"), bin, []string{"-t", "get_tree"}, nil)
 	case "aerospace":
-		if _, err := s.run.Run(ctx, "aerospace", "list-windows", "--all", "--json"); err != nil {
-			return map[string]any{"available": false, "product": "AeroSpace", "reason": err.Error()}
-		}
-		ver, _ := s.run.Run(ctx, "aerospace", "--version")
-		return map[string]any{
-			"available":    true,
-			"product":      "AeroSpace",
-			"version":      firstLine(ver),
-			"capabilities": s.capabilities("aerospace"),
-		}
+		return probeCheck("AeroSpace", "aerospace", []string{"list-windows", "--all", "--json"}, []string{"--version"})
 	case "wt":
-		wtBin := "wt"
-		if _, err := s.run.LookPath("wt"); err != nil {
-			if _, err2 := s.run.LookPath("wt.exe"); err2 != nil {
-				return map[string]any{"available": false, "product": "Windows Terminal", "reason": "wt not found in PATH"}
-			}
-			wtBin = "wt.exe"
+		wtBin, ok := s.wtBinary()
+		if !ok {
+			return map[string]any{"available": false, "product": "Windows Terminal", "reason": "wt not found in PATH"}
 		}
-		return map[string]any{
-			"available":    true,
-			"product":      "Windows Terminal (" + wtBin + ")",
-			"capabilities": s.capabilities("wt"),
-		}
+		return map[string]any{"available": true, "product": "Windows Terminal (" + wtBin + ")", "capabilities": s.capabilities("wt")}
 	default:
-		return map[string]any{
-			"available": false,
-			"product":   "desktop",
-			"reason":    "no supported desktop WM detected (hyprland, sway/i3, aerospace, wt)",
-		}
+		return map[string]any{"available": false, "product": "desktop", "reason": "no supported desktop WM detected (hyprland, sway/i3, aerospace, wt)"}
+	}
+}
+
+type desktopInventory struct {
+	scope, instance string
+	origin          adapter.MuxLocation
+	originPane      string
+	locations       []adapter.MuxLocation
+	panes           []adapter.MuxPane
+}
+
+func (inv *desktopInventory) add(wsID, wsName, winID, title, cmd string, pid int, focused bool) {
+	loc := adapter.MuxLocation{Instance: inv.instance, SessionID: wsID, Session: wsName, WindowID: winID, Window: title}
+	inv.locations = append(inv.locations, loc)
+	if focused {
+		inv.origin, inv.originPane = loc, winID
+	}
+	inv.panes = append(inv.panes, adapter.MuxPane{
+		Location: loc, ID: winID, Window: winID, Locator: wsName + "/" + winID, Cmd: cmd, PID: pid,
+	})
+}
+
+func (inv *desktopInventory) build() map[string]any {
+	return map[string]any{
+		"scope": inv.scope, "complete": true, "origin": inv.origin, "origin_pane": inv.originPane,
+		"locations": inv.locations, "panes": inv.panes, "parent_name": "workspace", "child_name": "window",
 	}
 }
 
@@ -327,34 +228,27 @@ func (s *server) inventory(ctx context.Context, backend string) (map[string]any,
 	}
 }
 
-type hyprClient struct {
-	Address        string `json:"address"`
-	PID            int    `json:"pid"`
-	Class          string `json:"class"`
-	Title          string `json:"title"`
-	FocusHistoryID int    `json:"focusHistoryID"`
-	Workspace      struct {
-		ID   int    `json:"id"`
-		Name string `json:"name"`
-	} `json:"workspace"`
-}
-
 func (s *server) hyprlandInventory(ctx context.Context) (map[string]any, error) {
 	out, err := s.run.Run(ctx, "hyprctl", "-j", "clients")
 	if err != nil {
 		return nil, err
 	}
-	var clients []hyprClient
+	var clients []struct {
+		Address        string `json:"address"`
+		PID            int    `json:"pid"`
+		Class          string `json:"class"`
+		Title          string `json:"title"`
+		FocusHistoryID int    `json:"focusHistoryID"`
+		Workspace      struct {
+			ID   int    `json:"id"`
+			Name string `json:"name"`
+		} `json:"workspace"`
+	}
 	if err := json.Unmarshal([]byte(out), &clients); err != nil {
 		return nil, fmt.Errorf("parse hyprctl clients: %w", err)
 	}
 	inst := cmp.Or(s.getenv("HYPRLAND_INSTANCE_SIGNATURE"), "local")
-	var (
-		origin     muxLocation
-		originPane string
-		locations  []muxLocation
-		panes      []muxPane
-	)
+	inv := desktopInventory{scope: "desktop:hyprland:" + inst, instance: "hyprland:" + inst}
 	for _, c := range clients {
 		if c.Address == "" {
 			continue
@@ -362,37 +256,9 @@ func (s *server) hyprlandInventory(ctx context.Context) (map[string]any, error) 
 		wsID := strconv.Itoa(c.Workspace.ID)
 		wsName := cmp.Or(strings.TrimSpace(c.Workspace.Name), "ws-"+wsID)
 		title := cmp.Or(strings.TrimSpace(c.Title), strings.TrimSpace(c.Class), c.Address)
-		loc := muxLocation{
-			Instance:  "hyprland:" + inst,
-			SessionID: wsID,
-			Session:   wsName,
-			WindowID:  c.Address,
-			Window:    title,
-		}
-		locations = append(locations, loc)
-		if c.FocusHistoryID == 0 && originPane == "" {
-			origin = loc
-			originPane = c.Address
-		}
-		panes = append(panes, muxPane{
-			Location: loc,
-			ID:       c.Address,
-			Window:   c.Address,
-			Locator:  wsName + "/" + c.Address,
-			Cmd:      strings.TrimSpace(c.Class),
-			PID:      c.PID,
-		})
+		inv.add(wsID, wsName, c.Address, title, strings.TrimSpace(c.Class), c.PID, c.FocusHistoryID == 0 && inv.originPane == "")
 	}
-	return map[string]any{
-		"scope":       "desktop:hyprland:" + inst,
-		"complete":    true,
-		"origin":      origin,
-		"origin_pane": originPane,
-		"locations":   locations,
-		"panes":       panes,
-		"parent_name": "workspace",
-		"child_name":  "window",
-	}, nil
+	return inv.build(), nil
 }
 
 type swayNode struct {
@@ -420,12 +286,7 @@ func (s *server) swayInventory(ctx context.Context) (map[string]any, error) {
 		return nil, fmt.Errorf("parse %s get_tree: %w", bin, err)
 	}
 	inst := cmp.Or(s.getenv("SWAYSOCK"), s.getenv("I3SOCK"), "local")
-	var (
-		origin     muxLocation
-		originPane string
-		locations  []muxLocation
-		panes      []muxPane
-	)
+	inv := desktopInventory{scope: "desktop:sway:" + inst, instance: "sway:" + inst}
 	var walk func(node swayNode, wsID, wsName string)
 	walk = func(node swayNode, wsID, wsName string) {
 		if node.Type == "workspace" {
@@ -438,27 +299,7 @@ func (s *server) swayInventory(ctx context.Context) (map[string]any, error) {
 		if isLeaf && wsID != "" {
 			conID := strconv.FormatInt(node.ID, 10)
 			cmd := cmp.Or(strings.TrimSpace(node.AppID), strings.TrimSpace(node.WindowProperties.Class))
-			title := cmp.Or(strings.TrimSpace(node.Name), cmd, conID)
-			loc := muxLocation{
-				Instance:  "sway:" + inst,
-				SessionID: wsID,
-				Session:   wsName,
-				WindowID:  conID,
-				Window:    title,
-			}
-			locations = append(locations, loc)
-			if node.Focused {
-				origin = loc
-				originPane = conID
-			}
-			panes = append(panes, muxPane{
-				Location: loc,
-				ID:       conID,
-				Window:   conID,
-				Locator:  wsName + "/" + conID,
-				Cmd:      cmd,
-				PID:      node.PID,
-			})
+			inv.add(wsID, wsName, conID, cmp.Or(strings.TrimSpace(node.Name), cmd, conID), cmd, node.PID, node.Focused)
 			return
 		}
 		for _, child := range node.Nodes {
@@ -469,27 +310,17 @@ func (s *server) swayInventory(ctx context.Context) (map[string]any, error) {
 		}
 	}
 	walk(root, "", "")
-	return map[string]any{
-		"scope":       "desktop:sway:" + inst,
-		"complete":    true,
-		"origin":      origin,
-		"origin_pane": originPane,
-		"locations":   locations,
-		"panes":       panes,
-		"parent_name": "workspace",
-		"child_name":  "window",
-	}, nil
-}
-
-type aeroWindow struct {
-	WindowID    int    `json:"window-id"`
-	Workspace   string `json:"workspace"`
-	AppName     string `json:"app-name"`
-	WindowTitle string `json:"window-title"`
-	AppPID      int    `json:"app-pid"`
+	return inv.build(), nil
 }
 
 func (s *server) aerospaceInventory(ctx context.Context) (map[string]any, error) {
+	type aeroWindow struct {
+		WindowID    int    `json:"window-id"`
+		Workspace   string `json:"workspace"`
+		AppName     string `json:"app-name"`
+		WindowTitle string `json:"window-title"`
+		AppPID      int    `json:"app-pid"`
+	}
 	out, err := s.run.Run(ctx, "aerospace", "list-windows", "--all", "--json", "--format", "%{window-id}%{workspace}%{app-name}%{window-title}%{app-pid}")
 	if err != nil {
 		return nil, err
@@ -505,54 +336,49 @@ func (s *server) aerospaceInventory(ctx context.Context) (map[string]any, error)
 			focusedID = strconv.Itoa(foc[0].WindowID)
 		}
 	}
-	var (
-		origin     muxLocation
-		originPane string
-		locations  []muxLocation
-		panes      []muxPane
-	)
+	inv := desktopInventory{scope: "desktop:aerospace:local", instance: "aerospace:local"}
 	for _, w := range wins {
 		winID := strconv.Itoa(w.WindowID)
 		ws := cmp.Or(strings.TrimSpace(w.Workspace), "default")
 		title := cmp.Or(strings.TrimSpace(w.WindowTitle), strings.TrimSpace(w.AppName), winID)
-		loc := muxLocation{
-			Instance:  "aerospace:local",
-			SessionID: ws,
-			Session:   ws,
-			WindowID:  winID,
-			Window:    title,
-		}
-		locations = append(locations, loc)
-		if focusedID != "" && winID == focusedID {
-			origin = loc
-			originPane = winID
-		}
-		panes = append(panes, muxPane{
-			Location: loc,
-			ID:       winID,
-			Window:   winID,
-			Locator:  ws + "/" + winID,
-			Cmd:      strings.TrimSpace(w.AppName),
-			PID:      w.AppPID,
-		})
+		inv.add(ws, ws, winID, title, strings.TrimSpace(w.AppName), w.AppPID, focusedID != "" && winID == focusedID)
 	}
-	return map[string]any{
-		"scope":       "desktop:aerospace:local",
-		"complete":    true,
-		"origin":      origin,
-		"origin_pane": originPane,
-		"locations":   locations,
-		"panes":       panes,
-		"parent_name": "workspace",
-		"child_name":  "window",
-	}, nil
+	return inv.build(), nil
+}
+
+func (s *server) windowAction(ctx context.Context, backend, target string, closeWin bool) error {
+	switch backend {
+	case "hyprland":
+		op := "focuswindow"
+		if closeWin {
+			op = "closewindow"
+		}
+		_, err := s.run.Run(ctx, "hyprctl", "dispatch", op, "address:"+target)
+		return err
+	case "sway":
+		op := "focus"
+		if closeWin {
+			op = "kill"
+		}
+		_, err := s.run.Run(ctx, s.swayBinary(), fmt.Sprintf("[con_id=%s] %s", target, op))
+		return err
+	case "aerospace":
+		op := "focus"
+		if closeWin {
+			op = "close"
+		}
+		_, err := s.run.Run(ctx, "aerospace", op, "--window-id", target)
+		return err
+	default:
+		if closeWin {
+			return fmt.Errorf("desktop backend %q does not support closing windows", backend)
+		}
+		return fmt.Errorf("desktop backend %q does not support focusing windows", backend)
+	}
 }
 
 func (s *server) focus(ctx context.Context, backend string, raw json.RawMessage) (map[string]any, error) {
-	var req struct {
-		Target   string      `json:"target"`
-		Location muxLocation `json:"location"`
-	}
+	var req adapter.MuxFocusRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
@@ -560,31 +386,14 @@ func (s *server) focus(ctx context.Context, backend string, raw json.RawMessage)
 	if target == "" {
 		return nil, errors.New("desktop focus: window target or location.window_id required")
 	}
-	switch backend {
-	case "hyprland":
-		if _, err := s.run.Run(ctx, "hyprctl", "dispatch", "focuswindow", "address:"+target); err != nil {
-			return nil, err
-		}
-		return map[string]any{"pane_id": target}, nil
-	case "sway":
-		if _, err := s.run.Run(ctx, s.swayBinary(), fmt.Sprintf("[con_id=%s] focus", target)); err != nil {
-			return nil, err
-		}
-		return map[string]any{"pane_id": target}, nil
-	case "aerospace":
-		if _, err := s.run.Run(ctx, "aerospace", "focus", "--window-id", target); err != nil {
-			return nil, err
-		}
-		return map[string]any{"pane_id": target}, nil
-	default:
-		return nil, fmt.Errorf("desktop backend %q does not support focusing windows", backend)
+	if err := s.windowAction(ctx, backend, target, false); err != nil {
+		return nil, err
 	}
+	return map[string]any{"pane_id": target}, nil
 }
 
 func (s *server) closeWindow(ctx context.Context, backend string, raw json.RawMessage) (map[string]any, error) {
-	var req struct {
-		Target string `json:"target"`
-	}
+	var req adapter.MuxCloseRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
@@ -592,34 +401,21 @@ func (s *server) closeWindow(ctx context.Context, backend string, raw json.RawMe
 	if target == "" {
 		return nil, errors.New("desktop close: window target required")
 	}
-	switch backend {
-	case "hyprland":
-		if _, err := s.run.Run(ctx, "hyprctl", "dispatch", "closewindow", "address:"+target); err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true}, nil
-	case "sway":
-		if _, err := s.run.Run(ctx, s.swayBinary(), fmt.Sprintf("[con_id=%s] kill", target)); err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true}, nil
-	case "aerospace":
-		if _, err := s.run.Run(ctx, "aerospace", "close", "--window-id", target); err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true}, nil
-	default:
-		return nil, fmt.Errorf("desktop backend %q does not support closing windows", backend)
+	if err := s.windowAction(ctx, backend, target, true); err != nil {
+		return nil, err
 	}
+	return map[string]any{"ok": true}, nil
+}
+
+func cdShellCmd(dir, cmd string) string {
+	if dir != "" {
+		return fmt.Sprintf("cd %s && %s", shellQuote(dir), cmd)
+	}
+	return cmd
 }
 
 func (s *server) open(ctx context.Context, backend string, raw json.RawMessage) (map[string]any, error) {
-	var req struct {
-		Dir     string `json:"dir"`
-		Title   string `json:"title"`
-		Command string `json:"command"`
-		Target  string `json:"target"`
-	}
+	var req adapter.MuxOpenRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
@@ -629,10 +425,11 @@ func (s *server) open(ctx context.Context, backend string, raw json.RawMessage) 
 	if strings.TrimSpace(req.Target) != "" {
 		return nil, fmt.Errorf("desktop backend %q does not support targeting %q", backend, req.Target)
 	}
+	var err error
 	switch backend {
 	case "wt":
-		wtBin := "wt"
-		if _, err := s.run.LookPath("wt"); err != nil {
+		wtBin, ok := s.wtBinary()
+		if !ok {
 			wtBin = "wt.exe"
 		}
 		args := []string{"-w", "0", "new-tab"}
@@ -642,88 +439,53 @@ func (s *server) open(ctx context.Context, backend string, raw json.RawMessage) 
 		if req.Title != "" {
 			args = append(args, "--title", req.Title)
 		}
-		args = append(args, "cmd", "/C", req.Command)
-		if _, err := s.run.Run(ctx, wtBin, args...); err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true}, nil
+		_, err = s.run.Run(ctx, wtBin, append(args, "cmd", "/C", req.Command)...)
 	case "hyprland":
-		termCmd := s.linuxTerminalCommand(req.Dir, req.Command)
-		if _, err := s.run.Run(ctx, "hyprctl", "dispatch", "exec", termCmd); err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true}, nil
+		_, err = s.run.Run(ctx, "hyprctl", "dispatch", "exec", s.linuxTerminalCommand(req.Dir, req.Command))
 	case "sway":
-		termCmd := s.linuxTerminalCommand(req.Dir, req.Command)
-		if _, err := s.run.Run(ctx, s.swayBinary(), "exec", termCmd); err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true}, nil
+		_, err = s.run.Run(ctx, s.swayBinary(), "exec", s.linuxTerminalCommand(req.Dir, req.Command))
 	case "aerospace":
-		shellCmd := req.Command
-		if req.Dir != "" {
-			shellCmd = fmt.Sprintf("cd %s && %s", shellQuote(req.Dir), req.Command)
+		shellCmd := cdShellCmd(req.Dir, req.Command)
+		termBin := cmp.Or(strings.TrimSpace(s.getenv("AX_DESKTOP_TERMINAL")), "ghostty")
+		if s.hasBin(termBin) {
+			_, err = s.run.Run(ctx, termBin, "-e", "/bin/sh", "-c", shellCmd)
+		} else {
+			_, err = s.run.Run(ctx, "open", "-a", "Terminal", "--args", "/bin/sh", "-c", shellCmd)
 		}
-		termBin := strings.TrimSpace(s.getenv("AX_DESKTOP_TERMINAL"))
-		if termBin == "" {
-			termBin = "ghostty"
-		}
-		if _, err := s.run.LookPath(termBin); err == nil {
-			if _, err := s.run.Run(ctx, termBin, "-e", "/bin/sh", "-c", shellCmd); err != nil {
-				return nil, err
-			}
-			return map[string]any{"ok": true}, nil
-		}
-		if _, err := s.run.Run(ctx, "open", "-a", "Terminal", "--args", "/bin/sh", "-c", shellCmd); err != nil {
-			return nil, err
-		}
-		return map[string]any{"ok": true}, nil
 	default:
 		return nil, fmt.Errorf("desktop backend %q cannot open terminal windows", backend)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
 }
 
 func (s *server) linuxTerminalCommand(dir, cmd string) string {
-	shellCmd := cmd
-	if dir != "" {
-		shellCmd = fmt.Sprintf("cd %s && %s", shellQuote(dir), cmd)
-	}
-	term := strings.TrimSpace(s.getenv("AX_DESKTOP_TERMINAL"))
-	if term == "" {
-		term = strings.TrimSpace(s.getenv("TERMINAL"))
-	}
+	term := cmp.Or(strings.TrimSpace(s.getenv("AX_DESKTOP_TERMINAL")), strings.TrimSpace(s.getenv("TERMINAL")))
 	if term == "" {
 		for _, candidate := range []string{"ghostty", "kitty", "alacritty", "wezterm", "foot"} {
-			if _, err := s.run.LookPath(candidate); err == nil {
+			if s.hasBin(candidate) {
 				term = candidate
 				break
 			}
 		}
 	}
-	if term == "" {
-		term = "x-terminal-emulator"
-	}
-	return fmt.Sprintf("%s -e /bin/sh -c %s", shellQuote(term), shellQuote(shellCmd))
+	return fmt.Sprintf("%s -e /bin/sh -c %s", shellQuote(cmp.Or(term, "x-terminal-emulator")), shellQuote(cdShellCmd(dir, cmd)))
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func firstLine(s string) string {
-	s = strings.TrimSpace(s)
-	if line, _, ok := strings.Cut(s, "\n"); ok {
-		return strings.TrimSpace(line)
-	}
-	return s
+	line, _, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	return strings.TrimSpace(line)
 }
 
 func main() {
 	backend := flag.String("backend", cmp.Or(os.Getenv("AX_DESKTOP_BACKEND"), "auto"), "desktop WM backend: auto, hyprland, sway, aerospace, or wt")
 	flag.Parse()
 
-	srv := newServer(*backend, execRunner{})
-	if err := srv.serve(os.Stdin, os.Stdout); err != nil {
+	if err := newServer(*backend, execRunner{}).serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "ax-mux-desktop:", err)
 		os.Exit(1)
 	}

@@ -1,12 +1,17 @@
 package mux
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentswitch-org/ax/internal/broker"
+	"github.com/agentswitch-org/ax/internal/testcmd"
 )
 
 func TestDesktopAgentIdentity(t *testing.T) {
@@ -64,12 +69,55 @@ func TestDesktopPlacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The mux test binary runs both the foreground viewer (TestMain) and
+	// the isolated echo harness (TestHerdrHarnessProcess) under supervision.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(exe)
 	cfg := filepath.Join(t.TempDir(), "ax.toml")
-	if err = os.WriteFile(cfg, []byte("mux_close_on_exit=true\noffline=true\n"), 0600); err != nil {
+	settings := fmt.Sprintf("mux_close_on_exit=true\noffline=true\nauto_stores=false\n[[harness]]\nname=%q\n", name)
+	if err = os.WriteFile(cfg, []byte(settings), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AX_CONFIG", cfg)
-	spec := AgentPlacement{Agent: id, Title: "source", Dir: root, Command: "exec /bin/cat"}
+	// A label matching the requested Session must not authorize a non-agent.
+	nonAgent := id + "-cat"
+	cat, err := d.PlaceAgent(space, AgentPlacement{Agent: nonAgent, Title: "non-agent", Dir: root, Command: "exec /bin/cat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Send(nonAgent, "must not reach cat", true); err == nil || !strings.Contains(err.Error(), `running "cat", not the expected harness`) {
+		t.Fatalf("non-agent ownership guard: %v", err)
+	}
+	if err := d.changeLocation(cat, "close", "", Location{}); err != nil {
+		t.Fatal(err)
+	}
+
+	testcmd.OwnSupervisors(t)
+	info, err := broker.Start(t.Context(), broker.Spec{
+		ID: id, Harness: name, Format: "fixture", Dir: root, Env: os.Environ(),
+		Argv: []string{exe, "-test.run=^TestHerdrHarnessProcess$", "fixture", "--resume", id},
+		Cols: 100, Rows: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = broker.Stop(context.Background(), id, info.RunID) })
+	viewer := "exec " + quoteShellArgv([]string{"/usr/bin/env", "XDG_STATE_HOME=" + os.Getenv("XDG_STATE_HOME"), exe, "__ax_view", id, info.RunID})
+	spec := AgentPlacement{Agent: id, Title: "source", Dir: root, Command: viewer}
+	verifyViewer := func(p Pane) {
+		t.Helper()
+		inv, err := d.Inventory()
+		fresh, ok := broker.Lookup(id)
+		got := inv.LiveSessions[id]
+		if err != nil || !ok || fresh.RunID != info.RunID || fresh.PID != info.PID ||
+			len(fresh.Clients) != 1 || fresh.Clients[0] != p.PID || p.PID == info.PID ||
+			!got.Managed || !got.SessionVerified || got.ID != p.ID || got.PID != p.PID || got.Location != p.Location {
+			t.Fatalf("wrong Desktop viewer: %+v; owner=%+v, err=%v", got, fresh, err)
+		}
+	}
 	src, err := d.PlaceAgent(space, spec)
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +126,7 @@ func TestDesktopPlacement(t *testing.T) {
 	if err != nil || p.Location != src || p.PID <= 0 {
 		t.Fatalf("cold placement: %+v, %v", p, err)
 	}
+	verifyViewer(p)
 	again, err := d.PlaceAgent(space, AgentPlacement{Agent: id, Pane: p.ID, Title: "source"})
 	if err != nil || again != src {
 		t.Fatalf("single terminal changed Target: %v -> %v %v", src, again, err)
@@ -101,6 +150,7 @@ func TestDesktopPlacement(t *testing.T) {
 	if err != nil || target != dest || moved.Location != dest || moved.PID != p.PID || moved.ID != p.ID {
 		t.Fatalf("live move changed identity or destination: %+v / %+v, %v", p, moved, err)
 	}
+	verifyViewer(moved)
 	if err = d.Send(id, "must remain unsent", false); err == nil {
 		t.Fatal("unsupported draft send succeeded")
 	}
@@ -120,11 +170,15 @@ func TestDesktopPlacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, exists := s.Windows[dest.Key()]; !exists {
+		fresh, ok := broker.Lookup(id)
+		if !ok || fresh.RunID != info.RunID || fresh.PID != info.PID {
+			t.Fatal("closing the Desktop Target stopped or replaced its harness")
+		}
+		if _, exists := s.Windows[dest.Key()]; !exists && len(fresh.Clients) == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("tab stayed open")
+			t.Fatal("tab stayed open or viewer did not detach")
 		}
 		time.Sleep(60 * time.Millisecond)
 	}
@@ -136,6 +190,7 @@ func TestDesktopPlacement(t *testing.T) {
 	if err != nil || restored.ID == p.ID || restored.Location != dest {
 		t.Fatalf("wrong restored terminal: %+v, %v", restored, err)
 	}
+	verifyViewer(restored)
 	var status struct{ Space, Tab string }
 	if err = desktopApp(&status, "status"); err != nil || status.Space != space.SessionID || status.Tab != restored.Window {
 		t.Fatalf("wrong Desktop focus: %+v, %v", status, err)

@@ -12,7 +12,7 @@ type ExternalIndexer func(cfg config.Config, adapterName string, h config.Harnes
 
 // ExternalTurnReader fetches recent conversation turns from an external harness
 // adapter plugin for previews and transcript inspection.
-type ExternalTurnReader func(adapterName, id, file string, limit int, includeTools bool) ([]Turn, bool)
+type ExternalTurnReader func(cfg config.Config, adapterName, id, file string, limit int, includeTools bool) ([]Turn, bool)
 
 var (
 	extHooksMu         sync.RWMutex
@@ -38,12 +38,12 @@ func indexExternalHarness(cfg config.Config, adapterName string, h config.Harnes
 	return fn(cfg, adapterName, h)
 }
 
-func readExternalTurns(adapterName, id, file string, limit int, includeTools bool) ([]Turn, bool) {
+func readExternalTurns(cfg config.Config, adapterName, id, file string, limit int, includeTools bool) ([]Turn, bool) {
 	extHooksMu.RLock()
 	fn := externalTurnReader
 	extHooksMu.RUnlock()
 	if fn == nil {
 		return nil, false
 	}
-	return fn(adapterName, id, file, limit, includeTools)
+	return fn(cfg, adapterName, id, file, limit, includeTools)
 }

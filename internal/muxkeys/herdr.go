@@ -23,15 +23,7 @@ func herdrPathErr() (string, error) {
 	if path := os.Getenv("HERDR_CONFIG_PATH"); path != "" {
 		return path, nil
 	}
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		base = filepath.Join(home, ".config")
-	}
-	return filepath.Join(base, "herdr", "config.toml"), nil
+	return xdgConfigPath("herdr", "config.toml")
 }
 
 func herdrPath() string {
@@ -112,37 +104,31 @@ func herdrBinding(prefix string, b Binding, exe string) (key, field string, comm
 
 const promptTabName = "ui/prompt_new_tab_name"
 
-func isAXHerdrCommand(item map[string]any, verb string) bool {
+func herdrCommandArgv(item map[string]any) []string {
 	cmd, ok := item["command"].(string)
 	if !ok {
-		return false
+		return nil
 	}
 	cmds, err := shell.Commands(cmd)
 	if err != nil || len(cmds) == 0 {
-		return false
+		return nil
 	}
 	argv := cmds[len(cmds)-1]
 	if len(argv) < 2 || !isAXBinary(argv[0]) {
-		return false
+		return nil
 	}
+	return argv
+}
+
+func isAXHerdrCommand(item map[string]any, verb string) bool {
+	argv := herdrCommandArgv(item)
 	want := strings.Fields(verb)
-	if len(argv)-1 < len(want) {
-		return false
-	}
-	return slices.Equal(argv[1:1+len(want)], want)
+	return len(argv)-1 >= len(want) && slices.Equal(argv[1:1+len(want)], want)
 }
 
 func herdrCommandVerb(item map[string]any) string {
-	cmd, ok := item["command"].(string)
-	if !ok {
-		return ""
-	}
-	cmds, err := shell.Commands(cmd)
-	if err != nil || len(cmds) == 0 {
-		return ""
-	}
-	argv := cmds[len(cmds)-1]
-	if len(argv) < 2 || !isAXBinary(argv[0]) {
+	argv := herdrCommandArgv(item)
+	if len(argv) < 2 {
 		return ""
 	}
 	if argv[1] == "pick" || argv[1] == "new" {
@@ -460,23 +446,16 @@ func ApplyHerdr(h History, launcherOnly bool) error {
 		return err
 	}
 	validate := func(next []byte) error {
-		f, err := os.CreateTemp(filepath.Dir(path), ".ax-check-*.toml")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		_, writeErr := f.Write(next)
-		if err := errors.Join(writeErr, f.Close()); err != nil {
-			return err
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		check := exec.CommandContext(ctx, "herdr", "config", "check")
-		check.Env = shell.MergeEnv(os.Environ(), []string{"HERDR_CONFIG_PATH=" + f.Name()})
-		if out, err := check.CombinedOutput(); err != nil {
-			return fmt.Errorf("Herdr config check: %w: %s", err, out)
-		}
-		return nil
+		return validateWithTempFile(filepath.Dir(path), ".ax-check-*.toml", next, func(tmp string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			check := exec.CommandContext(ctx, "herdr", "config", "check")
+			check.Env = shell.MergeEnv(os.Environ(), []string{"HERDR_CONFIG_PATH=" + tmp})
+			if out, err := check.CombinedOutput(); err != nil {
+				return fmt.Errorf("Herdr config check: %w: %s", err, out)
+			}
+			return nil
+		})
 	}
 	var activate func() error
 	if mux.DetectedName() == "herdr" {
@@ -533,20 +512,19 @@ func parseHerdrConfig(raw []byte) (History, error) {
 			}
 		}
 	}
-	var bindings []Binding
-	seen := map[[2]string]bool{}
-	add := func(table, key, action string) {
-		k := [2]string{table, key}
-		if seen[k] || action == "" {
+	col := bindingCollector{source: "herdr"}
+	addHerdrChord := func(raw, action string) {
+		prefixed, c, ok := ParseHerdrChord(raw)
+		if !ok {
 			return
 		}
-		seen[k] = true
-		bindings = append(bindings, Binding{
-			Table:     table,
-			Key:       key,
-			Action:    action,
-			Signature: digest("herdr:" + table + ":" + key + ":" + action),
-		})
+		if tk, ok := FormatTmuxChord(c); ok {
+			table := "root"
+			if prefixed {
+				table = "prefix"
+			}
+			col.add(table, tk, action, false)
+		}
 	}
 	for _, field := range slices.Sorted(maps.Keys(cfg.Keys)) {
 		if field == "prefix" || field == "command" {
@@ -557,7 +535,7 @@ func parseHerdrConfig(raw []byte) (History, error) {
 			for _, s := range ss {
 				if strings.EqualFold(strings.TrimSpace(s), "prefix+1..9") {
 					for d := '1'; d <= '9'; d++ {
-						add("prefix", string(d), "select-window -t :="+string(d))
+						col.add("prefix", string(d), "select-window -t :="+string(d), false)
 					}
 				}
 			}
@@ -572,45 +550,20 @@ func parseHerdrConfig(raw []byte) (History, error) {
 			continue
 		}
 		for _, s := range ss {
-			prefixed, c, ok := ParseHerdrChord(s)
-			if !ok {
-				continue
-			}
-			tk, ok := FormatTmuxChord(c)
-			if !ok {
-				continue
-			}
-			table := "root"
-			if prefixed {
-				table = "prefix"
-			}
-			add(table, tk, canonical)
+			addHerdrChord(s, canonical)
 		}
 	}
 	if cmds, err := herdrCommands(cfg.Keys["command"]); err == nil {
 		for _, item := range cmds {
 			keyStr, _ := item["key"].(string)
 			action := herdrCommandVerb(item)
-			if keyStr == "" || action == "" {
-				continue
+			if keyStr != "" && action != "" {
+				addHerdrChord(keyStr, action)
 			}
-			prefixed, c, ok := ParseHerdrChord(keyStr)
-			if !ok {
-				continue
-			}
-			tk, ok := FormatTmuxChord(c)
-			if !ok {
-				continue
-			}
-			table := "root"
-			if prefixed {
-				table = "prefix"
-			}
-			add(table, tk, action)
 		}
 	}
-	h.Configured = len(bindings)
-	h.ConfiguredBindings = bindings
-	h.ID = digest("herdr:" + h.Prefix + ":" + strconv.Itoa(len(bindings)))
+	h.Configured = len(col.bindings)
+	h.ConfiguredBindings = col.bindings
+	h.ID = digest("herdr:" + h.Prefix + ":" + strconv.Itoa(len(col.bindings)))
 	return h, nil
 }

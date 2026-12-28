@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"debug/buildinfo"
 	"encoding/json"
 	"errors"
@@ -193,7 +194,58 @@ func apply(ctx context.Context, req transfer, data []byte) (string, error) {
 	return applyPlatform(ctx, path, Current, smoke, req, data)
 }
 
+type replacePlatformOptions struct {
+	stagePattern string
+	chmodStage   bool
+	swap         func(stageName, path string) error
+}
+
+func sameExecutableFile(path string, orig os.FileInfo) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && os.SameFile(orig, fi) && fi.Size() == orig.Size() && fi.ModTime().Equal(orig.ModTime())
+}
+
+func uniqueSiblingPath(path, tag string) (string, error) {
+	for range 8 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", err
+		}
+		cand := fmt.Sprintf("%s.%s-%d-%x", path, tag, os.Getpid(), rnd)
+		if _, err := os.Lstat(cand); errors.Is(err, os.ErrNotExist) {
+			return cand, nil
+		}
+	}
+	return "", errors.New("could not allocate unique displacement path")
+}
+
+func swapExecutableRenameAside(stageName, path string) error {
+	// Windows cannot overwrite a running executable directly, but allows
+	// renaming it aside within the same directory before placing the new one.
+	// Use a unique sibling path so an unrelated user file such as path+".old"
+	// is never removed or overwritten.
+	displaced, err := uniqueSiblingPath(path, "ax-displaced")
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(path, displaced); err != nil {
+		return err
+	}
+	if err := os.Rename(stageName, path); err != nil {
+		if restoreErr := os.Rename(displaced, path); restoreErr != nil {
+			return fmt.Errorf("replace executable: %w (rollback failed: %v)", err, restoreErr)
+		}
+		return err
+	}
+	_ = os.Remove(displaced)
+	return nil
+}
+
 func replace(ctx context.Context, path string, current func() Info, verify func(context.Context, string, string) error, req transfer, data []byte) (string, error) {
+	return replaceWith(ctx, path, current, verify, req, data, defaultReplaceOptions())
+}
+
+func replaceWith(ctx context.Context, path string, current func() Info, verify func(context.Context, string, string) error, req transfer, data []byte, opts replacePlatformOptions) (string, error) {
 	if !req.From.supported() || req.From != current() {
 		return "", errors.New("installation changed or is not self-managed; check the version again")
 	}
@@ -210,11 +262,16 @@ func replace(ctx context.Context, path string, current func() Info, verify func(
 		return "", errors.New("installation changed before update")
 	}
 	prev := path + ".previous"
-	stage, err := os.CreateTemp(filepath.Dir(path), ".ax-stage-*")
+	pattern := opts.stagePattern
+	if pattern == "" {
+		pattern = ".ax-stage-*"
+	}
+	stage, err := os.CreateTemp(filepath.Dir(path), pattern)
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(stage.Name())
+	stageName := stage.Name()
+	defer os.Remove(stageName)
 	defer stage.Close()
 	if req.Rollback {
 		var b backup
@@ -222,12 +279,12 @@ func replace(ctx context.Context, path string, current func() Info, verify func(
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxBinary || axdir.ReadJSON(prev+".json", &b) != nil || !stable(b.Version) || b.ReplacedBy != req.From.Version {
 			return "", errors.New("no matching previous installation")
 		}
-		data, err := os.ReadFile(prev)
-		if err != nil || hash(data) != b.Digest {
+		prevData, err := os.ReadFile(prev)
+		if err != nil || hash(prevData) != b.Digest {
 			return "", errors.New("previous binary checksum mismatch")
 		}
 		req.To = b.Version
-		if _, err := stage.Write(data); err != nil {
+		if _, err := stage.Write(prevData); err != nil {
 			return "", err
 		}
 	} else {
@@ -241,10 +298,14 @@ func replace(ctx context.Context, path string, current func() Info, verify func(
 			return "", err
 		}
 	}
-	if err := errors.Join(stage.Chmod(orig.Mode().Perm()), stage.Sync(), stage.Close()); err != nil {
+	var chmodErr error
+	if opts.chmodStage {
+		chmodErr = stage.Chmod(orig.Mode().Perm())
+	}
+	if err := errors.Join(chmodErr, stage.Sync(), stage.Close()); err != nil {
 		return "", err
 	}
-	if err := verify(ctx, stage.Name(), req.To); err != nil {
+	if err := verify(ctx, stageName, req.To); err != nil {
 		return "", err
 	}
 	if err := verify(ctx, path, req.From.Version); err != nil {
@@ -267,14 +328,17 @@ func replace(ctx context.Context, path string, current func() Info, verify func(
 	} else if err := axdir.WriteJSON(holdPathFor(path), req.From.Version); err != nil {
 		return "", err
 	}
-	fi, err := os.Lstat(path)
-	if err != nil || !os.SameFile(orig, fi) || fi.Size() != orig.Size() || !fi.ModTime().Equal(orig.ModTime()) {
+	if !sameExecutableFile(path, orig) {
 		return "", errors.New("executable changed during update")
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := os.Rename(stage.Name(), path); err != nil {
+	swap := opts.swap
+	if swap == nil {
+		swap = os.Rename
+	}
+	if err := swap(stageName, path); err != nil {
 		return "", err
 	}
 	return req.To, nil

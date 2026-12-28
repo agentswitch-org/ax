@@ -1,8 +1,11 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -12,6 +15,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
 )
@@ -27,6 +31,7 @@ func TestOMPNewAndNativeLaunch(t *testing.T) {
 	args := []string{"--model", "local/example", "two words"}
 	check := func() {
 		t.Helper()
+		plan.Argv = plannedArgv(t, plan, true)
 		if uuid.Validate(id) != nil || !slices.Equal(plan.Argv, append([]string{"omp", "--session-id", id}, args...)) {
 			t.Fatalf("launch %s: %+v", id, plan)
 		}
@@ -161,12 +166,6 @@ func TestOMPRouteRefresh(t *testing.T) {
 	}
 }
 
-type ompKillMux struct{ killMux }
-
-func (m *ompKillMux) Inventory() (mux.Inventory, error) {
-	return mux.Inventory{Scope: "tmux:test", Complete: true, Panes: m.Panes()}, nil
-}
-
 func TestOMPRejectsFocusAndScreenOfReplacement(t *testing.T) {
 	home := isolate(t)
 	id := uuid.NewString()
@@ -176,15 +175,14 @@ func TestOMPRejectsFocusAndScreenOfReplacement(t *testing.T) {
 	}
 	release()
 	cfg := config.Default()
-	m := &ompKillMux{}
+	m := &killMux{}
 	m.panes = []mux.Pane{{ID: "%2", Locator: "fixture:1.0", Cmd: "cat", Tag: id, Cwd: home}}
 	a := App{mux: m}
 	saved := session.Session{Details: session.Details{ID: id, Harness: "omp", Dir: home}}
-	find, err := a.sessionWindows(cfg, []session.Session{saved})
-	if err != nil {
+	batch := service.OpenBatch{Config: cfg, Mux: m, Sessions: []session.Session{saved}}
+	if got, err := batch.Target(saved, ""); err != nil {
 		t.Fatal(err)
-	}
-	if got := find(saved, ""); got != "" {
+	} else if got != "" {
 		t.Fatalf("stale tag selected %q", got)
 	}
 	for _, state := range []string{os.Getenv("XDG_STATE_HOME"), t.TempDir()} {
@@ -204,12 +202,12 @@ func TestOMPKillRejectsReplacedPane(t *testing.T) {
 			rows = append(rows, session.Session{Details: session.Details{ID: id, Harness: "omp", Dir: home}})
 		}
 		for _, binding := range []string{"", id} {
-			m := &ompKillMux{}
+			m := &killMux{}
 			m.panes = []mux.Pane{{
 				ID: "%1", Locator: "test:1.0", Cmd: "cat", Cwd: home, Tag: id, SessionID: binding,
 				Location: mux.Location{SessionID: "$1", WindowID: "@1"},
 			}}
-			err := (App{}).killLocalWithMux(config.Default(), m, rows, id)
+			err := service.New(service.Options{Mux: m}).KillLocal(t.Context(), config.Default(), rows, id)
 			if err == nil || len(m.closed) != 0 {
 				t.Fatalf("saved=%t binding=%q: err=%v closed=%v", saved, binding, err, m.closed)
 			}
@@ -277,5 +275,139 @@ func TestAttachPreSaveOMPFocusesViaInventory(t *testing.T) {
 	(App{mux: m}).Attach([]string{launchID})
 	if len(m.focuses) != 1 {
 		t.Fatalf("stale launch ID focused pane: %v", m.focuses)
+	}
+}
+
+func TestEmbeddedRouteExtensionsStandalone(t *testing.T) {
+	for name, src := range map[string][]byte{
+		"piRouteExtension":  piRouteExtension,
+		"ompRouteExtension": ompRouteExtension,
+	} {
+		if bytes.Contains(src, []byte("../agentfeed.ts")) || bytes.Contains(src, []byte("../media_stage.ts")) {
+			t.Fatalf("%s retained relative source imports", name)
+		}
+	}
+
+	node, err := exec.LookPath("node")
+	if err != nil || exec.Command(node, "--experimental-strip-types", "--version").Run() != nil {
+		t.Skip("Node with TypeScript stripping required")
+	}
+
+	root := t.TempDir()
+	piPath := filepath.Join(root, "pi-only", "route.ts")
+	ompPath := filepath.Join(root, "omp-only", "route.ts")
+	if err := os.MkdirAll(filepath.Dir(piPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ompPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(piPath, piRouteExtension, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeOMPRoute(ompPath, filepath.Join(root, "bin", "ax")); err != nil {
+		t.Fatal(err)
+	}
+
+	home := filepath.Join(root, "home")
+	work := filepath.Join(home, "Documents", "proj")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRstandalone")
+	imgPath := filepath.Join(work, "chart.png")
+	if err := os.WriteFile(imgPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgJSON, err := json.Marshal(map[string]string{
+		"piPath":   piPath,
+		"ompPath":  ompPath,
+		"home":     home,
+		"work":     work,
+		"imgPath":  imgPath,
+		"stateDir": stateDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const script = `
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const cfg = JSON.parse(process.argv[1]);
+const piMod = await import(pathToFileURL(cfg.piPath).href);
+const ompMod = await import(pathToFileURL(cfg.ompPath).href);
+
+// Both standalone embedded copies expose and run shared media staging with zero relative imports.
+for (const [name, mod, sid] of [['pi', piMod, 'pi-standalone-1'], ['omp', ompMod, 'omp-standalone-1']]) {
+  const texts = mod.collectMessageTexts([{ role: 'assistant', content: [{ type: 'text', text: '![Chart](chart.png)' }] }]);
+  const res = mod.stageMediaFromTexts({ sessionId: sid, cwd: cfg.work, texts, home: cfg.home, stateDir: cfg.stateDir, platform: 'darwin' });
+  assert.deepEqual(res, { staged: 1, skipped: 0 }, name);
+  const dest = join(cfg.stateDir, 'ax', 'session-media', mod.sharedMediaKey(sid, cfg.imgPath));
+  assert.equal(existsSync(dest), true, name + ' staged file');
+  assert.deepEqual(JSON.parse(readFileSync(dest + '.meta', 'utf8')), { session_id: sid, path: cfg.imgPath }, name + ' meta');
+}
+
+// Distinct Pi vs OMP lifecycle hooks remain isolated in the standalone bundles.
+const ompDir = join(cfg.stateDir, 'omp-rt');
+mkdirSync(ompDir, { recursive: true });
+process.env.XDG_STATE_HOME = cfg.stateDir;
+process.env.HOME = cfg.home;
+process.env.AX_SESSION_ID = '11111111-1111-4111-8111-111111111111';
+process.env.AX_OMP_ROUTE_DIR = ompDir;
+
+const piEvents = new Map();
+piMod.default({ on(ev, fn) { piEvents.set(ev, fn); } });
+assert.equal(piEvents.has('message_end'), true, 'pi message_end');
+assert.equal(piEvents.has('session_before_switch'), false, 'pi must not hook session_before_switch');
+piEvents.get('session_start')({}, { mode: 'tui', sessionManager: { getSessionId: () => 'pi-live', getSessionFile: () => '', getEntries: () => [] } });
+assert.equal(readFileSync(join(cfg.stateDir, 'ax', 'pi-tui', String(process.pid)), 'utf8'), '11111111-1111-4111-8111-111111111111\tpi-live');
+piEvents.get('session_shutdown')({ reason: 'quit' });
+assert.equal(existsSync(join(cfg.stateDir, 'ax', 'pi-tui', String(process.pid))), false);
+
+const ompEvents = new Map();
+ompMod.default({ on(ev, fn) { ompEvents.set(ev, fn); } });
+assert.equal(ompEvents.has('session_before_switch'), true, 'omp session_before_switch');
+assert.equal(ompEvents.has('session_switch'), true, 'omp session_switch');
+assert.equal(ompEvents.has('message_end'), false, 'omp must not hook pi message_end');
+ompEvents.get('session_start')({}, { hasUI: true, agent: { kind: 'main' }, sessionManager: { getSessionId: () => 'omp-live' } });
+assert.equal(readFileSync(join(ompDir, String(process.pid)), 'utf8'), '11111111-1111-4111-8111-111111111111\tomp-live');
+ompEvents.get('session_before_switch')();
+assert.equal(existsSync(join(ompDir, String(process.pid))), false);
+const probe = join(ompDir, String(process.pid));
+writeFileSync(probe + '.check', 'probe-id');
+const idle = {
+  hasUI: true, agent: { kind: 'main' },
+  sessionManager: { getSessionId: () => 'active', getSessionFile: () => 'history' },
+  ui: { getEditorText: () => '' }, isIdle: () => true, hasPendingMessages: () => false,
+  getPendingToolApprovals: () => [], getPendingPlanReview: () => undefined,
+  getAsyncJobSnapshot: () => ({running: [], delivery: {queued: 0, delivering: false}}),
+};
+for (const override of [null, {ui: {getEditorText: () => 'unsaved'}}, {isIdle: () => false},
+    {hasPendingMessages: () => true}, {getPendingToolApprovals: () => [{}]}, {getPendingPlanReview: () => ({})},
+    {getAsyncJobSnapshot: () => ({running: [{}], delivery: {queued: 0, delivering: false}})}]) {
+  ompEvents.get('session_start')({}, {...idle, ...override});
+  assert.deepEqual(JSON.parse(readFileSync(probe + '.checked', 'utf8')), {nonce: 'probe-id', idle: !override, id: 'active', file: 'history'});
+  ompEvents.get('session_before_switch')();
+}
+
+if (process.platform === 'darwin') {
+  for (const [name, events, mod, sid] of [
+    ['pi', piEvents, piMod, 'pi-hook-sid'],
+    ['omp', ompEvents, ompMod, 'omp-hook-sid'],
+  ]) {
+    events.get('turn_end')({ message: { content: '![Chart](chart.png)' }, toolResults: [] }, { cwd: cfg.work, sessionManager: { getSessionId: () => sid } });
+    assert.equal(existsSync(join(cfg.stateDir, 'ax', 'session-media', mod.sharedMediaKey(sid, cfg.imgPath))), true, name + ' turn_end staged');
+  }
+}
+`
+	cmd := exec.Command(node, "--experimental-strip-types", "--input-type=module", "-e", script, string(cfgJSON))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("standalone route extension test failed: %v\n%s", err, out)
 	}
 }

@@ -36,9 +36,7 @@ func Turns(format, path string, since int) ([]NormTurn, int) {
 // append-only transcripts. Non-JSONL formats (e.g. grok) fall back to offset 0.
 func TurnsFromOffset(format, path string, since int, offset int64) ([]NormTurn, int, int64) {
 	if offset <= 0 || format == "grok" {
-		var turns []NormTurn
-		cursor, nextOff := walkNormTurnsOffset(format, path, since, 0, false, func(t NormTurn) { turns = append(turns, t) })
-		return turns, cursor, nextOff
+		offset = 0
 	}
 	var turns []NormTurn
 	cursor, nextOff := walkNormTurnsOffset(format, path, since, offset, false, func(t NormTurn) { turns = append(turns, t) })
@@ -70,41 +68,41 @@ func walkNormTurnsOffset(format, path string, since int, offset int64, textOnly 
 	return readNormJSONL(f, format, since, startCursor, offset, textOnly, emit, includeTools...)
 }
 
-func recentJSONLText(format, path string, limit int, includeTools ...bool) []Turn {
+// RecentJSONLText returns the tail and its continuation offset from one
+// snapshot. A partial final record belongs to the next incremental read.
+func RecentJSONLText(format, path string, limit int, includeTools ...bool) ([]Turn, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, 0, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil
+		return nil, 0, err
 	}
 	end := info.Size()
+	var next int64
 	var turns []Turn
 	for window := int64(128 << 10); end > 0 && len(turns) < limit; window = min(window*4, info.Size()) {
 		start := max(0, end-window)
 		offset := max(0, start-1)
 		reader := bufio.NewReaderSize(io.NewSectionReader(f, offset, end-offset), 64<<10)
 		if start > 0 {
-			for {
-				fragment, err := reader.ReadSlice('\n')
-				offset += int64(len(fragment))
-				if err != bufio.ErrBufferFull {
-					break
-				}
-			}
+			offset += discardPartialLine(reader)
 			if offset == end {
 				continue
 			}
 		}
 		chunk := recentTextTurns(limit-len(turns), func(emit func(NormTurn)) {
-			readNormJSONL(reader, format, 0, 0, 0, true, emit, includeTools...)
+			_, pos := readNormJSONL(reader, format, 0, 0, offset, true, emit, includeTools...)
+			if end == info.Size() {
+				next = pos
+			}
 		})
 		turns = slices.Concat(chunk, turns)
 		end = offset
 	}
-	return turns
+	return turns, next, nil
 }
 
 // Keep potentially large tool outputs out of ordinary reads and searches.
@@ -132,32 +130,33 @@ func readNormJSONL(f io.Reader, format string, since, startCursor int, offset in
 	case "claude", "pi", "omp":
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r messageRecord) NormTurn {
 			claude := format == "claude"
-			if role := r.role(claude); role != "" {
-				if role == "assistant" && r.failed(claude) {
-					return NormTurn{Role: "error", Model: r.Message.Model, Ts: r.Timestamp, Text: r.failure(claude), Tokens: r.Message.tokens(claude)}
+			role := r.role(claude)
+			if role == "" {
+				return NormTurn{}
+			}
+			if role == "assistant" && r.failed(claude) {
+				return NormTurn{Role: "error", Model: r.Message.Model, Ts: r.Timestamp, Text: r.failure(claude), Tokens: r.Message.tokens(claude)}
+			}
+			if format == "omp" && role != "user" && role != "assistant" && role != "toolResult" {
+				return NormTurn{}
+			}
+			if !claude && textOnly && role != "user" && role != "assistant" && !(tools && role == "toolResult") {
+				return NormTurn{}
+			}
+			if tools && claude && role == "user" {
+				var blocks []struct {
+					Type    string          `json:"type"`
+					Content json.RawMessage `json:"content"`
 				}
-				if format == "omp" && role != "user" && role != "assistant" && role != "toolResult" {
-					return NormTurn{}
-				}
-				if !claude && textOnly && role != "user" && role != "assistant" && !(tools && role == "toolResult") {
-					return NormTurn{}
-				}
-				if tools && claude && role == "user" {
-					var blocks []struct {
-						Type    string          `json:"type"`
-						Content json.RawMessage `json:"content"`
-					}
-					if json.Unmarshal(r.Message.Content, &blocks) == nil {
-						for _, block := range blocks {
-							if text := extractText(block.Content); block.Type == "tool_result" && text != "" {
-								emit(NormTurn{Role: "tool", Ts: r.Timestamp, Text: text})
-							}
+				if json.Unmarshal(r.Message.Content, &blocks) == nil {
+					for _, block := range blocks {
+						if text := extractText(block.Content); block.Type == "tool_result" && text != "" {
+							emit(NormTurn{Role: "tool", Ts: r.Timestamp, Text: text})
 						}
 					}
 				}
-				return NormTurn{Role: role, Model: r.Message.Model, Ts: r.Timestamp, Text: extractText(r.Message.Content), Tokens: r.Message.tokens(claude)}
 			}
-			return NormTurn{}
+			return NormTurn{Role: role, Model: r.Message.Model, Ts: r.Timestamp, Text: extractText(r.Message.Content), Tokens: r.Message.tokens(claude)}
 		})
 	case "codex":
 		if tools {
@@ -168,11 +167,10 @@ func readNormJSONL(f io.Reader, format string, since, startCursor int, offset in
 					Output json.RawMessage
 				}
 			}) NormTurn {
-				p := r.Payload
-				if r.Type == "response_item" && (p.Type == "function_call_output" || p.Type == "custom_tool_call_output") {
+				if p := r.Payload; r.Type == "response_item" && (p.Type == "function_call_output" || p.Type == "custom_tool_call_output") {
 					return NormTurn{Role: "tool", Ts: r.Timestamp, Text: extractText(p.Output)}
 				}
-				return p.turn(r.Type, r.Timestamp)
+				return r.Payload.turn(r.Type, r.Timestamp)
 			})
 		}
 		return decodeTurnsOffset(f, since, startCursor, offset, textOnly, emit, func(r struct {
@@ -187,8 +185,7 @@ func readNormJSONL(f io.Reader, format string, since, startCursor int, offset in
 
 func decodeTurnsOffset[T any](r io.Reader, since, startCursor int, baseOffset int64, textOnly bool, emit func(NormTurn), normalize func(T) NormTurn) (int, int64) {
 	dec := newRecordDecoder[T](r)
-	dec.Cursor = startCursor
-	dec.Bytes = baseOffset
+	dec.Cursor, dec.Bytes = startCursor, baseOffset
 	for dec.Next() {
 		if dec.Cursor <= since {
 			continue

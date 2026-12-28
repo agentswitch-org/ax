@@ -85,8 +85,13 @@ func TestGatewayOMPViewUsesFreshPaneEvidence(t *testing.T) {
 		t.Helper()
 		var snap service.Snapshot
 		get("?state=live", 200, &snap)
-		if len(snap.Sessions) != 1 || snap.Sessions[0].Key != "mac/"+id || snap.Sessions[0].DisplayPhase != state.DisplayLiveWorking || snap.Sessions[0].Model != "actual-model" {
+		if len(snap.Sessions) != 1 || snap.Sessions[0].Key != "mac/"+id || !snap.Sessions[0].ObservedOnly || snap.Sessions[0].DisplayPhase != state.DisplayLiveWorking || snap.Sessions[0].Model != "actual-model" {
 			t.Fatalf("Live: %+v", snap.Sessions)
+		}
+		var inspected service.SessionInspection
+		get("/"+id+"/inspect?host=mac", 200, &inspected)
+		if !inspected.ObservedOnly || inspected.Key != "mac/"+id || inspected.Capabilities != (service.SessionCapabilities{Turns: true, Events: true}) {
+			t.Fatalf("observed relay Session: %+v", inspected)
 		}
 		for _, key := range []string{id, handle} {
 			var layout service.TargetLayout
@@ -107,6 +112,11 @@ func TestGatewayOMPViewUsesFreshPaneEvidence(t *testing.T) {
 	lost := wire.Report{SchemaVersion: wire.SchemaVersion, NodeID: "mac-node", Sessions: []wire.Session{{Details: restored.Sessions[0].Details}}}
 	current.Store(&lost)
 	get("/"+next+"/target?host=mac", 404, nil)
+	var inspected service.SessionInspection
+	get("/"+id+"/inspect?host=mac", 200, &inspected)
+	if inspected.ObservedOnly {
+		t.Fatalf("observation persisted after proof loss: %+v", inspected)
+	}
 	var dormant service.TargetLayout
 	get("/"+id+"/target?host=mac", 200, &dormant)
 	if dormant.Live || dormant.Location.Instance != "" {

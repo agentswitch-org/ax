@@ -2,6 +2,7 @@ package finder
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -15,16 +16,23 @@ import (
 
 func (p *picker) resetView() {
 	ref := p.cursorRef()
+	p.clearLocationQuery()
+	p.dismissed = nil
+	p.locations.dismissed = nil
 	p.locations.clearSelection()
+	p.queryHostKeys, p.queryHostPrev, p.queryLocationPrev = nil, nil, nil
+	p.locations.queryHosts, p.locations.queryLocations = nil, nil
 	p.locations.muxFilter = ""
 	p.locations.groupBy = ""
 	p.locations.hostFilter = ""
 	p.locations.query, p.locations.typing = "", false
+	p.resetPresetSelections()
 	p.locations.rebuild()
 	p.locations.selectRow(locationRow{})
 	p.mode, p.committed = mNormal, 0
 	p.query, p.hostFilter, p.groupFilter = "", "", ""
-	p.scope, p.archive = scopeMain, retention.ActiveOnly
+	p.dismissAXQLResults()
+	p.resetAXQLState()
 	p.filterCol, p.filterKey = p.selCol, view.ColumnKey(p.Config, p.selCol)
 	p.expandGroups()
 	p.marks = map[string]bool{}
@@ -53,8 +61,8 @@ type stateChoice struct {
 }
 
 var stateChoices = []stateChoice{
-	{"All", scopeMain, retention.ActiveOnly},
-	{"Live", scopeLive, retention.ActiveOnly},
+	{"Top-level", scopeMain, retention.ActiveOnly},
+	{"Live top-level", scopeLive, retention.ActiveOnly},
 	{"Needs you", scopeNeedsYou, retention.ActiveOnly},
 	{"Working", scopeWorking, retention.ActiveOnly},
 	{"Idle", scopeIdle, retention.ActiveOnly},
@@ -69,34 +77,37 @@ func (p *picker) sessionStates() []stateChoice {
 }
 
 func (p *picker) stateLabel() string {
-	for _, choice := range stateChoices {
-		if choice.scope == p.scope && choice.archive == p.archive {
-			return choice.label
-		}
-	}
-	if p.archive == retention.All {
-		if p.scope == scopeAll {
-			return "All + archived"
-		}
-		return "All"
-	}
-	return "Filtered"
+	return p.presetStateLabel()
 }
 
 func (p *picker) chooseState() {
-	choices := p.sessionStates()
+	choices := p.presetStateChoices()
 	labels := make([]string, len(choices))
 	for i, choice := range choices {
 		labels[i] = choice.label
 	}
 	p.cycleView("State", labels, p.stateLabel(), p.cycleMenu(keys.Scope, keys.Archive), func(p *picker, i int) {
-		p.scope, p.archive = choices[i].scope, choices[i].archive
+		if p.axqlFilter.active {
+			p.exitAXQLFilterPreserving("state")
+		}
+		p.setSessionStatePreset(choices[i].id)
 	})
+}
+
+func allPrefixed(items []string) (values, labels []string) {
+	values = make([]string, 0, len(items)+1)
+	labels = make([]string, 0, len(items)+1)
+	values = append(values, "")
+	labels = append(labels, "All")
+	return append(values, items...), append(labels, items...)
 }
 
 func (p *picker) chooseHost() {
 	hosts := p.machineNames()
 	if len(hosts) < 2 {
+		if p.queryHostKeys != nil {
+			p.clearQueryScope("clear-hosts")
+		}
 		if p.hostFilter != "" || p.locations.hostFilter != "" {
 			p.hostFilter = ""
 			if p.locations.hostFilter != "" {
@@ -105,24 +116,20 @@ func (p *picker) chooseHost() {
 			}
 			p.recompute()
 		}
+		only := "local"
 		if len(hosts) == 1 {
-			p.flash("Only one host active (" + hosts[0] + ")")
-		} else {
-			p.flash("Only one host active (local)")
+			only = hosts[0]
 		}
+		p.flash("Only one host active (" + only + ")")
 		return
 	}
-	values := make([]string, 0, len(hosts)+1)
-	labels := make([]string, 0, len(hosts)+1)
-	values = append(values, "")
-	labels = append(labels, "All")
-	for _, h := range hosts {
-		values = append(values, h)
-		labels = append(labels, h)
-	}
-	current := cmp.Or(p.hostFilter, "All")
-	p.cycleView("Host", labels, current, p.cycleMenu(keys.Machines), func(p *picker, i int) {
+	values, labels := allPrefixed(hosts)
+	p.cycleView("Host", labels, cmp.Or(p.hostFilter, "All"), p.cycleMenu(keys.Machines), func(p *picker, i int) {
+		if p.axqlFilter.active {
+			p.exitAXQLFilterPreserving("host")
+		}
 		l := &p.locations
+		p.queryHostKeys, p.queryHostPrev, l.queryHosts = nil, nil, nil
 		p.hostFilter, l.hostFilter = values[i], values[i]
 		if l.remoteHost() {
 			// A peer can have saved Sessions without a single live Target.
@@ -136,53 +143,38 @@ func (p *picker) chooseHost() {
 	})
 }
 
+var groupLabels = map[string]string{
+	"":            "None",
+	"host":        "Host",
+	"dir":         "Directory",
+	"harness":     "Harness",
+	"location":    "Location",
+	"mux":         "Client",
+	"model":       "Model",
+	"run":         "Run",
+	"state":       "State",
+	"status":      "Status",
+	"lifecycle":   "Lifecycle",
+	"activity":    "Activity",
+	"effort":      "Effort",
+	"yolo":        "YOLO",
+	"archived":    "Archived",
+	"tag:project": "Project",
+}
+
 func groupLabel(group string) string {
 	group = uistate.CanonicalGroupBy(group)
-	switch group {
-	case "":
-		return "None"
-	case "host":
-		return "Host"
-	case "dir":
-		return "Directory"
-	case "harness":
-		return "Harness"
-	case "location":
-		return "Target"
-	case "mux":
-		return "Mux"
-	case "model":
-		return "Model"
-	case "run":
-		return "Run"
-	case "state":
-		return "State"
-	case "status":
-		return "Status"
-	case "lifecycle":
-		return "Lifecycle"
-	case "activity":
-		return "Activity"
-	case "effort":
-		return "Effort"
-	case "yolo":
-		return "YOLO"
-	case "archived":
-		return "Archived"
-	default:
-		return "Tag: " + strings.TrimPrefix(group, "tag:")
+	if label, ok := groupLabels[group]; ok {
+		return label
 	}
+	return "Tag: " + strings.TrimPrefix(group, "tag:")
 }
 
 func locGroupLabel(group string) string {
-	switch group {
-	case "host":
-		return "Host"
-	case "mux":
-		return "Mux"
-	default:
-		return "None"
+	if group == "host" || group == "mux" {
+		return groupLabels[group]
 	}
+	return "None"
 }
 
 func (p *picker) cycleMenu(actions ...keys.Action) *menuState {
@@ -201,8 +193,11 @@ func (p *picker) cycleMenu(actions ...keys.Action) *menuState {
 
 func (p *picker) previewCopy() picker {
 	preview := *p
+	preview.matches, preview.baseBuf, preview.matchBuf = nil, nil, nil
 	preview.collapsed = maps.Clone(p.collapsed)
 	preview.marks = maps.Clone(p.marks)
+	preview.axqlFilter.keys = maps.Clone(p.axqlFilter.keys)
+	preview.axqlFilter.keyOrder = slices.Clone(p.axqlFilter.keyOrder)
 	preview.locations.activity = nil // summarize rebuilds this map in place
 	preview.locations.marks = maps.Clone(p.locations.marks)
 	preview.locations.collapsed = maps.Clone(p.locations.collapsed)
@@ -211,6 +206,8 @@ func (p *picker) previewCopy() picker {
 	preview.locations.groupCounts = maps.Clone(p.locations.groupCounts)
 	preview.locations.rows = slices.Clone(p.locations.rows)
 	preview.locations.visible = slices.Clone(p.locations.visible)
+	preview.presets = p.clonePresetStateForPreview()
+	preview.wireLocationPresets()
 	return preview
 }
 
@@ -224,8 +221,12 @@ func (p *picker) cycleView(title string, labels []string, current string, menu *
 		if i < 0 {
 			return false
 		}
+		wasAXQL := p.axqlFilter.active
 		set(p, i)
 		p.recompute()
+		if wasAXQL && !p.axqlFilter.active {
+			p.pruneInvisibleMarks()
+		}
 		return true
 	}
 	if !p.Config.PopupVimOn() {
@@ -303,6 +304,9 @@ func (p *picker) enterHint() string {
 }
 
 func (p *picker) filteredEmptyLines() []string {
+	if p.axqlFilter.active {
+		return p.axqlEmptyLines()
+	}
 	message := "No matching sessions"
 	if p.locations.selected.liveOnly && len(p.locations.native) == 0 {
 		message = "No sessions in live locations"
@@ -320,5 +324,22 @@ func (p *picker) filteredEmptyLines() []string {
 			message = "searching transcript text…"
 		}
 	}
-	return []string{view.ANSI("2", message)}
+	lines := []string{view.ANSI("2", message)}
+	if p.hiddenSubagents > 0 && message != "Locations unavailable" && message != "searching transcript text…" {
+		hint := fmt.Sprintf("%d subagent%s hidden by %s", p.hiddenSubagents, plural(p.hiddenSubagents), p.stateLabel())
+		key := p.stateShortcutKey()
+		if p.filterKind() == mFilter && p.filterColumn() < 0 && strings.TrimSpace(p.query) != "" {
+			if p.mode == mNormal && key != "" {
+				hint += " — search an exact/8+ char ID or press " + key
+			} else {
+				hint += " — search an exact/8+ char ID or switch State"
+			}
+		} else if key != "" {
+			hint += " — press " + key + " for + subagents"
+		} else {
+			hint += " — switch State to + subagents"
+		}
+		lines = append(lines, view.ANSI("2", hint))
+	}
+	return lines
 }

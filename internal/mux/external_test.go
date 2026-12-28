@@ -51,13 +51,17 @@ func TestExternalMuxHelperProcess(t *testing.T) {
 				"result": adapter.ProbeResponse{Available: true, Product: "mockmux", Version: "0.2.0"},
 			})
 		case adapter.MethodMuxInventory:
+			parentName, childName := "room", "block"
+			if os.Getenv("AX_EXTERNAL_MUX_OMIT_LABELS") == "1" {
+				parentName, childName = "", ""
+			}
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0", "id": req.ID,
 				"result": adapter.MuxInventoryResponse{
 					Scope:      "mockmux:local",
 					Complete:   true,
-					ParentName: "room",
-					ChildName:  "block",
+					ParentName: parentName,
+					ChildName:  childName,
 					Origin:     adapter.MuxLocation{Instance: "local", SessionID: "r1", Session: "dev", WindowID: "b1", Window: "agent"},
 					OriginPane: "pane-1",
 					Panes: []adapter.MuxPane{
@@ -210,5 +214,33 @@ func TestExternalMuxAdapterEndToEnd(t *testing.T) {
 	}
 	if err := m.CloseWindow("sess-1"); err != nil {
 		t.Fatalf("CloseWindow: %v", err)
+	}
+}
+
+func TestExternalMuxFallbackLocationLabels(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cfg := config.Config{
+		Adapters: []config.Adapter{{
+			Name:      "fallbackmux",
+			Kind:      adapter.KindMux,
+			Exec:      []string{exe, "-test.run=TestExternalMuxHelperProcess"},
+			Env:       map[string]string{"AX_EXTERNAL_MUX_HELPER": "1", "AX_EXTERNAL_MUX_OMIT_LABELS": "1"},
+			TimeoutMS: 5000,
+		}},
+	}
+	t.Cleanup(adapter.CloseAll)
+
+	m := NewForConfig(config.Config{Mux: "fallbackmux", Adapters: cfg.Adapters})
+	if ctrl := ControlsFor(m, cfg, "fallbackmux"); ctrl.ParentName != "parent Location" || ctrl.ChildName != "child Location" || !ctrl.Restore {
+		t.Fatalf("pre-inventory external fallback controls = %+v", ctrl)
+	}
+	if _, err := m.(Inspector).Inventory(); err != nil {
+		t.Fatalf("Inventory: %v", err)
+	}
+	if ctrl := ControlsFor(m, cfg, "fallbackmux"); ctrl.ParentName != "parent Location" || ctrl.ChildName != "child Location" || !ctrl.Restore {
+		t.Fatalf("post-inventory external fallback controls = %+v", ctrl)
 	}
 }

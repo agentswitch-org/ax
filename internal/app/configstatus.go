@@ -13,10 +13,12 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/agentswitch-org/ax/internal/wire"
@@ -31,21 +33,41 @@ func capabilityReport(cfg config.Config) *wire.Capability {
 	if build.Commit != "" {
 		ver += "+" + build.Commit[:min(7, len(build.Commit))]
 	}
-	return &wire.Capability{
+	peerCaps, peerErr := cfg.PeerPolicy.EffectiveCapabilities()
+	cap := &wire.Capability{
 		AxVersion:   ver,
 		WireVersion: wire.SchemaVersion,
+		AgentFeed:   broker.Available(),
+		StageDraft:  broker.Available(),
 		Harnesses:   names,
 		OS:          runtime.GOOS,
 		Shell:       cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
 		Mux:         mux.EffectiveMuxName(cfg),
 		Headless:    mux.EffectiveMuxName(cfg) == "none",
+		RemoteAXQL:  true,
+		AXQLSchema:  wire.AXQLSchemaVersion,
 	}
+	if peerErr == nil {
+		cap.RemoteLocations = peerCaps.Has(service.ScopeLocationWrite)
+		cap.PeerScopes = peerCaps.Scopes()
+	}
+	return cap
 }
 
 var fetchHostReportFn = fetchHostReport
 
 func fetchHostReport(h config.Host) (wire.Report, string, time.Duration) {
-	return fetchReport(h, "list", "--json")
+	rep, status, latency := fetchReport(h, "list", "--json")
+	if status == view.HostOnline {
+		recordHostReport(h, rep, time.Now())
+	}
+	return rep, status, latency
+}
+
+func recordHostReport(h config.Host, rep wire.Report, at time.Time) {
+	if cfg, err := config.Load(); err == nil {
+		_ = service.RecordHostReport(cfg, h, rep, at)
+	}
 }
 
 func fetchReport(h config.Host, args ...string) (wire.Report, string, time.Duration) {

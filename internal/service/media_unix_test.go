@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/session"
 )
 
 func TestReadRemoteSessionMediaConfinedAndRanged(t *testing.T) {
@@ -91,5 +92,33 @@ func TestReadRemoteSessionMediaConfinedAndRanged(t *testing.T) {
 	}
 	if _, err := readRemoteSessionMedia(context.Background(), localHost, "r1", workDir, "", "escape.png", ".png", "image/png", "image", MediaOpenOptions{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected symlink escape to be rejected, got %v", err)
+	}
+}
+
+func TestStageLocalUploadsRejectsSymlinkedUploadsDir(t *testing.T) {
+	stateDir := t.TempDir()
+	outsideDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+	axState := filepath.Join(stateDir, "ax")
+	if err := os.MkdirAll(axState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(axState, "uploads")); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(Options{
+		LocalOnly:     true,
+		LoadConfig:    func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+	})
+	if _, err := svc.SaveSessionAttachment(t.Context(), "", "notes.txt", "text/plain", []byte("blocked")); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("symlinked uploads dir err = %v, want ErrInvalidInput", err)
+	}
+	entries, err := os.ReadDir(outsideDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("file written through symlinked uploads dir: %v", entries)
 	}
 }

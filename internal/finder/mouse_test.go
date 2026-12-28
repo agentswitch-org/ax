@@ -122,7 +122,7 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	p.locations.rebuild()
 	// Single-host mode: Mux is leftmost in statusSegment; verify partial clipping of Mux on very narrow screens.
 	brand := view.StripANSI(view.NavbarBrand()) + "  "
-	for _, prefix := range []string{"M", "Mu", "Mux:", "Mux: ↻", "Mux: ↻ ", "Mux: ↻ t", "Mux: ↻ tm", "Mux: ↻ tmux", "Mux: ↻ tmux +"} {
+	for _, prefix := range []string{"C", "Cl", "Cli", "Clie", "Clien", "Client", "Client:", "Client: ↻", "Client: ↻ ", "Client: ↻ t", "Client: ↻ tm", "Client: ↻ tmux", "Client: ↻ tmux +"} {
 		p.sc.cols = view.Width(brand) + view.Width(prefix)
 		line := view.StripANSI(p.frameLines()[0])
 		if !strings.HasSuffix(line, prefix) || line != brand+prefix {
@@ -147,7 +147,7 @@ func TestClippedMuxControlClicks(t *testing.T) {
 	// Multi-host with wide CJK host name: verify both Host and clipped Mux hit-test accurately.
 	p.locations.muxFilter = ""
 	p.hostFilter = "界"
-	muxPrefix := "Host: ↻ 界  Mux: ↻ t"
+	muxPrefix := "Host: ↻ 界  Client: ↻ t"
 	p.sc.cols = view.Width(brand) + view.Width(muxPrefix)
 	if got := p.navControlAt(p.sc.cols - 1); got != "mux" {
 		t.Fatalf("clipped mux after CJK host: got %q, want mux (%q)", got, view.StripANSI(p.frameLines()[0]))
@@ -156,10 +156,10 @@ func TestClippedMuxControlClicks(t *testing.T) {
 		t.Fatalf("CJK host control miss: got %q, want host", got)
 	}
 	// Verify Target origin suffix is never treated as a clickable control.
-	p.locations.origin = mux.Location{SessionID: "s", Session: "dev", WindowID: "w", Window: "Mux: ↻ herdr"}
+	p.locations.origin = mux.Location{SessionID: "s", Session: "dev", WindowID: "w", Window: "Client: ↻ herdr"}
 	p.sc.cols = 90
 	body, suffix := p.navbarParts()
-	if !strings.Contains(view.StripANSI(suffix), "Mux: ↻ herdr") {
+	if !strings.Contains(view.StripANSI(suffix), "Client: ↻ herdr") {
 		t.Fatalf("expected Target suffix beside navbar: %q", view.StripANSI(body+suffix))
 	}
 	for x := view.Width(body); x < p.sc.cols; x++ {

@@ -4,7 +4,7 @@ package finder
 
 import (
 	"os"
-	"os/signal"
+	"os/exec"
 	"strconv"
 	"syscall"
 	"time"
@@ -123,22 +123,8 @@ func (s *screen) watchResize() func() {
 	return forwardResize(winResize, s.events, func() {})
 }
 
-func (s *screen) watchTerm() func() {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ch:
-			select {
-			case s.events <- ev{t: evEOF}:
-			default:
-			}
-		case <-done:
-		}
-	}()
-	return func() {
-		signal.Stop(ch)
-		close(done)
-	}
+var terminalExitSignals = []os.Signal{syscall.SIGTERM}
+
+func runTerminalEditor(cmd *exec.Cmd, tty *os.File) error {
+	return cmd.Run()
 }

@@ -34,15 +34,14 @@ func TestPiLaunchCommand(t *testing.T) {
 		{false, false, false, "--no-mcp"},
 		{true, true, false, "--no-mcp"},
 		{true, false, false, "--no-extensions"},
-		{true, false, false, "--session=other"},
 	} {
 		pi := h
 		if tc.custom {
 			pi.LaunchArgv = []string{"wrapper", "--session-id", "{newid}"}
 		}
 		opts := harness.LaunchPlanOptions{NewID: "10000000-0000-4000-8000-000000000001", Dir: t.TempDir(), Model: "my model", Args: []string{tc.extra}}
-		launch, err := buildLaunchCommand(cfg, pi, opts, tc.tmux)
-		if err != nil || launch.trackRoute != tc.track || strings.Contains(launch.command, "__ax_pi_launch") != tc.track || launch.dir != opts.Dir {
+		launch, err := buildLaunchCommand(t.Context(), cfg, pi, opts, tc.tmux)
+		if err != nil || launch.trackRoute != tc.track || launch.dir != opts.Dir {
 			t.Fatalf("%+v: launch = %+v, %v", tc, launch, err)
 		}
 		for _, value := range []string{opts.NewID, opts.Model, tc.extra} {
@@ -50,6 +49,15 @@ func TestPiLaunchCommand(t *testing.T) {
 				t.Fatalf("%q lost %q", launch.command, value)
 			}
 		}
+	}
+}
+
+func TestPiLaunchRejectsSessionOverride(t *testing.T) {
+	cfg := config.Default()
+	h, _ := lookupHarness(cfg.Harnesses, "pi")
+	opts := harness.LaunchPlanOptions{NewID: "10000000-0000-4000-8000-000000000001", Dir: t.TempDir(), Args: []string{"--session=other"}}
+	if launch, err := buildLaunchCommand(t.Context(), cfg, h, opts, true); err == nil || !strings.Contains(err.Error(), "ax attach") || launch.command != "" || launch.trackRoute {
+		t.Fatalf("Pi launch redirected the selected Session: %+v, %v", launch, err)
 	}
 }
 
@@ -98,7 +106,7 @@ func TestPiBeforeFirstSave(t *testing.T) {
 		if !slices.ContainsFunc(rep.Locations, func(l wire.Location) bool {
 			return l.WindowID == loc.WindowID && slices.Equal(l.Agents, []string{id})
 		}) {
-			t.Fatalf("lost Target: %+v", rep.Locations)
+			t.Fatalf("lost Location: %+v", rep.Locations)
 		}
 	}
 	check()

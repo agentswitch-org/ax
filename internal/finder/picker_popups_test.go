@@ -146,12 +146,12 @@ func TestCycleViewHostAndMuxPopupsInSessionsAndLocations(t *testing.T) {
 
 			// Mux (X): first press cycles All -> herdr-app, repeat X -> tmux, Enter confirms.
 			frame = runPopupEvs(t, p, ev{t: evRune, r: 'X'}, ev{t: evRune, r: 'X'}, ev{t: evEnter})
-			for _, want := range []string{"Mux", "› tmux", "X cycle", "i search"} {
+			for _, want := range []string{"Client", "› tmux", "X cycle", "i search"} {
 				if !strings.Contains(frame, want) {
 					t.Fatalf("Mux popup missing %q:\n%s", want, frame)
 				}
 			}
-			if p.locations.muxFilter != "tmux" || !strings.Contains(p.flashText, "Mux: tmux") {
+			if p.locations.muxFilter != "tmux" || !strings.Contains(p.flashText, "Client: tmux") {
 				t.Fatalf("Mux confirm failed: filter=%q flash=%q", p.locations.muxFilter, p.flashText)
 			}
 
@@ -251,7 +251,7 @@ func TestRemoteHostHistoryFromBothLists(t *testing.T) {
 					t.Fatalf("want %s: %s, got %s: %v %+v", label, want, p.stateLabel(), got, p.summary)
 				}
 			}
-			check("All", "saved")
+			check("Top-level", "saved")
 			runPopupEvs(t, p, ev{t: evRune, r: 't'}, ev{t: evRune, r: 'G'}, ev{t: evEnter})
 			check("Archived", "old")
 			runPopupEvs(t, p, host, ev{t: evRune, r: 'G'}, ev{t: evEnter})
@@ -289,7 +289,7 @@ func TestHistoryOnlyHostGroupTracksTargets(t *testing.T) {
 		t.Fatalf("history-only peer folded or leaked Sessions: %v", testMatchIDs(p))
 	}
 	p.handle(ev{t: evEnter})
-	if l.focused || p.stateLabel() != "All" || !slices.Equal(testMatchIDs(p), []string{"saved", "other"}) {
+	if l.focused || p.stateLabel() != "Top-level" || !slices.Equal(testMatchIDs(p), []string{"saved", "other"}) {
 		t.Fatalf("Enter on history-only host revealed hidden or unrelated rows: %v", testMatchIDs(p))
 	}
 	l.focused = true
@@ -356,7 +356,7 @@ func TestCycleViewLocationGroupAndStateAndSingleOptionFlashes(t *testing.T) {
 	p := multiHostMultiMuxPicker(t)
 	p.locations.focused = true
 
-	// Location Group (b): cycles None -> Host -> Mux via cycleView; Ctrl-C does not persist or mutate.
+	// Location Group (b): cycles None -> Host -> Client via cycleView; Ctrl-C does not persist or mutate.
 	p.locations.collapsed = map[string]bool{"keep": true}
 	origRows := slices.Clone(p.locations.rows)
 	runPopupEvs(t, p, ev{t: evRune, r: 'b'}, ev{t: evRune, r: 'b'}, ev{t: evCtrlC})
@@ -364,15 +364,15 @@ func TestCycleViewLocationGroupAndStateAndSingleOptionFlashes(t *testing.T) {
 		t.Fatalf("Location Group Ctrl-C leaked state: groupBy=%q prefs=%q collapsed=%v", p.locations.groupBy, loadPrefs().locationsGroupBy(), p.locations.collapsed)
 	}
 
-	// Location Group (b): open, press 'i', search "mux", Esc to Normal, Enter confirms & persists.
+	// Location Group (b): open, press 'i', search "cli", Esc to Normal, Enter confirms & persists.
 	frame := runPopupEvs(t, p, ev{t: evRune, r: 'b'},
-		ev{t: evRune, r: 'i'}, ev{t: evRune, r: 'm'}, ev{t: evRune, r: 'u'}, ev{t: evRune, r: 'x'},
+		ev{t: evRune, r: 'i'}, ev{t: evRune, r: 'c'}, ev{t: evRune, r: 'l'}, ev{t: evRune, r: 'i'},
 		ev{t: evEsc}, ev{t: evEnter})
-	if !strings.Contains(frame, "Group Locations") || p.locations.groupBy != "mux" || loadPrefs().locationsGroupBy() != "mux" {
+	if !strings.Contains(frame, "Group Locations") || !strings.Contains(frame, "Client") || p.locations.groupBy != "mux" || loadPrefs().locationsGroupBy() != "mux" {
 		t.Fatalf("Location Group fuzzy search failed: groupBy=%q prefs=%q\n%s", p.locations.groupBy, loadPrefs().locationsGroupBy(), frame)
 	}
 
-	// Clicking Location Group header pill opens cycleView and cycles Mux -> None on Esc.
+	// Clicking Location Group header pill opens cycleView and cycles Client -> None on Esc.
 	g := p.geometry()
 	_, _, start, end := p.locations.toolbarGroupLayout(g.header.x - 2)
 	if start < 0 || end <= start {
@@ -407,7 +407,7 @@ func TestCycleViewLocationGroupAndStateAndSingleOptionFlashes(t *testing.T) {
 	p.locations.records = map[string]mux.LocationRecord{}
 	p.locations.muxFilter = "stale"
 	p.handle(ev{t: evRune, r: 'X'})
-	if p.locations.muxFilter != "" || !strings.Contains(p.flashText, "Only one multiplexer active (tmux)") {
+	if p.locations.muxFilter != "" || !strings.Contains(p.flashText, "Only one Client active (tmux)") {
 		t.Fatalf("single mux did not clear & flash: mux=%q flash=%q", p.locations.muxFilter, p.flashText)
 	}
 }
@@ -532,12 +532,12 @@ func TestGroupByActiveColumnsAndNonGroupables(t *testing.T) {
 		}
 	}
 
-	// Check label & canonicalization for "win" -> "location" -> "Target".
-	if got := groupLabel("location"); got != "Target" {
-		t.Fatalf("groupLabel(location) = %q, want Target", got)
+	// Check label & canonicalization for "win" -> "location" -> "Location".
+	if got := groupLabel("location"); got != "Location" {
+		t.Fatalf("groupLabel(location) = %q, want Location", got)
 	}
-	if got := groupLabel("win"); got != "Target" {
-		t.Fatalf("groupLabel(win) = %q, want Target", got)
+	if got := groupLabel("win"); got != "Location" {
+		t.Fatalf("groupLabel(win) = %q, want Location", got)
 	}
 	p.groupBy = "win"
 	p.saveCurrentPrefs()
@@ -593,9 +593,9 @@ func TestGroupByActiveColumnsAndNonGroupables(t *testing.T) {
 		t.Fatalf("archived buckets = %v", got)
 	}
 	if got := bucketsFor("location"); !maps.Equal(got, map[string]int{
-		"dev:1": 1, "(no target)": 10,
+		"dev:1": 1, "(no location)": 10,
 	}) {
-		t.Fatalf("location/target buckets = %v", got)
+		t.Fatalf("location buckets = %v", got)
 	}
 
 	// Current persisted groupBy stays in groupByDims even if its column is later disabled.

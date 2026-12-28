@@ -7,14 +7,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/axlog"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 )
 
 //go:embed opencode/tui.ts
-var openCodePlugin []byte
+var openCodeSource []byte
+
+var openCodePlugin = withFeed(openCodeSource)
 
 const openCodeCLIEnv = "OPENCODE_CLI_CONFIG_CONTENT"
 
@@ -47,16 +51,37 @@ func installOpenCodeHook() error {
 // The CLI inline plugin array replaces the user's array. Never shadow their
 // CLI plugins or rewrite their settings; offer the global hook for that case.
 func prepareOpenCode(h config.Harness, plan *nativeCommand) {
-	if h.Format != "opencode" || os.Getenv(openCodeCLIEnv) != "" {
+	if h.Format != "opencode" || !harness.InteractiveCommand(h, plan.Argv) {
 		return
 	}
-	if _, err := os.Stat(openCodeHookPath()); !os.IsNotExist(err) {
-		return
-	}
-	for _, name := range []string{"cli.json", "tui.json", "tui.jsonc"} {
-		data, err := os.ReadFile(filepath.Join(openCodeConfigDir(), name))
-		if !os.IsNotExist(err) && (err != nil || bytes.Contains(data, []byte(`"plugin`))) {
+	for _, key := range []string{openCodeCLIEnv, "OPENCODE_CONFIG_DIR", "OPENCODE_CLI_CONFIG", "OPENCODE_TUI_CONFIG"} {
+		if os.Getenv(key) != "" {
 			return
+		}
+	}
+	for _, kv := range plan.Env {
+		key, value, _ := strings.Cut(kv, "=")
+		switch key {
+		case openCodeCLIEnv, "OPENCODE_CONFIG_DIR", "OPENCODE_CLI_CONFIG", "OPENCODE_TUI_CONFIG":
+			return
+		case "HOME", "XDG_CONFIG_HOME":
+			if value != os.Getenv(key) {
+				return // Cannot inspect the child's settings using our paths.
+			}
+		}
+	}
+	if _, err := os.Lstat(openCodeHookPath()); !os.IsNotExist(err) {
+		return
+	}
+	if openCodePluginSettings(openCodeConfigDir()) {
+		return
+	}
+	for dir := filepath.Clean(plan.Dir); filepath.IsAbs(dir); dir = filepath.Dir(dir) {
+		if openCodePluginSettings(filepath.Join(dir, ".opencode")) {
+			return
+		}
+		if dir == filepath.Dir(dir) {
+			break
 		}
 	}
 	dir := axdir.State("opencode-tui", "plugin")
@@ -69,4 +94,24 @@ func prepareOpenCode(h config.Harness, plan *nativeCommand) {
 	}
 	content, _ := json.Marshal(map[string][]string{"plugins": {dir}})
 	plan.Env = append(plan.Env, openCodeCLIEnv+"="+string(content))
+}
+
+func openCodePluginSettings(dir string) bool {
+	for _, name := range []string{"cli.json", "cli.jsonc", "tui.json", "tui.jsonc"} {
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return true
+		}
+		data, err := os.ReadFile(path)
+		// JSONC can contain comments and escaped property names. If a
+		// plugin key cannot be ruled out, leave the array to OpenCode.
+		if err != nil || bytes.Contains(data, []byte(`"plugin`)) || bytes.Contains(data, []byte(`\u`)) {
+			return true
+		}
+	}
+	return false
 }

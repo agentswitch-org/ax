@@ -1,5 +1,7 @@
-import { $, COL_BY_KEY, COL_REGISTRY, S, api, axVersion, canMutateSession, colWidth, displayName, esc, flash, harnessClass, installedApp, isMobile, keyFor, saveColumnsPrefs, serializeLocation, sessionHost, sessionPath, setMobileDrawer, tildeTail } from "./state.js";
-import { canActOnLocation, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, selectLocByIndex, selectedLocRow, unusedClosedLocations } from "./locations.js";
+import { $, COL_BY_KEY, COL_REGISTRY, S, allows, ax, axVersion, canMutateSession, colWidth, displayName, esc, flash, harnessClass, installedApp, isMobile, isStatelessGateway, keyFor, requireWritable, rexLabel, saveColumnsPrefs, setMobileDrawer, tildeTail } from "./state.js";
+import { sessionHost, sessionKey, sessionProject } from "./client-api.js";
+import { attachedTarget, managedSession, serializeLocation } from "./client-session.js";
+import { canActOnLocation, canMoveLocation, clientLabel, localHistory, locSelection, locationControls, locationMuxName, locationOwner, muxLabel, selectLocByIndex, selectedLocRow, unusedClosedLocations } from "./locations.js";
 import { activateLocationEnter, availableHosts, clearSelection, currentSession, localMutableSelection, mutableSelection, refreshSnapshot, render, renderMobileFilterBar, renderNavbar, renderSessionsToolbar, resumeSession } from "./sessions.js";
 import { openLocationTerminal, openSessionWorkspace } from "./target.js";
 import { actionPending, renderProgress, runAction } from "./actions.js";
@@ -144,7 +146,7 @@ function helpGridData() {
           [ [keyFor("fold", "space"), keyFor("collapse_all", "-"), keyFor("expand_all", "=")].filter(Boolean).join(" / "), "fold / collapse all / expand all" ],
           kRow("toggle_closed", "o", "toggle closed Locations history"),
           kRow("toggle_panes", "p", "show or hide live non-agent panes"),
-          kRow("mux_filter", "X", "cycle active multiplexer filter"),
+          kRow("mux_filter", "X", "filter by Client type (tmux, Tern, Rex, etc.)"),
           kRow("reset_view", "ctrl-r", "reset filters & refresh"),
         ]).filter(([k]) => !!k),
       },
@@ -161,7 +163,7 @@ function helpGridData() {
         title: "MOUSE",
         rows: [
           ["click", "select row, sort header, or cycle scope/toolbar filter"],
-          ["click selected / dblclick", "open Session or shell Target"],
+          ["click selected / dblclick", "open Session or shell Location"],
           ["drag edge", "resize sidebar, split divider, or column edge"],
           ["dblclick edge", "auto-fit column width or Locations sidebar"],
         ],
@@ -171,15 +173,17 @@ function helpGridData() {
       {
         title: "LOCATIONS",
         rows: clean([
-          ["enter", "show Sessions; focus shell Target"],
+          ["enter", "show Sessions; focus shell Location"],
+          ["Projects / Clients", "filter by project or local connection history, not a concrete Location"],
+          ["Managed clients", "AX owns the Session; no native focus or Location changes"],
           [[keyFor("fold", "space"), "h / l"].filter(Boolean).join(" / "), "collapse / expand Location; focus Sessions"],
           pRow("collapse_all", "expand_all", "-", "=", "collapse / expand all Locations"),
           [[keyFor("search", "/"), keyFor("filter", "i")].filter(Boolean).join(" / "), "filter Locations by name"],
-          kRow("group_by", "b", "group Locations by Host / Mux"),
-          ["t", "new Location or Target"],
-          kRow("mux_filter", "X", "cycle active multiplexer filter"),
+          kRow("group_by", "b", "group Locations by Host / Client"),
+          ["t", "new Location based on the selected row"],
+          kRow("mux_filter", "X", "filter by Client type (tmux, Tern, Rex, etc.)"),
           ["R", "rename selected Location"],
-          ["M / S", "move or reorder / swap live Target"],
+          ["M / S", "move or reorder / swap a live Target"],
           pRow("visual", "mark", "v", "V", "select Location range / mark row"),
           ["x", "close live or forget marked closed Locations"],
           ["g then x", "forget unused closed Locations with history shown"],
@@ -198,13 +202,16 @@ function helpGridData() {
       {
         title: "SESSIONS",
         rows: clean([
-          ["enter", "open Target (Pretty view); commit visual range"],
-          ["f", "focus Session on host mux"],
+          ["enter", "open Session (Pretty view); commit visual range"],
+          ["f", "focus a local unmanaged terminal on the host"],
+          kRow("go_to_target", "L", "go to preferred Location in Locations without visiting"),
+          ["Project", "set local project; blank clears"],
+          ["Clients", "inspect connections, visits and interactions"],
           pRow("new", "new_args", "c", "C", "new Session / with args"),
           kRow("fork", "F", "fork Session to any host, harness, or model"),
-          kRow("restore", "r", "restore dead Sessions into resurrected Targets"),
-          pRow("open_target", "open_args", "O", "E", "restore Target / resume with args"),
-          kRow("move", "M", "move selected to Target"),
+          kRow("restore", "r", "restore dead Sessions into resurrected Locations"),
+          pRow("open_target", "open_args", "O", "E", "restore Location / resume with args"),
+          kRow("move", "M", "managed: prefer an attached local Location; otherwise move to Location"),
           kRow("permissions", "Y", "toggle YOLO permission mode"),
           pRow("rename", "label", "R", "T", "rename / tag Session"),
           pRow("visual", "mark", "v", "V", "visual range / mark row"),
@@ -214,15 +221,15 @@ function helpGridData() {
         ]),
       },
       {
-        title: "BROWSER TARGET VIEWPORT",
+        title: "BROWSER LOCATION VIEWPORT",
         rows: [
           ["Ctrl-s \\ | % / - \"", "split pane side-by-side / stacked"],
-          ["Ctrl-s h/j/k/l", "focus neighbor pane in Target"],
+          ["Ctrl-s h/j/k/l", "focus neighbor pane in Location"],
           ["Ctrl-s r / Space p r", "resize mode (hold h/j/k/l, Esc done)"],
           ["Ctrl-s H/J/K/L", "quick resize active pane"],
           ["Ctrl-s z / x", "zoom pane / close pane"],
-          ["Ctrl-s n / p / c", "next / prev / new Target"],
-          ["Ctrl-s t / t", "toggle pane between Pretty & PTY"],
+          ["Ctrl-s n / p / c", "next / prev / new Location"],
+          ["Ctrl-s t / t", "toggle chat and terminal; managed runs use the Session PTY"],
           ["e", "expand / collapse execution traces in Pretty"],
           ["F", "fork active Session (host / harness / model)"],
           ["Ctrl-s a", "return to Sessions list"],
@@ -342,6 +349,13 @@ export function openColumnsModal(opts = {}) {
   renderColumnsModal();
 }
 
+function popupFilterHTML(m, placeholder) {
+  return `<div class="modal-filter">
+    <span class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
+    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="${esc(placeholder)}" ${m.typing ? "" : "readonly"}>
+  </div>`;
+}
+
 export function renderColumnsModal() {
   const m = S.modal;
   const order = S.colOrder.length ? S.colOrder : [...S.columns, ...COL_REGISTRY.map((c) => c.key).filter((k) => !S.columns.includes(k))];
@@ -359,10 +373,7 @@ export function renderColumnsModal() {
   m.items = items;
   m.cursor = Math.max(0, Math.min(items.length - 1, m.cursor));
 
-  const filterHTML = `<div class="modal-filter">
-    <span class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
-    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="Filter columns" ${m.typing ? "" : "readonly"}>
-  </div>`;
+  const filterHTML = popupFilterHTML(m, "Filter columns");
   const rowsHTML = items.map((c, i) => {
     const on = S.columns.includes(c.key);
     const sel = i === m.cursor;
@@ -471,30 +482,42 @@ export function reorderColumnInModal(delta) {
   renderColumnsModal();
 }
 
-export function inferHostFromText(text, hosts) {
-  if (!text || !Array.isArray(hosts) || hosts.length < 2) return "";
-  const tokens = String(text).toLowerCase().split(/[\s/:|]+/).filter(Boolean);
-  for (const h of hosts) {
-    if (!h || h === "local") continue;
-    if (tokens.includes(h.toLowerCase())) return h;
-  }
-  return "";
-}
-
 function liveTargetRows() {
   return (S.allLocRows.length ? S.allLocRows : S.locRows).filter((r) =>
     r.live && r.loc?.session_id && !r.loc.remote && !r.loc.host && (r.kind === "parent" || (r.kind === "target" && r.loc.window_id)));
 }
 
+function liveLocalLocation(loc) {
+  return S.snap?.locations?.some(l => l.live && !l.remote && !l.host &&
+    (l.instance || "") === (loc.instance || "") && l.session_id === loc.session_id &&
+    (!loc.window_id || l.window_id === loc.window_id));
+}
+
+function hasLocalMux() {
+  return !!(S.snap?.mux_active || S.snap?.active_muxes?.length);
+}
+
+function launchHosts() {
+  const hosts = availableHosts();
+  return isStatelessGateway() ? hosts.filter(h => h !== "local") : hosts;
+}
+
 function validLaunchLocation(loc) {
   if (!loc || !(loc.window_id || loc.window?.trim())) return false;
-  const live = (S.snap?.locations || []).filter((l) => l.live && l.session_id && !l.remote && !l.host);
-  if (loc.session_id) {
-    return live.some((l) => (l.instance || "") === (loc.instance || "") && l.session_id === loc.session_id &&
-      (!loc.window_id || l.window_id === loc.window_id));
-  }
-  return !loc.window_id && loc.session?.trim() && !live.some((l) =>
-    (!S.muxFilter || locationOwner(l) === S.muxFilter) && (l.session || l.session_id) === loc.session);
+  if (loc.session_id) return liveLocalLocation(loc);
+  const owner = locationOwner(loc);
+  return !loc.window_id && loc.session?.trim() && (!owner || S.snap?.active_muxes?.includes(owner) || owner === S.snap?.mux) &&
+    !S.snap?.locations?.some(l => l.live && !l.remote && !l.host && locationOwner(l) === owner && (l.session || l.session_id) === loc.session);
+}
+
+function locationMatches(loc, q) {
+  return loc && [loc.session_id, loc.window_id, loc.instance, loc.display_path, locationMuxName(loc)]
+    .some(v => v?.toLowerCase().includes(q));
+}
+
+function newLocationLevels({ parent, child }, existing = false) {
+  if (parent === child) return parent;
+  return existing ? `${parent} (new ${child})` : `${parent} / ${child}`;
 }
 
 function newSessionTargetChoices() {
@@ -503,26 +526,37 @@ function newSessionTargetChoices() {
   for (const r of liveTargetRows()) {
     if (paths.has(r.path)) duplicates.add(r.path);
     paths.add(r.path);
-    const kind = r.kind === "parent" ? "Location" : "Target";
+    const ctrl = locationControls(r.loc);
+    const kind = r.kind === "parent" ? newLocationLevels(ctrl, true) : ctrl.child;
     choices.push({ value: r.path, label: r.path, meta: `${muxLabel(locationMuxName(r.loc))} · ${kind}`, loc: serializeLocation(r.loc) });
   }
   for (const choice of choices) {
     if (!duplicates.has(choice.value)) continue;
     const l = choice.loc;
-    choice.meta += " · " + [l.instance, l.session_id, l.window_id].filter(Boolean).join(" / ");
+    choice.meta += " · " + (locationOwner(l) === "rex" ? rexLabel(l.window_id || l.session_id)
+      : [l.instance, l.session_id, l.window_id].filter(Boolean).join(" / "));
   }
-  choices.push({ label: "New Target", newTarget: true });
+  const muxes = S.snap?.active_muxes || [];
+  if (muxes.includes("rex") && muxes.length > 1) {
+    for (const owner of muxes) {
+      const ctrl = locationControls({ instance: `${owner}::` });
+      choices.push({ label: "New Location", meta: `${muxLabel(owner)} · ${newLocationLevels(ctrl)}`, newTarget: true, owner });
+    }
+  } else {
+    const ctrl = locationControls(null);
+    choices.push({ label: "New Location", meta: newLocationLevels(ctrl), newTarget: true });
+  }
   return choices;
 }
 
-function promptNewSessionTarget(m, parent) {
-  const owner = S.muxFilter || S.snap?.active_muxes?.[0];
+function promptNewSessionTarget(m, parent, mux) {
+  const owner = mux || S.muxFilter || (m.selectedLocation && locationOwner(m.selectedLocation)) || m.targetOwner || S.snap?.active_muxes?.[0];
   const instance = S.snap?.mux === "composite" && owner ? `${owner}::` : "";
   const ctrl = locationControls(parent || (instance ? { instance } : null));
   const level = parent ? ctrl.child : ctrl.parent;
-  const prefix = parent ? (parent.session || parent.session_id) + " / " : "";
+  const prefix = parent ? rexLabel(parent.session || parent.session_id) + " / " : "";
   m.mode = "target_name";
-  showModal("New Target", "", `<form id="ns-target-form" class="term-input-row">
+  showModal("New Location", level, `<form id="ns-target-form" class="term-input-row">
     ${prefix ? `<span class="ns-path-prefix mono" title="${esc(prefix)}">${esc(prefix)}</span>` : ""}
     <input id="ns-target-name" class="term-input" type="text" aria-label="${esc(level)} name" placeholder="${esc(level)} name" autocomplete="off" spellcheck="false" required>
     <button class="term-btn primary" type="submit">${parent ? "Choose" : "Next"}</button>
@@ -537,34 +571,99 @@ function promptNewSessionTarget(m, parent) {
       return;
     }
     if (!parent) {
-      const matches = liveTargetRows().filter((r) => r.kind === "parent" && r.label === name);
+      const matches = liveTargetRows().filter(r => r.kind === "parent" && (!owner || locationOwner(r.loc) === owner) &&
+        (r.loc.session === name || r.loc.session_id === name));
       if (matches.length > 1) {
-        flash("Multiple Locations have that name. Choose one from the Target list.", true);
+        flash("Multiple Locations have that name. Choose one from the Location list.", true);
         return;
       }
       const loc = matches.length ? matches[0].loc : { instance, session: name };
       promptNewSessionTarget(m, serializeLocation(loc));
       return;
     }
-    m.selectedLocation = { ...parent, window: name };
-    m.values.target = prefix + name;
+    const matches = parent.session_id ? liveTargetRows().filter(r => r.kind === "target" &&
+      r.loc.instance === parent.instance && r.loc.session_id === parent.session_id &&
+      (r.loc.window === name || r.loc.window_id === name)) : [];
+    if (matches.length > 1) {
+      flash("Multiple Locations have that name. Choose one from the Location list.", true);
+      return;
+    }
+    m.selectedLocation = matches.length ? serializeLocation(matches[0].loc) : { ...parent, window: name };
+    m.values.target = matches.length ? matches[0].path : prefix + name;
     m.mode = m.withArgs && m.fields[m.cursor] === "args" ? "insert" : "normal";
     renderNewSessionModal();
   });
 }
 
+function seedLocalDirs(allSessions, allLocs, priorityDirs = []) {
+  const set = new Set();
+  const add = (d) => { if (d && typeof d === "string" && d.trim()) set.add(d.trim()); };
+  priorityDirs.forEach(add);
+  allSessions.forEach((s) => { if (!s.host) add(s.dir); });
+  allLocs.forEach((l) => { if (!l.remote) (l.dirs || []).forEach(add); });
+  return Array.from(set).slice(0, 60);
+}
+
+function seedModelsByHarness(allSessions, extra = null) {
+  const modelsByHarness = {};
+  const add = (s) => {
+    if (!s?.model || !s.harness) return;
+    (modelsByHarness[s.harness] || (modelsByHarness[s.harness] = new Set())).add(s.model);
+  };
+  allSessions.forEach(add);
+  add(extra);
+  return modelsByHarness;
+}
+
+function createNewSessionModalState({
+  forkSource = null, withArgs = false, hosts, baseFields, cursor = 0, mode = "normal",
+  baseHarnesses, remoteBaseHarnesses, harnesses, localDirs, modelsByHarness,
+  dirTouched = false, targetOwner = "", selectedLocation = null, values,
+}) {
+  const showHostField = hosts.length > 1 || (hosts.length === 1 && hosts[0] !== "local");
+  const fields = showHostField ? ["host", ...baseFields] : baseFields.slice();
+  return {
+    type: "new_session",
+    ...(forkSource ? { forkSource } : {}),
+    withArgs: !!withArgs,
+    fields,
+    cursor,
+    mode,
+    ddCursor: 0,
+    ddFilter: "",
+    hosts,
+    baseHarnesses,
+    remoteBaseHarnesses,
+    harnesses,
+    localDirs,
+    dirChoices: [],
+    recentDirsAll: [],
+    recentDirsByHarness: {},
+    recentModelsByHarness: {},
+    dirTouched,
+    modelTouched: false,
+    browsedDirs: [],
+    dirBrowseTimer: null,
+    dirBrowseSeq: 0,
+    dirBrowsing: false,
+    hostSeq: 0,
+    hostState: { status: values.host === "local" ? "online" : "checking", latency_ms: 0, os: "", home: "", error: "" },
+    modelsByHarness,
+    targetOwner,
+    selectedLocation,
+    values,
+  };
+}
+
 export function openNewSessionModal(withArgs, explicitLocRow = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const baseHarnesses = (S.snap && S.snap.harnesses && S.snap.harnesses.length)
     ? S.snap.harnesses.slice()
     : ["claude", "codex", "pi", "opencode", "grok", "agy"];
-  const localHarnesses = baseHarnesses.includes("shell") ? baseHarnesses.slice() : [...baseHarnesses, "shell"];
   const remoteHarnesses = baseHarnesses.filter((h) => h !== "shell");
-
-  const allHosts = availableHosts();
-  const hasLocalMux = !!(S.snap && (S.snap.mux_active || (S.snap.active_muxes && S.snap.active_muxes.length)));
-  const remoteHosts = allHosts.filter((h) => h !== "local");
-  const hosts = (!hasLocalMux && remoteHosts.length) ? remoteHosts : allHosts;
+  const localHarnesses = hasLocalMux() ? [...remoteHarnesses, "shell"] : remoteHarnesses;
+  const hosts = launchHosts();
+  if (!hosts.length) return flash("This gateway has no launch host.", true);
   const cur = currentSession();
   const selLoc = explicitLocRow || selectedLocRow();
   const fromLoc = !!explicitLocRow || S.focus === "locations";
@@ -574,8 +673,8 @@ export function openNewSessionModal(withArgs, explicitLocRow = null) {
   let defHost = hosts[0] || "local";
   if (fromLoc && selLoc.loc && (selLoc.kind === "parent" || selLoc.kind === "target")) {
     const locOwner = selLoc.loc.remote ? (selLoc.loc.host || "") : "local";
-    if (!locOwner || !hosts.includes(locOwner) || (locOwner === "local" && !hasLocalMux)) {
-      flash(locOwner === "local" ? "local multiplexer is unavailable" : `host ${locOwner || "unknown"} is unavailable`, true);
+    if (!locOwner || !hosts.includes(locOwner) || (locOwner === "local" && !hasLocalMux())) {
+      flash(locOwner === "local" ? "local Client is unavailable" : `host ${locOwner || "unknown"} is unavailable`, true);
       return;
     }
     defHost = locOwner;
@@ -590,33 +689,17 @@ export function openNewSessionModal(withArgs, explicitLocRow = null) {
   }
 
   // Seed local recent directories (strictly excluding remote host paths).
-  const localDirSet = new Set();
-  const addLocalDir = (d) => { if (d && typeof d === "string" && d.trim()) localDirSet.add(d.trim()); };
-  if (defHost === "local") {
-    if (explicitLocRow) {
-      if (selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs) selLoc.loc.dirs.forEach(addLocalDir);
-      if (cur && !cur.host && cur.dir) addLocalDir(cur.dir);
-    } else {
-      if (cur && !cur.host && cur.dir) addLocalDir(cur.dir);
-      if (selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs) selLoc.loc.dirs.forEach(addLocalDir);
-    }
-  }
-  allSessions.forEach((s) => { if (!s.host) addLocalDir(s.dir); });
-  allLocs.forEach((l) => { if (!l.remote) (l.dirs || []).forEach(addLocalDir); });
-  const localDirs = Array.from(localDirSet).slice(0, 60);
-
-  // Seed recent model names by harness.
-  const modelsByHarness = {};
-  for (const s of allSessions) {
-    if (!s.model || !s.harness) continue;
-    const set = modelsByHarness[s.harness] || (modelsByHarness[s.harness] = new Set());
-    set.add(s.model);
-  }
+  const locDirs = selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs ? selLoc.loc.dirs : [];
+  const curDir = cur && !cur.host ? cur.dir : "";
+  const priorityDirs = defHost === "local"
+    ? (explicitLocRow ? [...locDirs, curDir] : [curDir, ...locDirs])
+    : [];
+  const localDirs = seedLocalDirs(allSessions, allLocs, priorityDirs);
+  const modelsByHarness = seedModelsByHarness(allSessions);
 
   const activeHarnesses = defHost === "local" ? localHarnesses : remoteHarnesses;
   const defHarness = (cur && cur.harness && activeHarnesses.includes(cur.harness)) ? cur.harness : activeHarnesses[0];
-  const locDir = selLoc.loc && !selLoc.loc.remote && selLoc.loc.dirs && selLoc.loc.dirs[0];
-  const curDir = cur && !cur.host && cur.dir;
+  const locDir = locDirs[0];
   const defDir = defHost === "local"
     ? ((explicitLocRow ? (locDir || curDir) : (curDir || locDir)) || localDirs[0] || "")
     : "";
@@ -628,43 +711,26 @@ export function openNewSessionModal(withArgs, explicitLocRow = null) {
       : !fromLoc && S.focus === "sessions" && cur?.state === "live" && !sessionHost(cur) && cur.location_key
         ? liveRows.find((r) => r.kind === "target" && r.loc.key === cur.location_key) : null)
     : null;
+  if (fromLoc && selLoc.loc && !selLoc.loc.remote && !selected) {
+    flash("Location changed. Choose a live Location.", true);
+    return;
+  }
   const remoteSelLoc = defHost !== "local" && selLoc.loc && selLoc.loc.remote && selLoc.loc.host === defHost && selLoc.loc.live
     ? serializeLocation(selLoc.loc)
     : null;
   const remoteDefTarget = remoteSelLoc ? (selLoc.path || selLoc.loc.display_path || selLoc.loc.session || "") : "";
-  const showHostField = hosts.length > 1 || (hosts.length === 1 && hosts[0] !== "local");
-  const fields = showHostField
-    ? ["host", "harness", "dir", "target", "model", "args", "yolo", "launch"]
-    : ["harness", "dir", "target", "model", "args", "yolo", "launch"];
-  const argsIdx = fields.indexOf("args");
-
-  S.modal = {
-    type: "new_session",
-    withArgs: !!withArgs,
-    fields,
-    cursor: withArgs ? argsIdx : 0,
-    mode: withArgs ? "insert" : "normal",
-    ddCursor: 0,
-    ddFilter: "",
+  const baseFields = ["harness", "dir", "target", "model", "args", "yolo", "launch"];
+  const m = createNewSessionModalState({
+    withArgs,
     hosts,
+    baseFields,
+    mode: withArgs ? "insert" : "normal",
     baseHarnesses: localHarnesses,
     remoteBaseHarnesses: remoteHarnesses,
     harnesses: activeHarnesses.slice(),
     localDirs,
-    dirChoices: [],
-    recentDirsAll: [],
-    recentDirsByHarness: {},
-    recentModelsByHarness: {},
-    dirTouched: false,
-    modelTouched: false,
-    browsedDirs: [],
-    dirBrowseTimer: null,
-    dirBrowseSeq: 0,
-    dirBrowsing: false,
-    hostSeq: 0,
-    hostTouched: false,
-    hostState: { status: defHost === "local" ? "online" : "checking", latency_ms: 0, os: "", home: "", error: "" },
     modelsByHarness,
+    targetOwner: selLoc.groupDim === "mux" && S.snap.active_muxes?.includes(selLoc.groupName) ? selLoc.groupName : "",
     selectedLocation: target ? serializeLocation(target.loc) : remoteSelLoc,
     values: {
       host: defHost,
@@ -675,11 +741,13 @@ export function openNewSessionModal(withArgs, explicitLocRow = null) {
       args: "",
       yolo: false,
     },
-  };
-  rebuildNewSessionDirChoices(S.modal);
-  if (!S.modal.values.dir) S.modal.values.dir = defaultDirForNewSession(S.modal);
-  if (parent) promptNewSessionTarget(S.modal, serializeLocation(parent));
-  verifyNewSessionHost(S.modal, defHost, false);
+  });
+  m.cursor = withArgs ? m.fields.indexOf("args") : 0;
+  S.modal = m;
+  rebuildNewSessionDirChoices(m);
+  if (!m.values.dir) m.values.dir = defaultDirForNewSession(m);
+  if (parent) promptNewSessionTarget(m, serializeLocation(parent));
+  verifyNewSessionHost(m, defHost, false);
 }
 
 export function isRealModelName(model) {
@@ -779,7 +847,7 @@ function filterForkHarnesses(list) {
 }
 
 export function openForkSessionModal(srcSession) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const src = srcSession || currentSession();
   if (!src || !src.id) { flash("select a session to fork", true); return; }
   if (src.non_agent) { flash("Not an agent Session", true); return; }
@@ -788,32 +856,15 @@ export function openForkSessionModal(srcSession) {
   const baseHarnesses = filterForkHarnesses(
     (S.snap && S.snap.harnesses && S.snap.harnesses.length) ? S.snap.harnesses : ["claude", "codex", "pi", "omp", "agy"]
   );
-  const allHosts = availableHosts();
+  const hosts = launchHosts();
+  if (!hosts.length) return flash("This gateway has no launch host.", true);
   const srcHost = sessionHost(src) || "local";
-  const hasLocalMux = !!(S.snap && (S.snap.mux_active || (S.snap.active_muxes && S.snap.active_muxes.length)));
-  const remoteHosts = allHosts.filter((h) => h !== "local");
-  const hosts = (!hasLocalMux && remoteHosts.length && srcHost !== "local") ? remoteHosts : allHosts;
   const defHost = hosts.includes(srcHost) ? srcHost : (hosts[0] || "local");
 
   const allSessions = (S.snap && S.snap.sessions) || [];
   const allLocs = (S.snap && S.snap.locations) || [];
-  const localDirSet = new Set();
-  const addLocalDir = (d) => { if (d && typeof d === "string" && d.trim()) localDirSet.add(d.trim()); };
-  if (defHost === "local" && src.dir) addLocalDir(src.dir);
-  allSessions.forEach((s) => { if (!s.host) addLocalDir(s.dir); });
-  allLocs.forEach((l) => { if (!l.remote) (l.dirs || []).forEach(addLocalDir); });
-  const localDirs = Array.from(localDirSet).slice(0, 60);
-
-  const modelsByHarness = {};
-  for (const s of allSessions) {
-    if (!s.model || !s.harness) continue;
-    const set = modelsByHarness[s.harness] || (modelsByHarness[s.harness] = new Set());
-    set.add(s.model);
-  }
-  if (src.model && src.harness) {
-    const set = modelsByHarness[src.harness] || (modelsByHarness[src.harness] = new Set());
-    set.add(src.model);
-  }
+  const localDirs = seedLocalDirs(allSessions, allLocs, defHost === "local" && src.dir ? [src.dir] : []);
+  const modelsByHarness = seedModelsByHarness(allSessions, src);
 
   const defHarness = baseHarnesses.includes(src.harness) ? src.harness : baseHarnesses[0];
   const sameHost = defHost === srcHost;
@@ -823,40 +874,16 @@ export function openForkSessionModal(srcSession) {
   const rawName = (displayName(src) || "").trim();
   const defName = rawName && !rawName.endsWith("(fork)") ? `${rawName} (fork)` : rawName;
 
-  const showHostField = hosts.length > 1 || (hosts.length === 1 && hosts[0] !== "local");
-  const fields = showHostField
-    ? ["host", "harness", "dir", "target", "model", "name", "args", "yolo", "launch"]
-    : ["harness", "dir", "target", "model", "name", "args", "yolo", "launch"];
-
-  S.modal = {
-    type: "new_session",
+  S.modal = createNewSessionModalState({
     forkSource: src,
-    withArgs: false,
-    fields,
-    cursor: 0,
-    mode: "normal",
-    ddCursor: 0,
-    ddFilter: "",
     hosts,
+    baseFields: ["harness", "dir", "target", "model", "name", "args", "yolo", "launch"],
     baseHarnesses: baseHarnesses.slice(),
     remoteBaseHarnesses: baseHarnesses.slice(),
     harnesses: baseHarnesses.slice(),
     localDirs,
-    dirChoices: [],
-    recentDirsAll: [],
-    recentDirsByHarness: {},
-    recentModelsByHarness: {},
-    dirTouched: sameHost && !!src.dir,
-    modelTouched: false,
-    browsedDirs: [],
-    dirBrowseTimer: null,
-    dirBrowseSeq: 0,
-    dirBrowsing: false,
-    hostSeq: 0,
-    hostTouched: true,
-    hostState: { status: defHost === "local" ? "online" : "checking", latency_ms: 0, os: "", home: "", error: "" },
     modelsByHarness,
-    selectedLocation: null,
+    dirTouched: sameHost && !!src.dir,
     values: {
       host: defHost,
       harness: defHarness,
@@ -867,7 +894,7 @@ export function openForkSessionModal(srcSession) {
       args: "",
       yolo: !!src.yolo,
     },
-  };
+  });
   rebuildNewSessionDirChoices(S.modal);
   verifyNewSessionHost(S.modal, defHost, false);
 }
@@ -921,17 +948,16 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
   }
   renderNewSessionModal();
   try {
-    const path = `/api/v1/hosts/${encodeURIComponent(hostName)}/check`;
-    const options = { signal: m.hostCheck.signal, timeoutMs: 6500 };
+    const options = { signal: m.hostCheck.signal };
     // A brief relay stall can exhaust the gateway's four-second probe.
     // Retry only this read, never the launch or fork POST.
-    let info = await api(path, options).catch(err => {
+    let info = await ax.checkHost(hostName, options).catch(err => {
       if (err.name === "TimeoutError" || err.httpStatus === 504 || err.httpStatus === 408) return null;
       throw err;
     });
     if (S.modal !== m || m.hostSeq !== seq) return;
     if (!info || (!info.online && /timed out|deadline exceeded/i.test(info.error || ""))) {
-      info = await api(path, options);
+      info = await ax.checkHost(hostName, options);
       if (S.modal !== m || m.hostSeq !== seq) return;
     }
     m.hostState = {
@@ -943,10 +969,10 @@ export async function verifyNewSessionHost(m, hostName, resetDir) {
     };
     if (info.online) {
       if (Array.isArray(info.harnesses) && info.harnesses.length) {
-        let hs = info.harnesses.filter((h) => hostName === "local" || h !== "shell");
+        let hs = info.harnesses.filter((h) => h !== "shell");
         if (m.forkSource) {
           hs = filterForkHarnesses(hs);
-        } else if (hostName === "local" && !hs.includes("shell")) {
+        } else if (hostName === "local" && hasLocalMux()) {
           hs.push("shell");
         }
         m.harnesses = hs;
@@ -1013,9 +1039,7 @@ export async function browseNewSessionDirs(m, query, quiet) {
   m.dirBrowsing = true;
   if (!quiet) renderNewSessionModal();
   try {
-    const res = await api(`/api/v1/hosts/${encodeURIComponent(hostName)}/dirs?prefix=${encodeURIComponent(query || "")}`, {
-      signal: m.dirRequest.signal, timeoutMs: 6500,
-    });
+    const res = await ax.directories(hostName, query, { signal: m.dirRequest.signal });
     if (S.modal !== m || m.dirBrowseSeq !== seq || m.values.host !== hostName) return;
     if (!res.online) throw new Error(res.error || "Directory lookup failed");
     const dirs = new Set();
@@ -1063,7 +1087,7 @@ export function newSessionDropdownItems(m) {
     if (m.values.host !== "local") {
       const seenParents = new Set();
       const seenTargets = new Set();
-      items = [{ value: "", label: "(default remote Target)", meta: `${m.values.host} auto`, loc: null }];
+      items = [{ value: "", label: "(default remote Location)", meta: `${m.values.host} auto`, loc: null }];
       const remoteMuxLabel = (loc) => {
         const backend = locationMuxName(loc);
         return backend === "Unknown mux" ? m.values.host : `${m.values.host} ${muxLabel(backend)}`;
@@ -1071,6 +1095,7 @@ export function newSessionDropdownItems(m) {
       for (const l of (S.snap && S.snap.locations) || []) {
         if (!l.remote || !l.live || l.host !== m.values.host || !l.session_id) continue;
         const pKey = l.parent_key || `${l.instance}|${l.session_id}`;
+        const rCtrl = locationControls(l);
         if (!seenParents.has(pKey)) {
           seenParents.add(pKey);
           const parentLoc = {
@@ -1081,26 +1106,30 @@ export function newSessionDropdownItems(m) {
             window: "",
           };
           items.push({
-            value: parentLoc.session,
-            label: parentLoc.session,
-            meta: `${remoteMuxLabel(l)} · new Target`,
+            value: rexLabel(parentLoc.session),
+            label: rexLabel(parentLoc.session),
+            meta: `${remoteMuxLabel(l)} · ${newLocationLevels(rCtrl, true)}`,
             loc: serializeLocation(parentLoc),
           });
         }
         if (l.window_id && !seenTargets.has(l.key)) {
           seenTargets.add(l.key);
-          const path = l.display_path || `${l.session || l.session_id} / ${l.window || l.window_id}`;
+          const path = rexLabel(l.display_path || `${l.session || l.session_id} / ${l.window || l.window_id}`);
           items.push({
             value: path,
             label: path,
-            meta: `${remoteMuxLabel(l)} · Target`,
+            meta: `${remoteMuxLabel(l)} · ${rCtrl.child}`,
             loc: serializeLocation(l),
           });
         }
       }
+    } else if (!hasLocalMux() && S.snap?.headless_launch) {
+      items = [{ value: "", label: "No Location", meta: "No local Client", loc: null }];
+    } else if (isStatelessGateway()) {
+      return [];
     } else {
       items = m.forkSource
-        ? [{ value: "", label: "(default local Target)", meta: "auto", loc: null }, ...newSessionTargetChoices()]
+        ? [{ value: "", label: "(default local Location)", meta: "auto", loc: null }, ...newSessionTargetChoices()]
         : newSessionTargetChoices();
     }
   } else if (f === "model") {
@@ -1108,7 +1137,8 @@ export function newSessionDropdownItems(m) {
     items = [{ value: "", label: "(harness default)", meta: "" }, ...models.map((md) => ({ value: md, label: md, meta: "" }))];
   }
   if (q) {
-    items = items.filter((it) => it.label.toLowerCase().includes(q) || (it.value || "").toLowerCase().includes(q) || (it.meta || "").toLowerCase().includes(q));
+    items = items.filter((it) => it.label.toLowerCase().includes(q) || (it.value || "").toLowerCase().includes(q) ||
+      (it.meta || "").toLowerCase().includes(q) || locationMatches(it.loc, q));
     if ((f === "dir" || f === "model" || (f === "target" && m.values.host !== "local")) && !items.some((it) => it.value === m.ddFilter.trim())) {
       items.push({ value: m.ddFilter.trim(), label: `Use "${m.ddFilter.trim()}"`, meta: "custom" });
     }
@@ -1197,8 +1227,8 @@ export function renderNewSessionModal() {
   const launchIdx = fieldIdx("launch");
 
   const targetLabel = m.values.host !== "local"
-    ? (m.values.target || "(default remote Target)")
-    : (m.values.target || (m.forkSource ? "(default local Target)" : "Choose Target"));
+    ? (m.values.target || "(default remote Location)")
+    : (m.values.target || (!hasLocalMux() && S.snap?.headless_launch ? "No Location" : m.forkSource ? "(default local Location)" : "Choose Location"));
   const targetValHTML = `<span class="ns-val mono${!m.values.target && (m.values.host !== "local" || m.forkSource) ? " c-dim" : ""}">${esc(targetLabel)}</span>`;
   const forkBanner = m.forkSource
     ? `<div class="fork-source-banner"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="3.5" r="1.75"/><circle cx="11" cy="3.5" r="1.75"/><circle cx="8" cy="12.5" r="1.75"/><path d="M5 5.25v1.5c0 1.4 3 1.6 3 3.25V10.75M11 5.25v1.5c0 1.4-3 1.6-3 3.25"/></svg><span class="c-dim">From</span><span class="mono">${esc(sessionHost(m.forkSource) || "local")}</span><span class="c-dim">·</span><span class="h-badge ${harnessClass(m.forkSource.harness)}">${esc(m.forkSource.harness || "?")}</span><span class="fork-source-title" title="${esc(displayName(m.forkSource))}">${esc(displayName(m.forkSource))}</span></div>`
@@ -1207,7 +1237,7 @@ export function renderNewSessionModal() {
     ${rowHTML("host", "Host", hostVal, { caret: true })}
     ${rowHTML("harness", "Harness", hVal, { caret: true })}
     ${rowHTML("dir", "Directory", makeTextCtrl("dir", dirPlaceholder), { caret: true })}
-    ${rowHTML("target", "Target", targetValHTML, { caret: true })}
+    ${rowHTML("target", "Location", targetValHTML, { caret: true })}
     ${rowHTML("model", "Model", makeTextCtrl("model", "Harness default"), { caret: true })}
     ${rowHTML("name", "Name", makeTextCtrl("name", "Optional session name", false))}
     ${rowHTML("args", "Arguments", makeTextCtrl("args", "Optional CLI flags"))}
@@ -1311,16 +1341,15 @@ export function commitNewSessionDropdown() {
   const f = m.fields[m.cursor];
   const picked = (m.ddItems || [])[m.ddCursor];
   if (picked) {
-    if (f === "target" && m.values.host === "local" && (picked.newTarget || (!m.forkSource && !picked.loc?.window_id) || (m.forkSource && picked.loc && !picked.loc.window_id))) {
+    if (f === "target" && m.values.host === "local" && (picked.newTarget || (picked.loc && !picked.loc.window_id))) {
       m.ddFilter = "";
-      promptNewSessionTarget(m, picked.loc);
+      promptNewSessionTarget(m, picked.loc, picked.owner);
       return;
     }
     const prevHost = m.values.host;
     m.values[f] = picked.value;
     if (f === "model") m.modelTouched = true;
     if (f === "host") {
-      m.hostTouched = true;
       m.mode = "normal";
       m.ddFilter = "";
       if (picked.value !== prevHost || m.hostState.status === "offline") {
@@ -1370,8 +1399,8 @@ export function splitArgs(raw) {
   return args;
 }
 
-async function launchSession(m, path, body) {
-  const key = JSON.stringify([path, body]);
+async function launchSession(m, source, body) {
+  const key = JSON.stringify(["launch", sessionKey(source), body]);
   if (actionPending(key)) {
     flash("This request is already in progress");
     return null;
@@ -1387,9 +1416,8 @@ async function launchSession(m, path, body) {
   try {
     // A cross-host fork can require two 45s transfers. Neither write can
     // safely be retried just because its response was lost.
-    const res = await runAction(key, m.progress, () => api(path, {
-      method: "POST", timeoutMs: m.forkSource ? 100000 : 30000, body: JSON.stringify(body),
-    }), () => S.modal === m && $("ns-progress"));
+    const res = await runAction(key, m.progress, () => source ? ax.fork(source, body) : ax.launch(body),
+      () => S.modal === m && $("ns-progress"));
     if (S.authEpoch !== auth) return null;
     if (!res || (!res.id && res.harness !== "shell")) throw new Error("Missing Session confirmation");
     if (S.modal !== m) {
@@ -1442,17 +1470,29 @@ export async function submitNewSessionModal() {
     return;
   }
   const isRemoteHost = hostName !== "local";
+  if (!isRemoteHost && isStatelessGateway()) return flash("This gateway cannot launch local Sessions.", true);
   const loc = m.selectedLocation;
+  const reopenTargetDropdown = (msg) => {
+    flash(msg, true);
+    m.selectedLocation = null;
+    m.values.target = "";
+    m.cursor = m.fields.indexOf("target");
+    m.mode = "dropdown";
+    m.ddFilter = "";
+    m.ddCursor = 0;
+    renderNewSessionModal();
+  };
+  const attachTarget = (body, allowRemoteTarget) => {
+    if (loc) {
+      body.location = serializeLocation(loc);
+    } else if (allowRemoteTarget) {
+      const remTarget = (m.values.target || "").trim();
+      if (remTarget) body.target = remTarget;
+    }
+  };
   if (m.forkSource) {
     if (!isRemoteHost && loc && !validLaunchLocation(loc)) {
-      flash("Location changed. Choose a Target again.", true);
-      m.selectedLocation = null;
-      m.values.target = "";
-      m.cursor = m.fields.indexOf("target");
-      m.mode = "dropdown";
-      m.ddFilter = "";
-      m.ddCursor = 0;
-      renderNewSessionModal();
+      reopenTargetDropdown("Location changed. Choose a Location again.");
       return;
     }
     const src = m.forkSource;
@@ -1467,13 +1507,8 @@ export async function submitNewSessionModal() {
       launch: true,
       focus: false,
     };
-    if (loc) {
-      body.location = serializeLocation(loc);
-    } else {
-      const remTarget = (m.values.target || "").trim();
-      if (remTarget) body.target = remTarget;
-    }
-    const res = await launchSession(m, sessionPath(src, "/fork"), body);
+    attachTarget(body, true);
+    const res = await launchSession(m, src, body);
     if (res) {
       const destLabel = `${res.host ? `${res.host} · ` : ""}${res.harness}${res.model ? ` (${res.model})` : ""}`;
       if (res.launch_error) {
@@ -1484,7 +1519,7 @@ export async function submitNewSessionModal() {
       if (res.id) {
         openSessionWorkspace({
           id: res.id,
-          key: res.key || (res.host ? `${res.host}/${res.id}` : res.id),
+          key: sessionKey(res),
           host: res.host || "",
           harness: res.harness,
           model: res.model || "",
@@ -1493,6 +1528,7 @@ export async function submitNewSessionModal() {
           dir: res.dir,
           state: res.launched ? "live" : "stopped",
           yolo: !!body.yolo,
+          launch_location: res.location || null,
           location_path: res.location ? (res.location.display_path || "") : "",
         }, {});
       }
@@ -1500,15 +1536,10 @@ export async function submitNewSessionModal() {
     }
     return;
   }
-  if (!isRemoteHost && !validLaunchLocation(loc)) {
-    flash(loc ? "Location changed. Choose a Target again." : "Choose a Target", true);
-    m.selectedLocation = null;
-    m.values.target = "";
-    m.cursor = m.fields.indexOf("target");
-    m.mode = "dropdown";
-    m.ddFilter = "";
-    m.ddCursor = 0;
-    renderNewSessionModal();
+  // Losing a selected Target must not silently turn a launch into a headless one.
+  const headless = !loc && !m.values.target && !hasLocalMux() && S.snap?.headless_launch && m.values.harness !== "shell";
+  if (!isRemoteHost && !headless && !validLaunchLocation(loc)) {
+    reopenTargetDropdown(loc ? "Location changed. Choose a Location again." : "Choose a concrete Location");
     return;
   }
   const body = {
@@ -1520,21 +1551,13 @@ export async function submitNewSessionModal() {
     args,
     focus: false,
   };
-  if (isRemoteHost) {
-    if (loc) {
-      body.location = serializeLocation(loc);
-    } else {
-      const remTarget = (m.values.target || "").trim();
-      if (remTarget) body.target = remTarget;
-    }
-  } else {
-    body.location = serializeLocation(loc);
-  }
-  const res = await launchSession(m, "/api/v1/sessions", body);
+  attachTarget(body, isRemoteHost);
+  const res = await launchSession(m, null, body);
   if (res) {
     flash(`launched ${res.host ? `${res.host} ` : ""}${res.harness} (${(res.id || "").slice(0, 8)})`);
-    if (res.harness === "shell" && res.location && locationMuxName(res.location) === "tern") {
-      flash(`Shell opened in Tern · ${res.location.display_path}`);
+    const owner = res.location && locationMuxName(res.location);
+    if (res.harness === "shell" && (owner === "tern" || (owner === "rex" && !S.terminalEnabled))) {
+      flash(`Shell opened in ${muxLabel(owner)} · ${rexLabel(res.location.display_path)}`);
     } else if (res.harness === "shell" && !res.host && S.terminalEnabled) {
       if (res.location && res.location.session_id && res.location.window_id) {
         openLocationTerminal(res.location, `${res.harness} · ${tildeTail(res.dir, 0)}`, {
@@ -1548,9 +1571,12 @@ export async function submitNewSessionModal() {
       // stopForRelaunch when flipping to PTY.
       openSessionWorkspace({
         id: res.id,
-        key: res.key || (res.host ? `${res.host}/${res.id}` : res.id),
+        key: sessionKey(res),
         host: res.host || "",
         harness: res.harness,
+        managed: !!res.managed_launch_id,
+        managed_launch_id: res.managed_launch_id,
+        managed_run_id: res.managed_run_id,
         model: res.model || body.model,
         model_provider: res.model_provider,
         title: tildeTail(res.dir, 0),
@@ -1565,33 +1591,45 @@ export async function submitNewSessionModal() {
 }
 
 export function openMoveSessionModal(explicitSessions = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const explicit = Array.isArray(explicitSessions);
-  const selected = explicit
-    ? explicitSessions.filter((s) => s && !sessionHost(s) && canMutateSession(s))
-    : localMutableSelection();
-  if (!selected || !selected.length) return;
+  const selected = explicit ? explicitSessions : localMutableSelection();
+  if (!selected?.length || !selected.every(canMutateSession)) return;
+  if (selected.some(sessionHost)) return flash("Only local Sessions support this action", true);
+  const preference = selected.some(managedSession);
+  if (preference && !selected.every(managedSession)) return flash("Select managed Sessions separately to prefer a Location", true);
+  if (selected.some(s => !allows(s, "move"))) return flash(preference ? "No verified attached Location available" : "Cannot move an observed Session", true);
   const owners = new Set();
   for (const s of selected) {
-    if (s.state !== "live") continue;
+    if (s.state !== "live" || (s.managed && s.managed_run_id)) continue;
     const loc = S.snap.locations?.find((l) => l.key === s.location_key);
     const prefix = s.locator?.split(":")[0];
     if (loc) owners.add(locationOwner(loc));
+    else if (s.mux) owners.add(s.mux);
     else if (s.pane_id?.includes("::")) owners.add(s.pane_id.split("::")[0]);
     else if (S.snap.active_muxes?.includes(prefix)) owners.add(prefix);
   }
-  if (owners.size > 1) { flash("Select Sessions on the same multiplexer", true); return; }
-  const liveLocs = liveTargetRows().filter((r) => !owners.size || owners.has(locationOwner(r.loc)));
-  if (!liveLocs.length) { flash("no live Targets available", true); return; }
-  openDestinationModal(`Move to Target (${selected.length})`, "move", liveLocs, async (dest) => {
+  if (owners.size > 1) { flash("Select Sessions on the same Client", true); return; }
+  const liveLocs = liveTargetRows().filter(r => preference
+    ? r.kind === "target" && selected.every(s => attachedTarget(s, r.loc))
+    : !owners.size || owners.has(locationOwner(r.loc)));
+  if (!liveLocs.length) return flash(preference ? "No shared attached Location available" : "no live Locations available", true);
+  const title = preference ? "Prefer Location" : "Move to Location";
+  openDestinationModal(`${title} (${selected.length})`, preference ? "prefer" : "move", liveLocs, async (dest) => {
     for (const s of selected) {
-      await api(sessionPath(s, "/move"), {
-        method: "POST", progress: "Moving Session…",
-        body: JSON.stringify({ destination: serializeLocation(dest.loc) }),
-      });
+      const matches = S.snap.sessions?.filter(row => sessionKey(row) === sessionKey(s));
+      const current = matches?.length === 1 ? matches[0] : null;
+      const places = preference && S.snap.locations?.filter(l => l.key === dest.loc.key);
+      if (!liveLocalLocation(dest.loc) || !current || !allows(current, "move") || current.managed_run_id !== s.managed_run_id ||
+          current.state !== s.state || managedSession(current) !== preference ||
+          (preference ? places?.length !== 1 || !attachedTarget(current, places[0]) || !attachedTarget(current, dest.loc)
+            : current.pane_id !== s.pane_id || current.location_key !== s.location_key)) {
+        throw new Error("Session or destination changed. Choose a Location again.");
+      }
+      await ax.move(current, dest.loc, { progress: preference ? "Setting preferred Location…" : "Moving Session…" });
     }
     if (!explicit) clearSelection();
-    flash(`moved ${selected.length} session${selected.length === 1 ? "" : "s"} → ${dest.path}`);
+    flash(preference ? `Preferred Location: ${dest.path}` : `moved ${selected.length} session${selected.length === 1 ? "" : "s"} → ${dest.path}`);
   });
 }
 
@@ -1603,17 +1641,17 @@ function openDestinationModal(title, verb, all, apply) {
 export function renderDestinationModal() {
   const m = S.modal;
   const q = m.filter.trim().toLowerCase();
-  m.items = q ? m.all.filter((r) => r.path.toLowerCase().includes(q)) : m.all;
+  m.items = q ? m.all.filter(r => r.path.toLowerCase().includes(q) || locationMatches(r.loc, q)) : m.all;
   m.cursor = Math.max(0, Math.min(m.items.length - 1, m.cursor));
-  const filterHTML = `<div class="modal-filter">
-    <span class="c-cyan">${m.typing ? "INSERT /" : "/"}</span>
-    <input id="pop-filter-in" type="text" value="${esc(m.filter)}" placeholder="Filter Locations" ${m.typing ? "" : "readonly"}>
-  </div>`;
+  const filterHTML = popupFilterHTML(m, "Filter Locations");
   const rowsHTML = m.items.map((r, i) => {
     const sel = i === m.cursor;
     const prefix = r.kind === "parent" ? "▦ " : r.kind === "target" ? " └─ " : "";
+    const detail = r.loc && locationOwner(r.loc) === "rex" ? `Rex · ${rexLabel(r.loc.window_id || r.loc.session_id)}`
+      : r.loc && S.snap?.mux === "composite" ? muxLabel(locationMuxName(r.loc)) : "";
     return `<div class="pop-row ${sel ? "selected" : ""}" data-mi="${i}">
       <span class="${r.kind === "parent" ? "c-cyan-b" : ""}">${prefix}${esc(r.path)}</span>
+      ${detail ? `<span class="c-dim mono dest-detail">${esc(detail)}</span>` : ""}
     </div>`;
   }).join("") || `<div class="c-dim">No matches</div>`;
 
@@ -1696,20 +1734,82 @@ export function renderConfirmModal() {
   });
 }
 
+export function canSetProject(s) {
+  return !!s?.id && !S.readOnly && !sessionHost(s) && !s.non_agent && !s.live_pane &&
+    !/^(pane-|proc-)/.test(s.id) && s.capabilities?.metadata !== false;
+}
+
+export function openProjectModal(s) {
+  if (!canSetProject(s)) return;
+  openSimpleInputModal("Project · blank clears", "project", sessionProject(s), "project name", async value => {
+    const current = S.snap?.sessions?.find(row => sessionKey(row) === sessionKey(s));
+    if (!canSetProject(current) || current.harness !== s.harness || sessionProject(current) !== sessionProject(s)) {
+      return flash("Session or project changed. Open it again.", true);
+    }
+    try {
+      await ax.setProject(current, value, { progress: "Saving project…" });
+      flash(value.trim() ? "Project saved" : "Project cleared");
+    } catch (err) { flash(err.message, true); }
+  });
+}
+
+export function clientSummary(history) {
+  const event = e => {
+    if (!e) return "unknown";
+    const date = Date.parse(e.at);
+    return [clientLabel(e), Number.isFinite(date) && new Date(date).toLocaleString()].filter(Boolean).join(" · ") || "unknown";
+  };
+  return `Clients: ${history.client_count} · Last visit: ${event(history.last_visit)} · Last interaction: ${event(history.last_interaction)}`;
+}
+
+// Only an explicit request for one local Session queries its supervisor.
+export async function openClientsModal(s) {
+  if (!s || sessionHost(s) || s.non_agent || s.observed_only) return;
+  const modal = S.modal = { type: "plain" };
+  const history = localHistory(s);
+  showModal("Clients", displayName(s),
+    `<div id="clients-result">${history ? esc(clientSummary(history)) : "No saved client history"}</div>
+     <p id="clients-status" role="status">Checking current Session…</p>`,
+    "Attribution only. Reopen to refresh.", 520);
+  try {
+    const info = await ax.inspect(s, { timeoutMs: 8000 });
+    if (S.modal !== modal) return;
+    if (info.host !== "" || info.harness !== s.harness || info.state !== s.state || info.observed_only) {
+      $("clients-status").textContent = "Session changed. Open it again.";
+      return;
+    }
+    const registry = info.client_registry;
+    const live = info.state === "live" && info.managed && info.run_id && info.run_id === s.managed_run_id;
+    const counts = [];
+    if (live && Number.isInteger(registry?.connected_count)) counts.push(`Connected clients: ${registry.connected_count}`);
+    if (live && registry?.unknown_connections) counts.push(`Unidentified connections: ${registry.unknown_connections}`);
+    if (live && Number.isInteger(info.viewers)) counts.push(`Native viewers: ${info.viewers}`);
+    $("clients-status").textContent = counts.join(" · ") || (info.state === "live" ? "Current counts unavailable" : "Saved history only");
+    if (!registry) return;
+    const labels = (registry.clients || []).map(c => {
+      const label = clientLabel(c);
+      return label && `<li>${esc(label)}${live && c.connected ? " · connected" : ""}</li>`;
+    }).join("");
+    $("clients-result").innerHTML = `${esc(clientSummary(registry))}<ul>${labels}</ul>`;
+  } catch (err) {
+    if (S.modal === modal) $("clients-status").textContent = `Inspection unavailable: ${err.message}`;
+  }
+}
+
 export function openRenameSessionModal(explicitSess = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const s = explicitSess || currentSession();
   if (!canMutateSession(s)) return;
   openSimpleInputModal("Rename Session", "name", s.name || "", s.title || s.id, async (val) => {
     try {
-      await api(sessionPath(s), { method: "PATCH", progress: "Renaming Session…", body: JSON.stringify({ name: val.trim() }) });
+      await ax.updateSession(s, { name: val.trim() }, { progress: "Renaming Session…" });
       flash("renamed session");
     } catch (err) { flash(err.message, true); }
   });
 }
 
 export function openTagSessionModal(explicitSessions = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const explicit = Array.isArray(explicitSessions);
   const selected = explicit
     ? explicitSessions.filter((s) => canMutateSession(s))
@@ -1780,7 +1880,7 @@ export function openTagSessionModal(explicitSessions = null) {
     if (!add.length && !rem.length) return;
     try {
       await Promise.all(selected.map((s) =>
-        api(sessionPath(s), { method: "PATCH", progress: "Updating tags…", body: JSON.stringify({ add_labels: add, remove_labels: rem }) })
+        ax.updateSession(s, { add_labels: add, remove_labels: rem }, { progress: "Updating tags…" })
       ));
       if (!explicit) clearSelection();
       flash("updated tags");
@@ -1792,7 +1892,7 @@ export function openTagSessionModal(explicitSessions = null) {
 }
 
 export function openResumeArgsModal(explicitSess = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const s = explicitSess || currentSession();
   if (!canMutateSession(s)) return;
   openSimpleInputModal("Resume with args", "args", "", "extra CLI flags", async (val) => {
@@ -1802,20 +1902,26 @@ export function openResumeArgsModal(explicitSess = null) {
 }
 
 export function confirmKillSelected(explicitSessions = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const explicit = Array.isArray(explicitSessions);
   const selected = explicit
     ? explicitSessions.filter((s) => canMutateSession(s))
     : mutableSelection();
   if (!selected || !selected.length) return;
   const live = selected.filter((s) => s.state === "live");
+  if (live.some(s => !allows(s, "kill"))) return flash("Cannot stop this Session", true);
+  const runs = live.map(s => s.managed_run_id);
   if (!live.length) { flash("no live sessions selected", true); return; }
   const msg = live.length === 1
     ? `Stop "${displayName(live[0])}" and close pane?`
     : `Stop ${live.length} running Sessions and close panes?`;
   openConfirmModal("Stop Session", msg, "Stop", async () => {
     try {
-      await Promise.all(live.map((s) => api(sessionPath(s), { method: "DELETE", progress: "Stopping Session…" })));
+      const current = live.map(s => S.snap?.sessions?.find(row => sessionKey(row) === sessionKey(s)) || s);
+      if (current.some((s, i) => !allows(s, "kill") || s.state !== "live" || s.managed_run_id !== runs[i])) {
+        return flash("Session changed. Check the selection before stopping.", true);
+      }
+      await Promise.all(current.map(s => ax.kill(s, { progress: "Stopping Session…" })));
       if (!explicit) clearSelection();
       flash(`stopped ${live.length} session${live.length === 1 ? "" : "s"}`);
     } catch (err) { flash(err.message, true); }
@@ -1823,9 +1929,9 @@ export function confirmKillSelected(explicitSessions = null) {
 }
 
 export function openCreateLocationModal(explicitRow = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const r = explicitRow || selectedLocRow();
-  if (!canActOnLocation(r.loc)) { flash("remote peer Locations are read-only from this node", true); return; }
+  if (!canActOnLocation(r.loc)) { flash("This Location is read-only", true); return; }
   const creatingParent = r.kind === "all" || r.kind === "live";
   const remoteHost = creatingParent && S.hostFilter && S.hostFilter !== "local" ? S.hostFilter : "";
   let scope = r.loc;
@@ -1843,35 +1949,44 @@ export function openCreateLocationModal(explicitRow = null) {
   const parent = creatingParent ? (remoteHost ? { instance: scope.instance } : {}) : { instance: r.loc.instance, session_id: r.loc.session_id, session: r.loc.session };
   const mux = creatingParent && !remoteHost && S.muxFilter ? S.muxFilter : undefined;
   const label = creatingParent ? ctrl.parent : ctrl.child;
-  const title = creatingParent ? `New ${label}${remoteHost ? ` on ${remoteHost}` : ""}` : `New ${label} in ${parent.session || parent.session_id}`;
+  const title = creatingParent ? `New ${label}${remoteHost ? ` on ${remoteHost}` : ""}` : `New ${label} in ${rexLabel(parent.session || parent.session_id)}`;
   openSimpleInputModal(title, label, "", "enter name", async (val) => {
     if (!val.trim()) return;
     try {
-      await api("/api/v1/locations", { method: "POST", progress: "Creating Location…", body: JSON.stringify({ parent, name: val.trim(), mux }) });
+      await ax.createLocation({ parent, name: val.trim(), mux }, { progress: "Creating Location…" });
       flash(`created ${val.trim()}`);
     } catch (err) { flash(err.message, true); }
   });
 }
 
 export function openRenameLocationModal(explicitRow = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const r = explicitRow || selectedLocRow();
-  if (!canActOnLocation(r.loc)) { flash("remote peer Locations are read-only from this node", true); return; }
+  if (!canActOnLocation(r.loc)) { flash("This Location is read-only", true); return; }
   if (!r.loc || r.closed) return;
   openSimpleInputModal("Rename Location", "name", r.label, "new name", async (val) => {
     if (!val.trim()) return;
     try {
-      await api("/api/v1/locations/action", {
-        method: "POST", progress: "Renaming Location…",
-        body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(r.loc), verb: "rename", value: val.trim() }),
-      });
+      await ax.locationAction({ scope: S.snap.scope || "", location: serializeLocation(r.loc), verb: "rename", value: val.trim() }, { progress: "Renaming Location…" });
       flash(`renamed → ${val.trim()}`);
     } catch (err) { flash(err.message, true); }
   });
 }
 
+function confirmForgetLocations(title, message, items, flashMsg, shouldClear = false) {
+  openConfirmModal(title, message, "forget", async () => {
+    try {
+      for (const item of items) {
+        await ax.locationAction({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }, { progress: "Forgetting Locations…" });
+      }
+      if (shouldClear) clearSelection();
+      flash(flashMsg);
+    } catch (err) { flash(err.message, true); }
+  });
+}
+
 export function confirmLocationCloseOrForget(explicitRow = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   if (!explicitRow) {
     const selected = locSelection();
     if (selected.length > 0) {
@@ -1883,91 +1998,78 @@ export function confirmLocationCloseOrForget(explicitRow = null) {
         flash("remote peer Locations are read-only from this node", true);
         return;
       }
-      openConfirmModal("Forget closed Locations", `Forget history for ${selected.length} selected closed Location${selected.length === 1 ? "" : "s"}?`, "forget", async () => {
-        try {
-          for (const item of selected) {
-            await api("/api/v1/locations/action", {
-              method: "POST", progress: "Forgetting Locations…",
-              body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
-            });
-          }
-          clearSelection();
-          flash(`forgot ${selected.length} Location${selected.length === 1 ? "" : "s"}`);
-        } catch (err) { flash(err.message, true); }
-      });
+      const n = selected.length;
+      confirmForgetLocations(
+        "Forget closed Locations",
+        `Forget history for ${n} selected closed Location${n === 1 ? "" : "s"}?`,
+        selected,
+        `forgot ${n} Location${n === 1 ? "" : "s"}`,
+        true,
+      );
       return;
     }
     const unused = unusedClosedLocations();
     if (unused.length > 0) {
-      openConfirmModal("Forget unused Locations", `Forget ${unused.length} unused closed Location${unused.length === 1 ? "" : "s"} with no recorded Sessions?`, "forget", async () => {
-        try {
-          for (const item of unused) {
-            await api("/api/v1/locations/action", {
-              method: "POST", progress: "Forgetting Locations…",
-              body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(item.loc), verb: "forget" }),
-            });
-          }
-          flash(`forgot ${unused.length} unused Location${unused.length === 1 ? "" : "s"}`);
-        } catch (err) { flash(err.message, true); }
-      });
+      const n = unused.length;
+      confirmForgetLocations(
+        "Forget unused Locations",
+        `Forget ${n} unused closed Location${n === 1 ? "" : "s"} with no recorded Sessions?`,
+        unused,
+        `forgot ${n} unused Location${n === 1 ? "" : "s"}`,
+      );
       return;
     }
   }
   const r = explicitRow || selectedLocRow();
   if (!r.loc) return;
-  if (!canActOnLocation(r.loc)) { flash("remote peer Locations are read-only from this node", true); return; }
+  if (!canActOnLocation(r.loc)) { flash("This Location is read-only", true); return; }
   const verb = r.closed ? "forget" : "close";
   openConfirmModal(r.closed ? "Forget closed Location" : "Close live Location",
     `${r.closed ? "Forget history for" : "Close"} ${r.loc.host ? r.loc.host + " · " : ""}${r.path}?`, verb, async () => {
       try {
-        await api("/api/v1/locations/action", {
-          method: "POST", progress: r.closed ? "Forgetting Location…" : "Closing Location…",
-          body: JSON.stringify({ scope: S.snap.scope || "", location: serializeLocation(r.loc), verb }),
-        });
+        await ax.locationAction({ scope: S.snap.scope || "", location: serializeLocation(r.loc), verb }, { progress: r.closed ? "Forgetting Location…" : "Closing Location…" });
         flash(`${verb}d ${r.label}`);
       } catch (err) { flash(err.message, true); }
     });
 }
 
 export function openMoveOrSwapLocationModal(verb, explicitRow = null) {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   const src = explicitRow || selectedLocRow();
-  if (src.loc && src.loc.remote) { flash("remote peer Locations are read-only from this node", true); return; }
+  if (src.loc?.remote || !canActOnLocation(src.loc)) { flash("This Location is read-only", true); return; }
   if (src.kind !== "target" || src.closed || !src.loc) return;
   const owner = locationOwner(src.loc);
   const ctrl = locationControls(src.loc);
   const location = serializeLocation(src.loc);
   const scope = S.snap.scope || "";
+  if (verb === "move" && !canMoveLocation(src.loc, ctrl)) {
+    flash(`This Client cannot move this ${ctrl.child}`, true);
+    return;
+  }
   if (verb === "swap" && !ctrl.swap) {
-    flash("This multiplexer does not support swapping Targets", true);
+    flash(`This Client cannot swap this ${ctrl.child}`, true);
     return;
   }
   if (verb === "move" && ctrl.reorder) {
     const directions = [{ path: "Left", verb: "left" }, { path: "Right", verb: "right" }];
-    openDestinationModal(`Move ${src.path}`, "move", directions, async (dest) => {
-      await api("/api/v1/locations/action", {
-        method: "POST", progress: "Moving Target…",
-        body: JSON.stringify({ scope, location, verb: dest.verb }),
-      });
+    openDestinationModal(`Reorder ${ctrl.child}: ${src.path}`, "move", directions, async (dest) => {
+      await ax.locationAction({ scope, location, verb: dest.verb }, { progress: "Moving Location…" });
       flash(`moved ${src.path} ${dest.verb}`);
     });
     return;
   }
   const candidates = (S.allLocRows && S.allLocRows.length ? S.allLocRows : S.locRows).filter((r) => {
     if (!r.live || !r.loc || r.loc.remote || locationOwner(r.loc) !== owner) return false;
-    if (verb === "swap") return r.kind === "target" && r.key !== src.key;
+    if (verb === "swap") return r.kind === "target" && r.key !== src.key && canActOnLocation(r.loc);
     return r.kind === "parent" && r.parentKey !== src.parentKey;
   });
   if (!candidates.length) {
-    flash(verb === "swap" ? "no other live Targets to swap with" : "no other live Locations to move into", true);
+    flash(verb === "swap" ? `No other live ${ctrl.child} to swap with` : `No other live ${ctrl.parent} to move into`, true);
     return;
   }
-  const title = verb === "swap" ? `Swap ${src.path} with` : `Move ${src.path} to`;
+  const title = verb === "swap" ? `Swap ${src.path} with another ${ctrl.child}` : `Move ${src.path} to another ${ctrl.parent}`;
   openDestinationModal(title, verb, candidates, async (dest) => {
-    await api("/api/v1/locations/action", {
-      method: "POST", progress: verb === "swap" ? "Swapping Targets…" : "Moving Target…",
-      body: JSON.stringify({ scope, location, verb, destination: serializeLocation(dest.loc) }),
-    });
+    await ax.locationAction({ scope, location, verb, destination: serializeLocation(dest.loc) }, { progress: verb === "swap" ? "Swapping Locations…" : "Moving Location…" });
     flash(`${verb === "swap" ? "swapped" : "moved"} ${src.path} ↔︎ ${dest.path}`);
   });
 }
@@ -1982,7 +2084,7 @@ export function openLocationActionsModal(rowIdx) {
   const acts = [];
   if (r.kind === "target" && r.live) {
     acts.push({
-      label: r.loc.shell_only && !isRemote ? "Open shell Target" : "Open Target",
+      label: r.loc.shell_only && !isRemote ? "Open shell Location" : "Open Location",
       fn: () => { setMobileDrawer(false); activateLocationEnter(); },
     });
   } else {
@@ -1991,7 +2093,7 @@ export function openLocationActionsModal(rowIdx) {
       fn: () => { setMobileDrawer(false); activateLocationEnter(); },
     });
   }
-  if (!S.readOnly) {
+  if (!S.readOnly && r.live) {
     acts.push({
       label: "New Session here…",
       fn: () => { setMobileDrawer(false); openNewSessionModal(false, r); },
@@ -2003,9 +2105,9 @@ export function openLocationActionsModal(rowIdx) {
         acts.push({ label: `New ${ctrl.child} in ${r.label}…`, fn: () => openCreateLocationModal(r) });
       }
       acts.push({ label: "Rename Location…", fn: () => openRenameLocationModal(r) });
-      if (r.kind === "target" && !isRemote && locationMuxName(r.loc) !== "tern") {
-        acts.push({ label: ctrl.reorder ? "Reorder Target…" : "Move Target…", fn: () => openMoveOrSwapLocationModal("move", r) });
-        if (ctrl.swap) acts.push({ label: "Swap Target…", fn: () => openMoveOrSwapLocationModal("swap", r) });
+      if (r.kind === "target" && canMoveLocation(r.loc, ctrl)) {
+        acts.push({ label: `${ctrl.reorder ? "Reorder" : "Move"} ${ctrl.child}…`, fn: () => openMoveOrSwapLocationModal("move", r) });
+        if (ctrl.swap) acts.push({ label: `Swap ${ctrl.child}…`, fn: () => openMoveOrSwapLocationModal("swap", r) });
       }
       acts.push({ label: "Close live Location", danger: true, fn: () => confirmLocationCloseOrForget(r) });
     } else if (r.closed) {
@@ -2026,6 +2128,11 @@ export function openLocationActionsModal(rowIdx) {
     btn.addEventListener("click", () => {
       const act = acts[Number(btn.dataset.lact)];
       closeModal();
+      const current = S.locRows.find(row => row.key === r.key);
+      if (!current || current.live !== r.live || selectedLocRow().key !== r.key) {
+        flash("Location changed; action canceled", true);
+        return;
+      }
       if (act) act.fn();
     });
   });
@@ -2093,9 +2200,9 @@ export function renderMediaLightbox() {
   // to a raw file, including when a transfer fails or is still pending.
   const openBtn = !isMermaid && !installedApp && !isMobile()
     ? `<a class="term-btn sm ghost" href="${esc(item.src)}" target="_blank" rel="noopener noreferrer">Open raw</a>` : "";
-  const zoom = photo
-    ? `<button type="button" class="term-btn sm ghost" id="lb-zoom" aria-pressed="false" disabled>Actual size</button>`
-    : (isMermaid ? `<button type="button" class="term-btn sm ghost" id="lb-zoom" aria-pressed="false">Actual size</button>` : "");
+  const zoom = photo || isMermaid
+    ? `<button type="button" class="term-btn sm ghost" id="lb-zoom" aria-pressed="false"${photo ? " disabled" : ""}>Actual size</button>`
+    : "";
   const actions = `${navBtns}${copyBtn}${openBtn}${zoom}<button type="button" class="term-btn sm ghost" id="lb-retry" hidden>Retry</button><button type="button" class="term-btn sm" id="lb-close">Done</button>`;
 
   const foot = multi
@@ -2109,13 +2216,6 @@ export function renderMediaLightbox() {
   const status = $("lb-status");
   const retry = $("lb-retry");
   const zoomBtn = $("lb-zoom");
-  const bindZoom = () => {
-    zoomBtn?.addEventListener("click", () => {
-      const full = stage.classList.toggle("lb-actual");
-      zoomBtn.textContent = full ? "Fit" : "Actual size";
-      zoomBtn.setAttribute("aria-pressed", String(full));
-    });
-  };
   const unavailable = () => {
     if (!stage.isConnected) return;
     status.hidden = false;
@@ -2125,10 +2225,15 @@ export function renderMediaLightbox() {
     if (original) original.hidden = true;
     if (zoomBtn) zoomBtn.disabled = true;
   };
+  if (isMermaid || original) {
+    zoomBtn?.addEventListener("click", () => {
+      const full = stage.classList.toggle("lb-actual");
+      zoomBtn.textContent = full ? "Fit" : "Actual size";
+      zoomBtn.setAttribute("aria-pressed", String(full));
+    });
+  }
   if (isMermaid) {
-    const svgWrap = stage.querySelector(".lb-svg-wrap");
-    mountMermaidSVG(svgWrap, item.svg, item.baseId, item);
-    bindZoom();
+    mountMermaidSVG(stage.querySelector(".lb-svg-wrap"), item.svg, item.baseId, item);
   } else if (original) {
     const loaded = () => {
       if (!stage.isConnected) return;
@@ -2140,7 +2245,6 @@ export function renderMediaLightbox() {
     original.addEventListener("load", loaded);
     original.addEventListener("error", unavailable);
     if (original.complete) (original.naturalWidth ? loaded : unavailable)();
-    bindZoom();
   } else {
     stage.querySelector("video,audio")?.addEventListener("error", unavailable);
   }
@@ -2172,7 +2276,7 @@ export async function refreshRestorePlan(force = false, explicit = false) {
   const request = {};
   S.restorePlanInFlight = request;
   try {
-    const plan = await api("/api/v1/restore/plan?subagents=1", { timeoutMs: 30000 });
+    const plan = await ax.restorePlan();
     if (S.restorePlanInFlight !== request) return null;
     S.restorePlan = plan && Array.isArray(plan.restorable) ? plan : { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
@@ -2192,7 +2296,7 @@ let restoreModalOpening = false;
 let restoreModalOpenSeq = 0;
 
 export async function openRestoreModal() {
-  if (S.readOnly) { flash("read-only mode", true); return; }
+  if (!requireWritable()) return;
   if (S.modal?.type === "restore" || restoreModalOpening) return;
   restoreModalOpening = true;
   const seq = ++restoreModalOpenSeq;
@@ -2232,7 +2336,7 @@ export async function openRestoreModal() {
 }
 
 function restoreSlotName(e) {
-  return e.action === "in_place" ? `pane ${e.pane_index}` : e.action === "split_target" ? "split" : "new target";
+  return e.action === "in_place" ? `pane ${e.pane_index}` : e.action === "split_target" ? "split" : "new location";
 }
 
 function restoreTargetText(e) {
@@ -2480,7 +2584,7 @@ export function renderRestoreModal() {
     : "";
   const body = `<div class="restore-toolbar">
       <div class="restore-filter-wrap">
-        <input id="rs-filter" class="term-input restore-filter-in" type="search" value="${esc(m.query || "")}" placeholder="Filter by title, target, harness, dir, subagent…" autocomplete="off" spellcheck="false" aria-label="Filter restorable sessions">
+        <input id="rs-filter" class="term-input restore-filter-in" type="search" value="${esc(m.query || "")}" placeholder="Filter by title, location, harness, dir, subagent…" autocomplete="off" spellcheck="false" aria-label="Filter restorable sessions">
         <button type="button" class="restore-filter-clr" id="rs-filter-clr" aria-label="Clear filter" hidden>×</button>
       </div>
       <div class="restore-bulk-bar">
@@ -2504,48 +2608,40 @@ export function renderRestoreModal() {
   showModal(`↺ Restore dead sessions (0/${items.length} selected)`, plan.mux || "", body, foot, 720, actions);
   if (isMobile()) $("modal-backdrop")?.querySelector(".modal-box")?.classList.add("is-mob-sheet");
 
-  $("rs-filter")?.addEventListener("input", (e) => {
+  const focusRestoreList = () => $("rs-list")?.focus?.({ preventScroll: true });
+  const guardRestore = (fn) => (...args) => {
     if (S.modal !== m || m.busy) return;
+    fn(...args);
+  };
+  $("rs-filter")?.addEventListener("input", guardRestore((e) => {
     m.query = e.target.value;
     m.cursor = 0;
     renderRestoreList(false);
-  });
-  $("rs-filter-clr")?.addEventListener("click", () => {
-    if (S.modal !== m || m.busy) return;
+  }));
+  $("rs-filter-clr")?.addEventListener("click", guardRestore(() => {
     m.query = "";
     m.cursor = 0;
     renderRestoreList(false);
     $("rs-filter")?.focus();
-  });
-  $("rs-sel-sessions")?.addEventListener("click", () => {
-    if (S.modal !== m || m.busy) return;
-    toggleRestoreSessionsInModal();
-    $("rs-list")?.focus?.({ preventScroll: true });
-  });
-  $("rs-sel-all")?.addEventListener("click", () => {
-    if (S.modal !== m || m.busy) return;
-    toggleAllRestoreInModal();
-    $("rs-list")?.focus?.({ preventScroll: true });
-  });
-  $("rs-sel-clear")?.addEventListener("click", () => {
-    if (S.modal !== m || m.busy) return;
-    clearRestoreSelectionInModal();
-    $("rs-list")?.focus?.({ preventScroll: true });
-  });
-  $("rs-list")?.addEventListener("click", (e) => {
-    if (S.modal !== m || m.busy) return;
+  }));
+  for (const [id, fn] of [
+    ["rs-sel-sessions", toggleRestoreSessionsInModal],
+    ["rs-sel-all", toggleAllRestoreInModal],
+    ["rs-sel-clear", clearRestoreSelectionInModal],
+  ]) {
+    $(id)?.addEventListener("click", guardRestore(() => { fn(); focusRestoreList(); }));
+  }
+  $("rs-list")?.addEventListener("click", guardRestore((e) => {
     const row = e.target.closest(".restore-row[data-rs-idx]");
-    if (!row) return;
-    if (e.target.closest(".restore-cb")) return;
+    if (!row || e.target.closest(".restore-cb")) return;
     const idx = Number(row.dataset.rsIdx);
     m.cursor = Number(row.dataset.rsVis) || 0;
     if (m.selected.has(idx)) m.selected.delete(idx);
     else m.selected.add(idx);
-    $("rs-list")?.focus?.({ preventScroll: true });
+    focusRestoreList();
     renderRestoreList(false);
-  });
-  $("rs-list")?.addEventListener("change", (e) => {
-    if (S.modal !== m || m.busy) return;
+  }));
+  $("rs-list")?.addEventListener("change", guardRestore((e) => {
     const cb = e.target.closest(".restore-cb[data-rs-cb]");
     if (!cb) return;
     const idx = Number(cb.dataset.rsCb);
@@ -2553,14 +2649,14 @@ export function renderRestoreModal() {
     if (row) m.cursor = Number(row.dataset.rsVis) || 0;
     if (cb.checked) m.selected.add(idx);
     else m.selected.delete(idx);
-    $("rs-list")?.focus?.({ preventScroll: true });
+    focusRestoreList();
     renderRestoreList(false);
-  });
+  }));
   $("rs-cancel")?.addEventListener("click", () => closeModal());
   $("rs-dismiss")?.addEventListener("click", () => dismissRestorePrompt());
   $("rs-confirm")?.addEventListener("click", () => executeRestoreFromModal());
   renderRestoreList(false);
-  $("rs-list")?.focus?.({ preventScroll: true });
+  focusRestoreList();
 }
 
 export async function executeRestoreFromModal() {
@@ -2600,7 +2696,7 @@ export async function executeRestoreFromModal() {
   }));
   try {
     const res = await runAction(JSON.stringify(["restore", confirmed]), "Restoring Sessions…", () =>
-      api("/api/v1/restore", { method: "POST", timeoutMs: 90000, body: JSON.stringify({ include_subagents: true, confirmed }) }),
+      ax.restore(confirmed),
       () => S.modal === m && $("rs-confirm"));
     if (S.modal === m) closeModal();
     refreshSnapshot();
@@ -2626,7 +2722,7 @@ export async function executeRestoreFromModal() {
 export async function dismissRestorePrompt() {
   if (S.readOnly) return;
   try {
-    await api("/api/v1/restore/dismiss", { method: "POST", progress: "Dismissing restore prompt…" });
+    await ax.dismissRestore({ progress: "Dismissing restore prompt…" });
     S.restorePlan = { restorable: [], skipped: [] };
     S.restorePlanAt = Date.now();
     if (S.modal?.type === "restore") closeModal();

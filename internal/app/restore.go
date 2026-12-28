@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -14,10 +15,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/view"
 	"github.com/agentswitch-org/ax/internal/wire"
 )
-
-func (a App) restoreSummaryFrom(cfg config.Config, sessions []session.Session, locators map[string]string, inv *mux.Inventory) finder.RestoreSummary {
-	return a.restoreSummaryFromFed(nil, cfg, sessions, locators, inv)
-}
 
 func (a App) restoreSummaryFromFed(fed *federation, cfg config.Config, sessions []session.Session, locators map[string]string, inv *mux.Inventory) finder.RestoreSummary {
 	if a.mux == nil || !a.mux.Active() || inv == nil || inv.Scope == "" {
@@ -76,7 +73,7 @@ func appPeerReportFetcher() service.PeerReportFetcher {
 			Sessions:      make([]wire.Session, 0, len(ss)),
 		}
 		for _, s := range ss {
-			ws := wire.Session{Details: s.Details, Format: s.Format}
+			ws := wire.Session{Details: s.Details, Format: s.Format, Managed: s.Managed}
 			if r, ok := rt[session.Key(s)]; ok {
 				ws.Runtime = r
 			}
@@ -121,7 +118,7 @@ func (a App) runPickerRestore(items []finder.RestoreItem) (int, int, error) {
 		})
 	}
 	svc := service.New(service.Options{Mux: a.mux, FetchPeer: appPeerReportFetcher()})
-	res, err := svc.Restore(ctx, service.RestoreOptions{
+	res, err := svc.Restore(caller.CLI(ctx), service.RestoreOptions{
 		ActiveMuxOnly:    true,
 		IncludeSubagents: service.BoolPtr(true),
 		Confirmed:        confirmed,

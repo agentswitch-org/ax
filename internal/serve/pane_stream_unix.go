@@ -19,58 +19,37 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/gorilla/websocket"
 )
 
 func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
-	id, _ := IdentityFromContext(r.Context())
-	if s.readOnly || id.ReadOnly || s.noTerminal {
-		writeError(w, http.StatusForbidden, "interactive terminal is disabled on this server")
-		return
-	}
-	if !s.sameOrigin(r) {
-		writeError(w, http.StatusForbidden, "cross-origin terminal request rejected")
+	if !s.allowTerminalWebSocket(w, r) {
 		return
 	}
 	q := r.URL.Query()
-	loc := mux.Location{
-		Instance:  q.Get("instance"),
-		SessionID: q.Get("session_id"),
-		Session:   q.Get("session"),
-		WindowID:  q.Get("window_id"),
-		Window:    q.Get("window"),
+	if q.Has("managed") || q.Has("managed_run_id") {
+		writeError(w, http.StatusBadRequest, "managed terminals require a Session ID")
+		return
 	}
-	paneID := q.Get("pane_id")
-	if _, err := s.svc.ResolvePaneStream(r.Context(), loc, paneID); err != nil {
+	loc := locationFromQuery(q)
+	if s.locationIsRemote(r.Context(), loc) && !s.requireRemoteWrite(w, r) {
+		return
+	}
+	cfg, err := s.svc.ResolvePaneStream(r.Context(), loc, q.Get("pane_id"))
+	if err != nil {
 		writeServiceErr(w, err)
 		return
 	}
 
-	upgrader := websocket.Upgrader{
-		ReadBufferSize:  8192,
-		WriteBufferSize: 16384,
-		CheckOrigin:     s.sameOrigin,
-	}
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
+	ws, ok := s.openTerminalWebSocket(w, r, "pane")
+	if !ok {
 		return
 	}
-	s.telemetry.streamOpen("pane")
-	s.logger.Debug("stream_open", "kind", "pane")
-	defer func() {
-		s.telemetry.streamClose("pane")
-		s.logger.Debug("stream_close", "kind", "pane")
-	}()
-	runCtx, cancel, writer := s.webSocketStream(r, conn)
-	defer cancel()
-	if runCtx.Err() != nil {
-		return
-	}
-	cfg, err := s.svc.ResolvePaneStream(runCtx, loc, paneID)
-	if err != nil {
-		_ = writer.text(map[string]any{"type": "error", "message": err.Error()})
+	defer ws.close()
+	runCtx, cancel, conn, writer := ws.ctx, ws.stop, ws.conn, ws.writer
+	if err := cfg.Check(runCtx); err != nil {
+		_ = writer.errMsg(err.Error())
 		return
 	}
 
@@ -78,7 +57,7 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 	reqRows, _ := strconv.Atoi(q.Get("rows"))
 	initState := queryTmuxPaneState(runCtx, cfg)
 	if !initState.matchesTarget(cfg) {
-		_ = writer.text(map[string]any{"type": "error", "message": "pane moved out of Target"})
+		_ = writer.errMsg("pane moved out of Target")
 		return
 	}
 	var (
@@ -87,6 +66,10 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		origWindowSize  string
 	)
 	resizeIfDetached := func(cols, rows int) bool {
+		if cols <= 0 || rows <= 0 {
+			return false
+		}
+		cols, rows = int(clampUint16(cols, 20, 400)), int(clampUint16(rows, 5, 200))
 		winSizeMu.Lock()
 		defer winSizeMu.Unlock()
 		if !didResizeWindow {
@@ -106,12 +89,20 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		if shouldRestore {
 			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer rcancel()
-			restoreTmuxWindowSizeOption(rctx, cfg, orig)
+			if cfg.Check(rctx) == nil {
+				st := queryTmuxPaneState(rctx, cfg)
+				if st.matchesTarget(cfg) && st.WindowPanes == 1 && !st.WindowLinked {
+					restoreTmuxWindowSizeOption(rctx, cfg, orig)
+				}
+			}
 		}
 	}()
-	if initState.Resizable && reqCols >= 20 && reqRows >= 5 && (reqCols != initState.Cols || reqRows != initState.Rows) {
-		if resizeIfDetached(reqCols, reqRows) {
-			initState = queryTmuxPaneState(runCtx, cfg)
+	if initState.Resizable && reqCols > 0 && reqRows > 0 {
+		cols, rows := int(clampUint16(reqCols, 20, 400)), int(clampUint16(reqRows, 5, 200))
+		if cols != initState.Cols || rows != initState.Rows {
+			if resizeIfDetached(cols, rows) {
+				initState = queryTmuxPaneState(runCtx, cfg)
+			}
 		}
 	}
 
@@ -138,16 +129,16 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		_ = writer.text(map[string]any{"type": "error", "message": "stdin pipe: " + err.Error()})
+		_ = writer.errMsg("stdin pipe: " + err.Error())
 		return
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = writer.text(map[string]any{"type": "error", "message": "stdout pipe: " + err.Error()})
+		_ = writer.errMsg("stdout pipe: " + err.Error())
 		return
 	}
 	if err := cmd.Start(); err != nil {
-		_ = writer.text(map[string]any{"type": "error", "message": "start tmux control mode: " + err.Error()})
+		_ = writer.errMsg("start tmux control mode: " + err.Error())
 		return
 	}
 
@@ -192,8 +183,6 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 	var (
 		cprProbeMu     sync.Mutex
 		lastCPRProbeAt time.Time
-		ownerMu        sync.Mutex
-		lastOwnerAt    = time.Now()
 		detached       atomic.Bool
 	)
 	noteCPRProbe := func(chunk []byte) {
@@ -211,47 +200,77 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
-	verifyOwnership := func(force bool) bool {
+	verifyOwnership := func() bool {
 		if detached.Load() {
 			return false
 		}
-		ownerMu.Lock()
-		defer ownerMu.Unlock()
-		if detached.Load() {
-			return false
-		}
-		if !force && time.Since(lastOwnerAt) < 400*time.Millisecond {
-			return true
-		}
-		st := queryTmuxPaneState(runCtx, cfg)
-		if !st.matchesTarget(cfg) {
+		if cfg.Check(runCtx) != nil {
 			detached.Store(true)
 			return false
 		}
-		lastOwnerAt = time.Now()
-		return true
+		return !detached.Load()
+	}
+
+	detachExit := func() {
+		detached.Store(true)
+		_ = writer.exit(0)
+		cancel()
 	}
 
 	outputPrefix := "%output " + cfg.PaneID + " "
 	var sizeMu sync.Mutex
-	lastCols, lastRows := initState.Cols, initState.Rows
-	emitPaneSize := func(st tmuxPaneState) {
+	lastCols, lastRows, lastResizable := initState.Cols, initState.Rows, initState.Resizable
+	emitPaneSize := func(st tmuxPaneState, seq uint64) {
 		if st.Cols <= 0 || st.Rows <= 0 {
 			return
 		}
 		sizeMu.Lock()
-		changed := st.Cols != lastCols || st.Rows != lastRows
-		lastCols, lastRows = st.Cols, st.Rows
+		changed := st.Cols != lastCols || st.Rows != lastRows || st.Resizable != lastResizable
+		lastCols, lastRows, lastResizable = st.Cols, st.Rows, st.Resizable
 		sizeMu.Unlock()
-		if changed {
-			_ = writer.text(map[string]any{
-				"type":      "pane_size",
-				"cols":      st.Cols,
-				"rows":      st.Rows,
-				"resizable": st.Resizable,
-			})
+		if !changed && seq == 0 {
+			return
 		}
+		msg := map[string]any{"type": "pane_size", "cols": st.Cols, "rows": st.Rows, "resizable": st.Resizable}
+		if seq != 0 {
+			msg["seq"] = seq
+		}
+		_ = writer.text(msg)
 	}
+	resizeWorker := startPaneResizeCoalescer(runCtx, func(c *paneResizeCoalescer, req paneResizeReq) bool {
+		st := queryTmuxPaneState(runCtx, cfg)
+		if !st.matchesTarget(cfg) || !verifyOwnership() {
+			detachExit()
+			return false
+		}
+		if newer, ok := c.takePending(); ok {
+			req = newer
+		}
+		if st.Resizable && (req.cols != st.Cols || req.rows != st.Rows) {
+			resized := resizeIfDetached(req.cols, req.rows)
+			if c.hasPendingNow() {
+				return true
+			}
+			if resized {
+				st = queryTmuxPaneState(runCtx, cfg)
+				if !st.matchesTarget(cfg) || !verifyOwnership() {
+					detachExit()
+					return false
+				}
+			}
+		}
+		if runCtx.Err() != nil {
+			return false
+		}
+		if !c.hasPendingNow() {
+			emitPaneSize(st, req.seq)
+		}
+		return true
+	})
+	defer func() {
+		cancel()
+		resizeWorker.stop()
+	}()
 	go func() {
 		defer cancel()
 		sc := bufio.NewScanner(stdout)
@@ -260,6 +279,9 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		for sc.Scan() {
 			line := sc.Text()
 			if raw, ok := strings.CutPrefix(line, outputPrefix); ok {
+				if !verifyOwnership() {
+					return
+				}
 				decoded := unescapeTmuxOutput(raw)
 				noteCPRProbe(decoded)
 				if err := deliverOutput(decoded); err != nil {
@@ -267,24 +289,16 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			if strings.HasPrefix(line, "%layout-change ") ||
-				strings.HasPrefix(line, "%window-pane-changed ") ||
-				strings.HasPrefix(line, "%window-close ") ||
-				strings.HasPrefix(line, "%unlinked-window-close ") ||
-				strings.HasPrefix(line, "%session-window-changed ") ||
-				strings.HasPrefix(line, "%window-add ") {
+			if isTmuxLayoutEvent(line) {
 				st := queryTmuxPaneState(runCtx, cfg)
 				if !st.matchesTarget(cfg) {
 					detached.Store(true)
 					_ = writer.text(map[string]any{"type": "layout_changed"})
-					_ = writer.text(map[string]any{"type": "exit", "code": 0})
+					_ = writer.exit(0)
 					return
 				}
-				ownerMu.Lock()
-				lastOwnerAt = time.Now()
-				ownerMu.Unlock()
-				if strings.HasPrefix(line, "%layout-change ") {
-					emitPaneSize(st)
+				if strings.HasPrefix(line, "%layout-change ") && (!st.Resizable || !resizeWorker.hasPendingNow()) {
+					emitPaneSize(st, 0)
 				}
 				if time.Since(lastLayoutEmit) >= 120*time.Millisecond {
 					lastLayoutEmit = time.Now()
@@ -293,42 +307,40 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if strings.HasPrefix(line, "%exit") {
-				_ = writer.text(map[string]any{"type": "exit", "code": 0})
+				_ = writer.exit(0)
 				return
 			}
 		}
 		if err := sc.Err(); err != nil && runCtx.Err() == nil {
-			_ = writer.text(map[string]any{"type": "error", "message": "tmux stream read error: " + err.Error()})
+			_ = writer.errMsg("tmux stream read error: " + err.Error())
 		}
 		if runCtx.Err() == nil {
-			_ = writer.text(map[string]any{"type": "exit", "code": 1})
+			_ = writer.exit(1)
 		}
 	}()
 
 	snapState := queryTmuxPaneState(runCtx, cfg)
-	if !snapState.matchesTarget(cfg) {
-		detached.Store(true)
-		_ = writer.text(map[string]any{"type": "exit", "code": 0})
-		cancel()
+	if !snapState.matchesTarget(cfg) || !verifyOwnership() {
+		detachExit()
 		return
 	}
-	emitPaneSize(snapState)
+	emitPaneSize(snapState, 0)
 	initBytes := captureTmuxPaneSnapshot(runCtx, cfg, snapState)
+	if !verifyOwnership() {
+		return
+	}
 	snapMu.Lock()
 	var flushErr error
 	if len(initBytes) > 0 {
 		flushErr = writer.write(websocket.BinaryMessage, initBytes)
 	}
-	if flushErr == nil {
-		for _, chunk := range bufferedOut {
-			if err := writer.write(websocket.BinaryMessage, chunk); err != nil {
-				flushErr = err
-				break
-			}
+	for _, chunk := range bufferedOut {
+		if flushErr != nil {
+			break
 		}
+		flushErr = writer.write(websocket.BinaryMessage, chunk)
 	}
-	bufferedOut = nil
-	snapReady = true
+	bufferedOut, snapReady = nil, true
 	snapMu.Unlock()
 	if flushErr != nil {
 		cancel()
@@ -344,9 +356,8 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		switch msgType {
 		case websocket.BinaryMessage:
-			if !verifyOwnership(false) {
-				_ = writer.text(map[string]any{"type": "exit", "code": 0})
-				cancel()
+			if !verifyOwnership() {
+				detachExit()
 				return
 			}
 			filtered := stripTmuxClientProbeRepliesWithCPR(data, hasRecentCPRProbe())
@@ -354,8 +365,7 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if detached.Load() {
-				_ = writer.text(map[string]any{"type": "exit", "code": 0})
-				cancel()
+				detachExit()
 				return
 			}
 			if err := sendHexKeys(sendCmd, cfg.PaneID, filtered); err != nil {
@@ -364,27 +374,127 @@ func (s *Server) handlePaneStream(w http.ResponseWriter, r *http.Request) {
 			}
 		case websocket.TextMessage:
 			var ctrl termControlMsg
-			if err := json.Unmarshal(data, &ctrl); err == nil {
-				if ctrl.Type == "resize" && ctrl.Cols >= 20 && ctrl.Rows >= 5 {
-					st := queryTmuxPaneState(runCtx, cfg)
-					if !st.matchesTarget(cfg) {
-						detached.Store(true)
-						_ = writer.text(map[string]any{"type": "exit", "code": 0})
-						cancel()
-						return
-					}
-					if st.Resizable && (ctrl.Cols != st.Cols || ctrl.Rows != st.Rows) {
-						if resizeIfDetached(ctrl.Cols, ctrl.Rows) {
-							emitPaneSize(queryTmuxPaneState(runCtx, cfg))
-						}
-					} else {
-						emitPaneSize(st)
-					}
-					continue
-				}
+			if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "resize" && ctrl.Cols > 0 && ctrl.Rows > 0 {
+				resizeWorker.enqueue(ctrl.Cols, ctrl.Rows, ctrl.Seq)
 			}
 		}
 	}
+}
+
+type paneResizeReq struct {
+	cols int
+	rows int
+	seq  uint64
+}
+
+type paneResizeCoalescer struct {
+	mu         sync.Mutex
+	pending    paneResizeReq
+	hasPending bool
+	closed     bool
+	wake       chan struct{}
+	done       chan struct{}
+}
+
+func startPaneResizeCoalescer(ctx context.Context, apply func(*paneResizeCoalescer, paneResizeReq) bool) *paneResizeCoalescer {
+	c := &paneResizeCoalescer{
+		wake: make(chan struct{}, 1),
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(c.done)
+		for {
+			req, ok := c.waitPending(ctx)
+			if !ok {
+				return
+			}
+			if !apply(c, req) {
+				return
+			}
+		}
+	}()
+	return c
+}
+
+func (c *paneResizeCoalescer) enqueue(cols, rows int, seq uint64) {
+	if cols <= 0 || rows <= 0 {
+		return
+	}
+	cols, rows = int(clampUint16(cols, 20, 400)), int(clampUint16(rows, 5, 200))
+	c.mu.Lock()
+	if !c.closed && (seq == 0 || !c.hasPending || seq >= c.pending.seq) {
+		c.pending = paneResizeReq{cols: cols, rows: rows, seq: seq}
+		c.hasPending = true
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *paneResizeCoalescer) hasPendingNow() bool {
+	c.mu.Lock()
+	v := c.hasPending && !c.closed
+	c.mu.Unlock()
+	return v
+}
+
+func (c *paneResizeCoalescer) takePending() (paneResizeReq, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasPending || c.closed {
+		return paneResizeReq{}, false
+	}
+	req := c.pending
+	c.hasPending = false
+	return req, true
+}
+
+func (c *paneResizeCoalescer) waitPending(ctx context.Context) (paneResizeReq, bool) {
+	for {
+		c.mu.Lock()
+		if c.closed || ctx.Err() != nil {
+			c.mu.Unlock()
+			return paneResizeReq{}, false
+		}
+		if c.hasPending {
+			req := c.pending
+			c.hasPending = false
+			c.mu.Unlock()
+			return req, true
+		}
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return paneResizeReq{}, false
+		case <-c.wake:
+		}
+	}
+}
+
+func (c *paneResizeCoalescer) stop() {
+	c.mu.Lock()
+	c.closed = true
+	c.hasPending = false
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+	c.mu.Unlock()
+	<-c.done
+}
+
+func isTmuxLayoutEvent(line string) bool {
+	for _, prefix := range []string{
+		"%layout-change ", "%window-pane-changed ", "%window-close ",
+		"%unlinked-window-close ", "%session-window-changed ", "%window-add ",
+	} {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 var tmuxClientProbeReplyRe = regexp.MustCompile(
@@ -442,7 +552,7 @@ func (st tmuxPaneState) matchesTarget(cfg service.PaneStreamConfig) bool {
 }
 
 func runTmuxPaneQuery(ctx context.Context, cfg service.PaneStreamConfig, args ...string) ([]byte, error) {
-	argv := []string{}
+	argv := []string{"-u"}
 	if cfg.Socket != "" {
 		argv = append(argv, "-S", cfg.Socket)
 	}
@@ -522,9 +632,10 @@ func restoreTmuxWindowSizeOption(ctx context.Context, cfg service.PaneStreamConf
 }
 
 func resizeDetachedTmuxWindow(ctx context.Context, cfg service.PaneStreamConfig, cols, rows int) error {
-	if cols < 20 || rows < 5 || cols > 500 || rows > 200 {
+	if cols <= 0 || rows <= 0 {
 		return nil
 	}
+	cols, rows = int(clampUint16(cols, 20, 400)), int(clampUint16(rows, 5, 200))
 	target := cfg.SessionID + ":" + cfg.WindowID
 	_, err := runTmuxPaneQuery(ctx, cfg, "resize-window", "-t", target, "-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows))
 	return err
@@ -602,7 +713,10 @@ func sendHexKeys(sendCmd func(string) error, paneID string, data []byte) error {
 		end := min(len(data), offset+chunkSize)
 		chunk := data[offset:end]
 		b.Reset()
-		b.WriteString("send-keys -H -t ")
+		// Never broadcast shell input to other panes in a mixed Target.
+		b.WriteString("if-shell -F -t ")
+		b.WriteString(paneID)
+		b.WriteString(" '#{==:#{synchronize-panes},0}' 'send-keys -H -t ")
 		b.WriteString(paneID)
 		var pair [2]byte
 		for _, c := range chunk {
@@ -610,6 +724,7 @@ func sendHexKeys(sendCmd func(string) error, paneID string, data []byte) error {
 			b.WriteByte(' ')
 			b.Write(pair[:])
 		}
+		b.WriteByte('\'')
 		if err := sendCmd(b.String()); err != nil {
 			return err
 		}

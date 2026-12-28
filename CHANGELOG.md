@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.11.0 - 2026-12-28
+
+### Before upgrading
+
+- Keep the previous binary and copies of your config and saved queries. Use the [v0.11.0 release archive](https://github.com/agentswitch-org/ax/releases/tag/v0.11.0), the standalone installer or the Homebrew `agentswitch-org/ax/ax` cask. Check `ax version --json`. See [installation and rollback](README.md#updates).
+- Update agent hosts and restart their connectors before updating the gateway. Remote AXQL writes and transcript queries require matching schemas. If they differ, upgrade both ends and preview again. A successful inventory read doesn't prove compatibility.
+- Installing `ax` doesn't restart running supervisors. Inspect with `ax supervisor status ID`. From another terminal, `ax supervisor upgrade ID --run-id RUN_ID` previews a restart of an idle, saved local Session. AX must verify that the harness's native resume command selects that exact Session. A custom command that continues the latest conversation doesn't qualify. Save drafts before confirming. If refused, [check the run and saved history](README.md#attach-and-detach) before a manual restart.
+- Forks are strict by default. Only an explicit `allow_loss: true` in HTTP or MCP permits lossy conversion. If an older destination connector can't enforce a strict fork, AX refuses before writing. Upgrade that connector before retrying.
+
+### AXQL migration and worksheet
+
+- [Migrate pre-release SQL](AXQL.md#axql-schema-changes-no-aliases) in scripts, saved queries, drafts and presets. Every source now uses `id`, not `key`. Join `session_id` to `sessions.id` and `location_id` to `locations.id`. Peer Session IDs include `host/`, including in `UPDATE` predicates. There are no aliases or automatic rewrites. Response `keys`, `session_keys` and inventory `axql_key` are unchanged.
+- [Review quoted `LIKE` and `ILIKE` patterns](AXQL.md#review-stored-like-patterns). `%` and `_` now match any length and one character respectively. Use `=` or explicit `ESCAPE` for literal matches. AX blocks ambiguous stored patterns, but pipes, inline SQL and API calls use the new rules immediately. Check matching IDs with a local `SELECT` before cleanup.
+- AXQL runs read-only SQLite `SELECT` and `WITH` over authorized snapshots. Generic results are inspection-only. Press `;` in `ax pick` to open the worksheet. In results, `a` applies an eligible Session, Location or Host filter. Switching modes alone never runs SQL or applies a filter.
+- [Choose an editor](AXQL.md#editing-and-navigation) under `[axql]`. The default `auto` looks for Neovim 0.10+, Vim, vi and nano, with `builtin` as fallback. Neovim loads your config. On Unix, Vim, vi and nano keep their own keys until you save and exit to review in AX. Saving never runs SQL.
+- Review saved files with `ax query --list` and `ax query --edit NAME`. `ax query --saved NAME` runs one statement. Load a multi-statement file (8 KiB max) in the worksheet with `Ctrl-O` in Neovim or `builtin`. `Ctrl-R` or `Shift+Enter` runs the current statement or up to 32 selected statements in order. Each write needs separate confirmation. An error or cancellation stops the rest without undoing earlier writes.
+- `J`/`K` move down/up between visible worksheet, results and detail panes without wrapping. Use Normal mode in `builtin` and Neovim, where these replace join and lookup in the AXQL buffer. From results, `Ctrl-D`/`Ctrl-U` scroll detail. Use `v` for a page rectangle, `V` for columns across all pages of the active `SELECT`, and `y` to copy (4 MiB max). On a pending write, `y` without a selection opens review.
+- Build a picker with the [public API](API.md#query-with-axql) or [JavaScript SDK](internal/serve/ui/js/README.md). Match `locations.id` to inventory `axql_key` for display, not actions. Discover MCP permissions with `ax_query_schema` before using `ax_query`.
+
+### Sessions and Locations
+- In the terminal picker, `c` and `C` can start a fresh Session in a saved closed local Location. Choose the grey row in Locations or the **closed** entry in the destination list.
+- Switching focus or clicking between attached terminals no longer changes the harness layout. Typing in another terminal still fits the shared grid to that terminal. Existing runs need an updated supervisor.
+- All returns local and reachable results even when a peer is offline. Choose Host: local or pass `--local` to skip peers. Preview and confirm cleanup to archive stopped local Sessions only.
+- `SELECT * FROM hosts` shows connection status and contact times. The local CLI and picker remember verified machines after disconnection or removal, starting with the first report recorded by this version. HTTP does not expose private machine history.
+- Backup verification and restore now check the same record identity and contents. On macOS, OMP overwrite retains the old journal for recovery. Keep OMP closed and inspect both files before resuming.
+- On macOS and Linux, AgentSwitch can keep a supported interactive harness running without a terminal. Use `ax attach ID` to join it here and `Ctrl+]` to detach. Terminals scroll independently but share input, the draft and one terminal size. Closing the last terminal doesn't stop the agent.
+- Resume supported, stopped history with `ax attach ID` to start a managed run. AgentSwitch won't take over a running external terminal. Check `ax inspect ID --json` for the run and its capabilities before sending input.
+- In the picker, `Enter` or `E` focuses an already-open pane or tab in the same client first, even from a fresh split. If the Session isn’t open there, use the calling split or open a new window or tab in the current workspace. In tmux, Tern and Rex popups, opening in a split requires a blank, idle prompt in a new zsh shell with [the shell integration](integrations/zsh/ax.zsh). A busy shell or unsent draft stays untouched. Use `ax attach ID` to join here explicitly.
+- `L` reveals the Session's Location. For a managed Session, `M` chooses a preferred attached Location without moving the harness or any client.
+- Live Locations now includes running workers by default in the terminal and desktop Web. Phones start on Live + subagents. Choose Top-level or Live top-level to hide workers. Filter by project or connection history under **Projects** or **Clients** in Locations.
+- **Client** now labels the terminal type (tmux, Tern, Rex and others) in the picker and Web. Use `X` to filter or `b` to group by Client. Config keys `mux` and `muxes`, the `mux` group ID and the AXQL `mux` column are unchanged.
+- Use `U` in the terminal picker or `Y` on Web to change supported approval modes. A required restart stops if the supervisor cannot verify that the run is idle and draft-free. Each client must rejoin the new run.
+- Connect an editor to a running Session with `ax acp`, or use the JavaScript SDK for the v1 Session API. See [API.md](API.md) for prerequisites and examples.
+- Direct local Tern panes can show native chat with an independent draft. Press `Ctrl+T` for the real terminal, then `Ctrl+]` to return. Set `tern_native_chat = false` to use the terminal only.
+- Tern native chat refuses to switch Sessions or detach with an unsent draft. Send it or copy and clear it first. Program Resume registers a verified Session even while idle and keeps its viewer record on shutdown, not the draft.
+- Select text and open links normally when the harness isn't using the mouse. `Ctrl-s w` toggles AX wheel capture in one terminal. `Shift-PageUp`, `Shift-PageDown` and `Shift-End` work without it.
+- To restore mouse selection on an older run, detach with `Ctrl+]` and reconnect with the updated `ax attach ID`. No harness restart is needed. Clipboard requests go only to the active terminal.
+- Background terminals wrap ordinary streamed text at their own width. Full-screen apps share one grid. Supported terminals can redisplay bounded inline Kitty and Sixel images on reconnect.
+- Reconnect with the updated terminal client to combine fragmented synchronized redraws. Rendering can still vary by terminal and application.
+- Native terminals can receive limited main-screen scrollback on attach or reconnect, and background viewers can follow new rows as they scroll offscreen. This requires an updated supervisor, not just a viewer reconnect. Tern native chat has separate transcript history.
+- In Web, **Stage in PTY** and **Send** cannot overlap on the same Session, including while a send waits for uploads. If delivery is uncertain, check the PTY before choosing **Restore** manually.
+- The JavaScript SDK rejects unsafe integers even in dynamic AXQL results. Use `CAST(value AS TEXT)` in SQL to preserve exact digits.
+
+## 0.10.5 - 2026-12-22
+
+- Choosing a remote Host in the terminal picker shows saved Sessions even without a live Target. Copy marked Session IDs in display order.
+- Visit remote Sessions in verified local Tern SSH tabs, reopen exited connections and use a portable terminal type for SSH.
+
 ## 0.10.4 - 2026-12-22
 
 - Live includes running harnesses, even when idle. The picker now shows the saved Session and its actual Target when AX can verify a restored OMP conversation. Updated reflects activity, not the age of the process.

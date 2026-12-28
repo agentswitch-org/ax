@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/wire"
 	"github.com/gorilla/websocket"
 )
@@ -35,6 +36,7 @@ type PTYResizeHandler func(streamID uint64, cols, rows uint16)
 type PTYCloseHandler func(streamID uint64, exitCode int, errMsg string)
 
 type PTYEvent struct {
+	Ready    bool
 	Data     []byte
 	Closed   bool
 	ExitCode int
@@ -64,34 +66,39 @@ func (s *PTYStream) ConsumeBytes(n int) {
 	s.mu.Unlock()
 }
 
-func (s *PTYStream) Write(data []byte) error {
+func (s *PTYStream) isClosed() bool {
 	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *PTYStream) Write(data []byte) error {
+	if s.isClosed() {
 		return ErrClosed
 	}
 	for len(data) > 0 {
-		chunk := data
-		if len(chunk) > MaxPTYChunkBytes {
-			chunk = chunk[:MaxPTYChunkBytes]
-		}
-		if err := s.conn.SendFrame(Frame{Type: FramePTYData, StreamID: s.ID, Data: chunk}); err != nil {
+		n := min(len(data), MaxPTYChunkBytes)
+		if err := s.conn.SendFrame(Frame{Type: FramePTYData, StreamID: s.ID, Data: data[:n]}); err != nil {
 			return err
 		}
-		data = data[len(chunk):]
+		data = data[n:]
 	}
 	return nil
 }
 
 func (s *PTYStream) Resize(cols, rows uint16) error {
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	if s.isClosed() {
 		return ErrClosed
 	}
 	return s.conn.SendFrame(Frame{Type: FramePTYResize, StreamID: s.ID, Cols: cols, Rows: rows})
+}
+
+func (s *PTYStream) closeLocalLocked(reason string) {
+	s.closed = true
+	close(s.events)
+	s.mu.Unlock()
+	_ = s.conn.SendFrame(Frame{Type: FramePTYClose, StreamID: s.ID, Error: reason})
+	s.conn.removePTYStream(s.ID)
 }
 
 func (s *PTYStream) Close() {
@@ -100,11 +107,7 @@ func (s *PTYStream) Close() {
 		s.mu.Unlock()
 		return
 	}
-	s.closed = true
-	close(s.events)
-	s.mu.Unlock()
-	_ = s.conn.SendFrame(Frame{Type: FramePTYClose, StreamID: s.ID})
-	s.conn.removePTYStream(s.ID)
+	s.closeLocalLocked("")
 }
 
 func (s *PTYStream) deliver(ev PTYEvent) {
@@ -124,11 +127,7 @@ func (s *PTYStream) deliver(ev PTYEvent) {
 		return
 	}
 	if len(ev.Data) > MaxPTYChunkBytes || s.queuedBytes+len(ev.Data) > MaxPTYQueueBytes {
-		s.closed = true
-		close(s.events)
-		s.mu.Unlock()
-		_ = s.conn.SendFrame(Frame{Type: FramePTYClose, StreamID: s.ID, Error: "terminal stream backpressure limit exceeded"})
-		s.conn.removePTYStream(s.ID)
+		s.closeLocalLocked("terminal stream backpressure limit exceeded")
 		return
 	}
 	select {
@@ -136,11 +135,7 @@ func (s *PTYStream) deliver(ev PTYEvent) {
 		s.queuedBytes += len(ev.Data)
 		s.mu.Unlock()
 	default:
-		s.closed = true
-		close(s.events)
-		s.mu.Unlock()
-		_ = s.conn.SendFrame(Frame{Type: FramePTYClose, StreamID: s.ID, Error: "terminal stream queue full"})
-		s.conn.removePTYStream(s.ID)
+		s.closeLocalLocked("terminal stream queue full")
 	}
 }
 
@@ -164,6 +159,7 @@ type Conn struct {
 	inflight  map[uint64]context.CancelFunc
 	ptyMap    map[uint64]*PTYStream
 	rpcSem    chan struct{}
+	feedSem   chan struct{}
 	nextID    atomic.Uint64
 	nextPTY   atomic.Uint64
 	closed    chan struct{}
@@ -189,6 +185,7 @@ func NewConn(ws *websocket.Conn, h Handlers) *Conn {
 		inflight:  map[uint64]context.CancelFunc{},
 		ptyMap:    map[uint64]*PTYStream{},
 		rpcSem:    make(chan struct{}, MaxConcurrentRPCs),
+		feedSem:   make(chan struct{}, 4),
 		closed:    make(chan struct{}),
 		handlers:  h,
 		pingEvery: pingEvery,
@@ -205,22 +202,13 @@ func (c *Conn) Close() error {
 		close(c.closed)
 		err = c.ws.Close()
 		c.mu.Lock()
-		for id, ch := range c.pending {
-			delete(c.pending, id)
+		pending, inflight, streams := c.pending, c.inflight, c.ptyMap
+		c.pending, c.inflight, c.ptyMap = map[uint64]chan Frame{}, map[uint64]context.CancelFunc{}, map[uint64]*PTYStream{}
+		c.mu.Unlock()
+		for _, ch := range pending {
 			close(ch)
 		}
-		cancels := make([]context.CancelFunc, 0, len(c.inflight))
-		for id, cancel := range c.inflight {
-			delete(c.inflight, id)
-			cancels = append(cancels, cancel)
-		}
-		streams := make([]*PTYStream, 0, len(c.ptyMap))
-		for id, st := range c.ptyMap {
-			delete(c.ptyMap, id)
-			streams = append(streams, st)
-		}
-		c.mu.Unlock()
-		for _, cancel := range cancels {
+		for _, cancel := range inflight {
 			cancel()
 		}
 		for _, st := range streams {
@@ -299,6 +287,24 @@ func (c *Conn) sendPing() error {
 		return err
 	}
 	return c.ws.WriteMessage(websocket.PingMessage, nil)
+}
+
+func (c *Conn) lookupPTY(streamID uint64, remove bool) *PTYStream {
+	c.mu.Lock()
+	st := c.ptyMap[streamID]
+	if remove && st != nil {
+		delete(c.ptyMap, streamID)
+	}
+	c.mu.Unlock()
+	return st
+}
+
+func (c *Conn) closePTY(streamID uint64, streamExit, handlerExit int, errMsg string) {
+	if st := c.lookupPTY(streamID, true); st != nil {
+		st.deliver(PTYEvent{Closed: true, ExitCode: streamExit, Error: errMsg})
+	} else if c.handlers.OnPTYClose != nil {
+		c.handlers.OnPTYClose(streamID, handlerExit, errMsg)
+	}
 }
 
 func (c *Conn) ReadFrame() (Frame, error) {
@@ -402,15 +408,20 @@ func (c *Conn) Run(ctx context.Context) error {
 		case FrameRPCReq:
 			if c.handlers.OnRPC != nil {
 				req := f
+				// Optional snapshots must not consume ordinary RPC capacity.
+				sem := c.rpcSem
+				if req.Method == MethodAgentFeed {
+					sem = c.feedSem
+				}
 				select {
-				case c.rpcSem <- struct{}{}:
+				case sem <- struct{}{}:
 					rpcCtx, rpcCancel := context.WithCancel(runCtx)
 					c.mu.Lock()
 					c.inflight[req.ID] = rpcCancel
 					c.mu.Unlock()
 					go func() {
 						defer func() {
-							<-c.rpcSem
+							<-sem
 							rpcCancel()
 							c.mu.Lock()
 							delete(c.inflight, req.ID)
@@ -434,28 +445,19 @@ func (c *Conn) Run(ctx context.Context) error {
 					_ = c.SendFrame(Frame{Type: FramePTYClose, StreamID: f.StreamID, Error: err.Error()})
 					continue
 				}
-				c.handlers.OnPTYOpen(runCtx, f.StreamID, req)
+				c.handlers.OnPTYOpen(caller.Remote(runCtx, f.Client, "relay"), f.StreamID, req)
+			}
+		case FramePTYReady:
+			if st := c.lookupPTY(f.StreamID, false); st != nil {
+				st.deliver(PTYEvent{Ready: true})
 			}
 		case FramePTYData:
 			if len(f.Data) > MaxPTYChunkBytes {
-				c.mu.Lock()
-				st := c.ptyMap[f.StreamID]
-				if st != nil {
-					delete(c.ptyMap, f.StreamID)
-				}
-				c.mu.Unlock()
-				if st != nil {
-					st.deliver(PTYEvent{Closed: true, Error: "terminal frame exceeds chunk limit"})
-				} else if c.handlers.OnPTYClose != nil {
-					c.handlers.OnPTYClose(f.StreamID, -1, "terminal frame exceeds chunk limit")
-				}
+				c.closePTY(f.StreamID, 0, -1, "terminal frame exceeds chunk limit")
 				_ = c.SendFrame(Frame{Type: FramePTYClose, StreamID: f.StreamID, Error: "terminal frame exceeds chunk limit"})
 				continue
 			}
-			c.mu.Lock()
-			st := c.ptyMap[f.StreamID]
-			c.mu.Unlock()
-			if st != nil {
+			if st := c.lookupPTY(f.StreamID, false); st != nil {
 				st.deliver(PTYEvent{Data: f.Data})
 			} else if c.handlers.OnPTYData != nil {
 				c.handlers.OnPTYData(f.StreamID, f.Data)
@@ -465,22 +467,26 @@ func (c *Conn) Run(ctx context.Context) error {
 				c.handlers.OnPTYResize(f.StreamID, f.Cols, f.Rows)
 			}
 		case FramePTYClose:
-			c.mu.Lock()
-			st := c.ptyMap[f.StreamID]
-			if st != nil {
-				delete(c.ptyMap, f.StreamID)
-			}
-			c.mu.Unlock()
-			if st != nil {
-				st.deliver(PTYEvent{Closed: true, ExitCode: f.ExitCode, Error: f.Error})
-			} else if c.handlers.OnPTYClose != nil {
-				c.handlers.OnPTYClose(f.StreamID, f.ExitCode, f.Error)
-			}
+			c.closePTY(f.StreamID, f.ExitCode, f.ExitCode, f.Error)
 		}
 	}
 }
 
+// Keep attribution out of payloads (including strict legacy decoders), polls,
+// and the connection-wide context shared by concurrent RPCs.
+func attributedRPC(method string) bool {
+	switch method {
+	case MethodSend, MethodStageDraft, MethodLaunch, MethodResume, MethodStartTerminal, MethodSetPermissions, MethodControlRun,
+		MethodForkLocal, MethodImportIR, MethodImportIRCommit:
+		return true
+	}
+	return false
+}
+
 func (c *Conn) dispatchRPC(ctx context.Context, req Frame) {
+	if attributedRPC(req.Method) {
+		ctx = caller.Remote(ctx, req.Client, "relay")
+	}
 	res, err := c.handlers.OnRPC(ctx, req.Method, req.Payload)
 	// The client may have left a chat for New Session during a slow read.
 	// Don't queue its abandoned transcript ahead of the host check.
@@ -545,7 +551,11 @@ func (c *Conn) Call(ctx context.Context, method string, req any, resp any) error
 	}
 	c.mu.Unlock()
 
-	if err := c.SendFrameCtx(ctx, Frame{Type: FrameRPCReq, ID: id, Method: method, Payload: payload}); err != nil {
+	frame := Frame{Type: FrameRPCReq, ID: id, Method: method, Payload: payload}
+	if attributedRPC(method) {
+		frame.Client = caller.Ref(ctx)
+	}
+	if err := c.SendFrameCtx(ctx, frame); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
@@ -587,7 +597,7 @@ func (c *Conn) SendReport(rep wire.Report) error {
 	return c.SendFrame(Frame{Type: FrameReport, Payload: raw})
 }
 
-func (c *Conn) OpenPTY(req PTYOpenReq) (*PTYStream, error) {
+func (c *Conn) OpenPTY(ctx context.Context, req PTYOpenReq) (*PTYStream, error) {
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -612,7 +622,7 @@ func (c *Conn) OpenPTY(req PTYOpenReq) (*PTYStream, error) {
 	c.ptyMap[streamID] = st
 	c.mu.Unlock()
 
-	if err := c.SendFrame(Frame{Type: FramePTYOpen, StreamID: streamID, Payload: raw}); err != nil {
+	if err := c.SendFrameCtx(ctx, Frame{Type: FramePTYOpen, StreamID: streamID, Payload: raw, Client: caller.Ref(ctx)}); err != nil {
 		c.removePTYStream(streamID)
 		return nil, err
 	}

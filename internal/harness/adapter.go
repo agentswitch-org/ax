@@ -44,7 +44,7 @@ type BinaryMatcher interface {
 
 // PaneMatcher enriches raw Layer-2 mux panes with live Session identity.
 type PaneMatcher interface {
-	NeedsOpenFDs(p mux.Pane) bool
+	NeedsOpenFDs(p mux.Pane, harnesses []config.Harness) bool
 	IdentifyPanes(panes []mux.Pane, harnesses []config.Harness, batch map[int]live.ProcOpenFiles)
 }
 
@@ -92,14 +92,18 @@ func Register(a Adapter) {
 	}
 }
 
-// Lookup resolves a harness adapter by format or name, falling back to generic.
-func Lookup(formatOrName string) Adapter {
+func lookupExact(key string) Adapter {
 	regMu.RLock()
 	defer regMu.RUnlock()
-	if a, ok := byFormat[formatOrName]; ok {
+	if a, ok := byFormat[key]; ok {
 		return a
 	}
-	if a, ok := byName[formatOrName]; ok {
+	return byName[key]
+}
+
+// Lookup resolves a harness adapter by format or name, falling back to generic.
+func Lookup(formatOrName string) Adapter {
+	if a := lookupExact(formatOrName); a != nil {
 		return a
 	}
 	return genericAdapter{}
@@ -120,15 +124,6 @@ func ForHarness(h config.Harness) Adapter {
 	return genericAdapter{}
 }
 
-func lookupExact(key string) Adapter {
-	regMu.RLock()
-	defer regMu.RUnlock()
-	if a, ok := byFormat[key]; ok {
-		return a
-	}
-	return byName[key]
-}
-
 // Builtins returns all registered adapters in registration order.
 func Builtins() []Adapter {
 	regMu.RLock()
@@ -141,31 +136,45 @@ func Builtins() []Adapter {
 }
 
 func init() {
-	Register(claudeAdapter{})
-	Register(codexAdapter{})
-	Register(piAdapter{})
-	Register(ompAdapter{})
-	Register(opencodeAdapter{})
-	Register(grokAdapter{})
-	Register(antigravityAdapter{})
+	for _, a := range builtinAdapters() {
+		Register(a)
+	}
 	mux.SetPaneIdentifier(IdentifyPanes)
+	mux.SetConfigPaneIdentifier(IdentifyPanesForConfig, IdentifyExternalPanesForConfig)
 }
 
 // IdentifyPanes resolves live session ownership across all registered built-in
 // and enabled external harness adapters using a single batched FD snapshot.
 func IdentifyPanes(panes []mux.Pane, harnesses []config.Harness) {
+	identifyPanes(panes, harnesses, nil)
+}
+
+// IdentifyPanesForConfig resolves live session ownership using cfg for
+// external harness adapters instead of process-global adapter state.
+func IdentifyPanesForConfig(panes []mux.Pane, cfg config.Config) {
+	identifyPanes(panes, cfg.Harnesses, &cfg)
+}
+
+// IdentifyExternalPanesForConfig runs only config-scoped external harness pane
+// identification without repeating built-in FD scans.
+func IdentifyExternalPanesForConfig(panes []mux.Pane, cfg config.Config) {
+	if len(panes) > 0 {
+		identifyExternalPanes(panes, cfg.Harnesses, &cfg)
+	}
+}
+
+func identifyPanes(panes []mux.Pane, harnesses []config.Harness, cfg *config.Config) {
 	if len(panes) == 0 {
 		return
 	}
 	adapters := Builtins()
 	var fdPIDs []int
-	for i := range panes {
-		p := panes[i]
+	for _, p := range panes {
 		if p.PID <= 0 {
 			continue
 		}
 		for _, a := range adapters {
-			if pm, ok := a.(PaneMatcher); ok && pm.NeedsOpenFDs(p) {
+			if pm, ok := a.(PaneMatcher); ok && pm.NeedsOpenFDs(p, harnesses) {
 				fdPIDs = append(fdPIDs, p.PID)
 				break
 			}
@@ -173,35 +182,33 @@ func IdentifyPanes(panes []mux.Pane, harnesses []config.Harness) {
 	}
 	batch := live.BatchOpenFiles(fdPIDs)
 	for _, a := range adapters {
-		if pm, ok := a.(PaneMatcher); ok {
-			prevIDs := make([]string, len(panes))
+		pm, ok := a.(PaneMatcher)
+		if !ok {
+			continue
+		}
+		prevIDs := make([]string, len(panes))
+		for i := range panes {
+			prevIDs[i] = panes[i].SessionID
+		}
+		pm.IdentifyPanes(panes, harnesses, batch)
+		// These matchers verify the newly reported identity themselves.
+		// Other ID changes invalidate any earlier verification.
+		if f := a.Format(); f != "codex" && f != "pi" && f != "omp" {
 			for i := range panes {
-				prevIDs[i] = panes[i].SessionID
-			}
-			pm.IdentifyPanes(panes, harnesses, batch)
-			// These matchers verify the newly reported identity themselves.
-			// Other ID changes invalidate any earlier verification.
-			if a.Format() != "codex" && a.Format() != "pi" && a.Format() != "omp" {
-				for i := range panes {
-					if panes[i].SessionID != prevIDs[i] {
-						panes[i].SessionVerified = false
-					}
+				if panes[i].SessionID != prevIDs[i] {
+					panes[i].SessionVerified = false
 				}
 			}
 		}
 	}
-	identifyExternalPanes(panes, harnesses)
+	identifyExternalPanes(panes, harnesses, cfg)
 }
 
 // MatchBinary checks whether argv0 belongs to harness h.
 func MatchBinary(argv0 string, h config.Harness) bool {
-	base := filepath.Base(argv0)
-	trimmed := strings.TrimSuffix(base, ".exe")
-	if len(h.ResumeArgv) > 0 {
-		want := strings.TrimSuffix(filepath.Base(h.ResumeArgv[0]), ".exe")
-		if strings.EqualFold(trimmed, want) {
-			return true
-		}
+	trimmed := strings.TrimSuffix(filepath.Base(argv0), ".exe")
+	if len(h.ResumeArgv) > 0 && strings.EqualFold(trimmed, strings.TrimSuffix(filepath.Base(h.ResumeArgv[0]), ".exe")) {
+		return true
 	}
 	if bm, ok := ForHarness(h).(BinaryMatcher); ok {
 		return bm.MatchBinary(argv0)
@@ -228,20 +235,22 @@ func CheckAttachBusy(h config.Harness, s session.Session) error {
 
 // ObserveState queries the harness adapter for live runtime signals.
 func ObserveState(s session.Session, pid int, start time.Time) (StateOverlay, bool) {
-	format := cmp.Or(s.Format, s.Harness)
-	if obs, ok := Lookup(format).(RuntimeObserver); ok {
+	return ObserveStateWithConfig(config.Config{}, s, pid, start)
+}
+
+// ObserveStateWithConfig queries the harness adapter for live runtime signals
+// using cfg for external harness adapters instead of global adapter state.
+func ObserveStateWithConfig(cfg config.Config, s session.Session, pid int, start time.Time) (StateOverlay, bool) {
+	if obs, ok := Lookup(cmp.Or(s.Format, s.Harness)).(RuntimeObserver); ok {
 		return obs.ObserveState(s, pid, start)
 	}
-	return observeExternalState(s, pid, start)
+	return observeExternalState(cfg, s, pid, start)
 }
 
 // FilterPermissionArgs strips identity and previous permission-mode flags while
 // preserving safe interactive flags across a permission toggle relaunch.
 func FilterPermissionArgs(format string, args, skipWords, guardedWords []string) ([]string, bool) {
-	var filter PermissionArgFilter
-	if pf, ok := Lookup(format).(PermissionArgFilter); ok {
-		filter = pf
-	}
+	filter, _ := Lookup(format).(PermissionArgFilter)
 	var preserved []string
 	i := 0
 	if filter != nil {
@@ -263,11 +272,8 @@ func FilterPermissionArgs(format string, args, skipWords, guardedWords []string)
 			}
 		}
 		if _, next, ok := matchFlagValue(args, i,
-			"--model", "-m",
-			"--effort", "--reasoning-effort",
-			"--agent", "--add-dir", "--tools",
-			"--allowedTools", "--allowed-tools", "--allow",
-			"--project",
+			"--model", "-m", "--effort", "--reasoning-effort", "--agent",
+			"--add-dir", "--tools", "--allowedTools", "--allowed-tools", "--allow", "--project",
 		); ok {
 			preserved = append(preserved, args[i:next]...)
 			i = next
@@ -282,8 +288,7 @@ func FilterPermissionArgs(format string, args, skipWords, guardedWords []string)
 		}
 		switch args[i] {
 		case "--no-memory", "--no-subagents", "--disable-web-search", "--no-plan",
-			"--search", "--no-alt-screen", "--no-daemon", "--worktree",
-			"--debug", "--verbose":
+			"--search", "--no-alt-screen", "--no-daemon", "--worktree", "--debug", "--verbose":
 			preserved = append(preserved, args[i])
 			i++
 			continue
@@ -310,8 +315,5 @@ func matchFlagValue(args []string, i int, names ...string) (val string, next int
 }
 
 func matchExactSequence(args []string, i int, seq []string) bool {
-	if len(seq) == 0 || i+len(seq) > len(args) {
-		return false
-	}
-	return slices.Equal(args[i:i+len(seq)], seq)
+	return len(seq) > 0 && i+len(seq) <= len(args) && slices.Equal(args[i:i+len(seq)], seq)
 }

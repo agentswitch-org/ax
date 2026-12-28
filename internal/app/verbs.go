@@ -14,12 +14,12 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/follow"
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
-	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/metrics"
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -76,24 +76,15 @@ func (a App) Tag(args []string) {
 		exitOnError(fmt.Errorf("unexpected argument %q", pos[0]), 2, "ax tag:")
 	}
 
-	exitOnError(meta.Update(id, func(m *meta.Meta) {
-		if name != nil {
-			m.Name = *name
-		}
-		if group != nil {
-			m.Group = *group
-		}
-
-		for _, l := range add {
-			m.Labels = session.EditLabels(m.Labels, l)
-		}
-		for _, l := range rm {
-			m.Labels = session.EditLabels(m.Labels, "-"+l)
-		}
-	}), 1, "ax:")
+	// A launch can be tagged before its transcript is indexed. Keep the
+	// CLI's resolved ID, including AX_SESSION_ID, rather than resolving twice.
+	_, err = service.UpdateLocalMeta(session.Session{Details: session.Details{ID: id}}, mux.Pane{}, service.MetaPatch{
+		Name: name, Group: group, AddLabels: add, RemoveLabels: rm,
+	})
+	exitOnError(err, 1, "ax:")
 }
 
-func parseSendArgs(args []string) (id, text string, stdin, noEnter, interrupt, hasText bool, err error) {
+func parseSendArgs(args []string) (id, text string, stdin, noEnter, interrupt, hasText, noResume bool, err error) {
 	var pos []string
 	afterDashDash := false
 	for i := 0; i < len(args); i++ {
@@ -109,6 +100,9 @@ func parseSendArgs(args []string) (id, text string, stdin, noEnter, interrupt, h
 			case "--stdin":
 				stdin = true
 				continue
+			case "--no-resume":
+				noResume = true
+				continue
 			case "--no-enter":
 				noEnter = true
 				continue
@@ -118,7 +112,7 @@ func parseSendArgs(args []string) (id, text string, stdin, noEnter, interrupt, h
 			}
 			if strings.HasPrefix(arg, "-") {
 				if len(pos) == 0 {
-					return "", "", false, false, false, false, fmt.Errorf("unknown flag %q", arg)
+					return "", "", false, false, false, false, false, fmt.Errorf("unknown flag %q", arg)
 				}
 				// After <id>, an unrecognized leading "-" token begins message text.
 			}
@@ -126,17 +120,17 @@ func parseSendArgs(args []string) (id, text string, stdin, noEnter, interrupt, h
 		pos = append(pos, arg)
 	}
 	if len(pos) == 0 {
-		return "", "", false, false, false, false, fmt.Errorf("needs a session id")
+		return "", "", false, false, false, false, false, fmt.Errorf("needs a session id")
 	}
 	id = pos[0]
 	if len(pos) > 1 {
 		if stdin {
-			return "", "", false, false, false, false, fmt.Errorf("cannot combine positional text with --stdin")
+			return "", "", false, false, false, false, false, fmt.Errorf("cannot combine positional text with --stdin")
 		}
 		text = strings.Join(pos[1:], " ")
 		hasText = true
 	}
-	return id, text, stdin, noEnter, interrupt, hasText, nil
+	return id, text, stdin, noEnter, interrupt, hasText, noResume, nil
 }
 
 func (a App) Send(args []string) {
@@ -146,7 +140,7 @@ func (a App) Send(args []string) {
 		a.remoteVerb("send", host, rest, false)
 		return
 	}
-	id, text, stdin, noEnter, interrupt, hasText, err := parseSendArgs(rest)
+	id, text, stdin, noEnter, interrupt, hasText, noResume, err := parseSendArgs(rest)
 	exitOnError(err, 2, "ax send:")
 	if adopt.IsNativeID(id) {
 		exitf(1, "ax send: use `ax preview %s` to check the linked Session, then send to its Session ID", id)
@@ -159,26 +153,27 @@ func (a App) Send(args []string) {
 		hasText = true
 	}
 	cfg := loadConfig()
-	sessions := session.Index(cfg)
+	sessions := service.InputSessions(cfg, id)
 	id = resolveIDFromSessions(id, sessions)
 
-	if strings.HasPrefix(id, "%") {
+	if mux.IsRawPaneTarget(id) {
 		exitf(1, "ax send: refusing raw pane target %q; pass a verified Session ID", id)
 		return
 	}
-	submit := hasText && !noEnter && !interrupt && text != "" && !strings.HasPrefix(text, "/")
-	if !submit {
+	submit := !noResume && hasText && !noEnter && !interrupt && text != "" && !strings.HasPrefix(text, "/")
+	if !submit && !slices.ContainsFunc(sessions, func(s session.Session) bool { return s.Host == "" && s.ID == id && s.Managed }) {
 		if e, ok := live.Snapshot()[id]; ok && !live.Running(e) {
 			exitf(1, "ax: %s", notRunningHint(id))
 			return
 		}
 	}
 	svc := service.New(service.Options{
+		AllowHeadless: true,
 		Mux:           mux.ProbeForInventory(a.mux, cfg),
 		LoadConfig:    func() (config.Config, error) { return cfg, nil },
 		IndexSessions: func(config.Config) []session.Session { return sessions },
 	})
-	err = svc.Send(context.Background(), service.SendOptions{ID: id, Text: text, Enter: !noEnter && (!interrupt || hasText), Interrupt: interrupt, ResumeIfStopped: submit})
+	err = svc.Send(caller.CLISend(context.Background()), service.SendOptions{ID: id, Text: text, Enter: !noEnter && (!interrupt || hasText), Interrupt: interrupt, ResumeIfStopped: submit})
 	if err != nil {
 		if state.Terminal(id) {
 			exitf(1, "ax: %v (%s)", err, notRunningHint(id))
@@ -240,14 +235,22 @@ func (a App) Metrics(args []string) {
 }
 
 func (a App) Move(args []string) {
-	var tag, group, to string
-	ids, err := parseFlags(args, map[string]any{"--tag": &tag, "--run": &group, "--group": &group, "--to": &to}, true)
+	var tag, group, to, raw string
+	ids, err := parseFlags(args, map[string]any{"--tag": &tag, "--run": &group, "--group": &group, "--to": &to, "--location-json": &raw}, true)
 	exitOnError(err, 2, "ax move:")
 	if tag == "" && group == "" && len(ids) == 0 {
 		exitf(2, "ax move: need --tag k=v, --run R, or session ids")
 		return
 	}
-	if to == "" {
+	var dst mux.Location
+	if raw != "" {
+		var loc service.TargetLocation
+		if to != "" || json.Unmarshal([]byte(raw), &loc) != nil || !loc.ToMux().IsTarget() {
+			exitf(2, "ax move: use --location-json with an attached session_id and window_id instead of --to")
+			return
+		}
+		dst = loc.ToMux()
+	} else if to == "" {
 		switch {
 		case tag != "":
 			if _, v, ok := strings.Cut(tag, "="); ok && v != "" {
@@ -258,7 +261,7 @@ func (a App) Move(args []string) {
 		case group != "":
 			to = group
 		default:
-			exitf(2, "ax move: --to NAME required with explicit ids")
+			exitf(2, "ax move: --to NAME or --location-json JSON required with explicit ids")
 			return
 		}
 	}
@@ -268,8 +271,11 @@ func (a App) Move(args []string) {
 	switch {
 	case len(ids) > 0:
 		for _, id := range ids {
-			resolved := resolveIDFromSessions(id, sessions)
-			picked = append(picked, session.Session{Details: session.Details{ID: resolved}})
+			if s, n := resolveLocalSession(id, sessions); n == 1 {
+				picked = append(picked, session.Session{Details: session.Details{ID: s.ID}, Managed: s.Managed})
+			} else {
+				picked = append(picked, session.Session{Details: session.Details{ID: id}})
+			}
 		}
 	default:
 		for _, s := range sessions {
@@ -282,21 +288,25 @@ func (a App) Move(args []string) {
 			picked = append(picked, s)
 		}
 	}
-	moved, failed := 0, 0
-	for _, s := range picked {
-		if err := a.mux.MoveWindow(s.ID, to); err != nil {
-			fmt.Fprintf(os.Stderr, "skip %s: %v\n", short(s), err)
-			failed++
-			continue
-		}
-		fmt.Printf("moved %s -> %s\n", short(s), to)
-		moved++
-	}
-	if moved == 0 {
-		exitf(1, "ax move: nothing moved (no live Sessions matched)")
+	svc := service.New(service.Options{Mux: mux.ProbeForInventory(a.mux, cfg)})
+	if len(picked) == 0 {
+		exitf(1, "ax move: no Sessions matched")
 		return
 	}
-	if failed > 0 {
+	failed := false
+	for _, s := range picked {
+		if err := svc.MoveLive(caller.CLI(context.Background()), cfg, sessions, s.ID, to, dst); err != nil {
+			fmt.Fprintf(os.Stderr, "skip %s: %v\n", short(s), err)
+			failed = true
+			continue
+		}
+		if s.Managed {
+			fmt.Printf("preferred Location for %s -> %s\n", short(s), cmp.Or(to, dst.DisplayPath()))
+		} else {
+			fmt.Printf("moved %s -> %s\n", short(s), to)
+		}
+	}
+	if failed {
 		exitFn(1)
 	}
 }
@@ -387,7 +397,7 @@ func (a App) Read(args []string) {
 			if adoptedID := a.resolveAdoptedPaneSession(cfg, sessions, id); adoptedID != "" {
 				if realTarget, rErr := readTarget(cfg, sessions, adoptedID, o); rErr == nil {
 					ls := a.computeReadLiveStatus(cfg, sessions, realTarget)
-					readOnceWithID(id, realTarget.ID, realTarget, o, ls)
+					readOnceWithID(cfg, id, realTarget.ID, realTarget, o, ls)
 					return
 				}
 			}
@@ -404,7 +414,7 @@ func (a App) Read(args []string) {
 	if o.format == "json" {
 		ls = a.computeReadLiveStatus(cfg, sessions, target)
 	}
-	readOnce(target, o, ls)
+	readOnceWithID(cfg, target.ID, "", target, o, ls)
 }
 
 func (a App) computeReadLiveStatus(cfg config.Config, sessions []session.Session, target follow.Target) *session.LiveStatus {
@@ -428,44 +438,16 @@ func (a App) computeReadLiveStatus(cfg config.Config, sessions []session.Session
 			Database: target.Database,
 			Isolated: target.Isolated,
 		}
+	} else {
+		sess.Format = cmp.Or(sess.Format, target.Format)
+		sess.File = cmp.Or(sess.File, target.File)
+		sess.Database = cmp.Or(sess.Database, target.Database)
 	}
-	tr := session.ReadLiveStatus(cmp.Or(target.Format, sess.Format, sess.Harness), target.ID, target.File, target.Database)
-	m := mux.ProbeForInventory(a.mux, cfg)
-	var locators map[string]string
-	panePIDs := map[string]int{}
-	var livePane mux.Pane
-	if m != nil && m.Active() {
-		_, locs, inv, _ := adopt.Discover(m, sessions, cfg.HarnessNames())
-		locators = locs
-		if inv != nil {
-			if p, ok := inv.LiveSessions[sess.ID]; ok {
-				livePane = p
-			} else {
-				for _, p := range inv.Panes {
-					if p.SessionID == sess.ID && !p.Shell() {
-						livePane = p
-						break
-					}
-				}
-			}
-		}
-		if livePane.PID > 0 {
-			panePIDs[sess.ID] = livePane.PID
-		}
+	var m mux.Multiplexer
+	if !sess.Managed {
+		m = mux.ProbeForInventory(a.mux, cfg)
 	}
-	rt := state.ComputeWithOwners([]session.Session{sess}, locators, panePIDs)[sess.ID]
-	if livePane.ID != "" || sess.LivePane != "" {
-		rt.State = state.Live
-	}
-	var sc session.LiveStatus
-	if livePane.ID != "" && m != nil {
-		if reader, ok := m.(mux.ScreenReader); ok {
-			if screen, rErr := reader.ReadScreen(livePane.Target()); rErr == nil {
-				sc = harness.ParseLiveScreenStatus(cmp.Or(sess.Harness, target.Format), screen)
-			}
-		}
-	}
-	ls := harness.MergeLiveStatus(tr, sc, rt.State, rt.Activity, rt.Waiting)
+	ls := service.LocalLiveStatus(context.Background(), cfg, m, sess, sessions)
 	if ls.Empty() {
 		return nil
 	}
@@ -473,20 +455,30 @@ func (a App) computeReadLiveStatus(cfg config.Config, sessions []session.Session
 }
 
 func (a App) resolveAdoptedPaneSession(cfg config.Config, sessions []session.Session, id string) string {
-	name := adopt.LaunchHarness(id)
+	name, key := adopt.LaunchHandle(id)
 	if name == "" || live.IsOMPLaunch(id) {
 		return ""
 	}
-	m := mux.ProbeForInventory(a.mux, cfg)
-	if m == nil || !m.Active() {
-		return ""
-	}
-	_, _, inv, err := adopt.Discover(m, sessions, cfg.HarnessNames())
-	if err != nil || inv == nil {
-		return ""
+	var inv *mux.Inventory
+	if key == "" {
+		if m := mux.ProbeForInventory(a.mux, cfg); m != nil && m.Active() {
+			_, _, inv, _ = adopt.Discover(m, sessions, cfg.HarnessNames())
+		}
 	}
 	s, _ := adopt.LaunchedSession(inv, sessions, id, name)
 	return s.ID
+}
+
+func paneScreenReadRow(id string, p mux.Pane, screen string) readRow {
+	turns := []session.NormTurn{}
+	if text := strings.TrimSpace(view.ScreenText(screen)); text != "" {
+		turns = append(turns, session.NormTurn{Role: "screen", Text: text})
+	}
+	var ls *session.LiveStatus
+	if parsed := harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", ""); !parsed.Empty() {
+		ls = &parsed
+	}
+	return readRow{ID: id, Turns: turns, LiveStatus: ls}
 }
 
 func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) {
@@ -499,15 +491,7 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 		if err != nil {
 			return readRow{}, false
 		}
-		turns := []session.NormTurn{}
-		if text := strings.TrimSpace(view.ScreenText(screen)); text != "" {
-			turns = append(turns, session.NormTurn{Role: "screen", Text: text})
-		}
-		var ls *session.LiveStatus
-		if parsed := harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", ""); !parsed.Empty() {
-			ls = &parsed
-		}
-		return readRow{ID: id, Turns: turns, LiveStatus: ls}, true
+		return paneScreenReadRow(id, p, screen), true
 	}
 	var panes []mux.Pane
 	if inspector, ok := m.(mux.Inspector); ok {
@@ -520,6 +504,9 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 	omp := live.IsOMPLaunch(id)
 	name := adopt.LaunchHarness(id)
 	for _, p := range panes {
+		if p.Managed {
+			continue
+		}
 		if p.SessionID != id && (p.Tag != id || name == "" || p.Harness(cfg.HarnessNames()) != name) {
 			continue
 		}
@@ -529,19 +516,12 @@ func (a App) readLivePaneFallback(cfg config.Config, id string) (readRow, bool) 
 			}
 			continue
 		}
-		turns := []session.NormTurn{}
-		var ls *session.LiveStatus
 		if reader, ok := m.(mux.ScreenReader); ok {
 			if screen, rErr := reader.ReadScreen(p.Target()); rErr == nil {
-				if text := strings.TrimSpace(view.ScreenText(screen)); text != "" {
-					turns = append(turns, session.NormTurn{Role: "screen", Text: text})
-				}
-				if parsed := harness.MergeLiveStatus(session.LiveStatus{}, harness.ParseLiveScreenStatus(cmp.Or(p.Agent, p.Cmd), screen), state.Live, "", ""); !parsed.Empty() {
-					ls = &parsed
-				}
+				return paneScreenReadRow(id, p, screen), true
 			}
 		}
-		return readRow{ID: id, Turns: turns, LiveStatus: ls}, true
+		return readRow{ID: id, Turns: []session.NormTurn{}}, true
 	}
 	return readRow{}, false
 }
@@ -581,27 +561,19 @@ func parseReadArgs(args []string) (readOpts, string) {
 	return o, id
 }
 
-func readOnce(target follow.Target, o readOpts, ls *session.LiveStatus) {
-	readOnceWithID(target.ID, "", target, o, ls)
-}
-
-func readOnceWithID(rowID, resolvedID string, target follow.Target, o readOpts, ls *session.LiveStatus) {
+func readOnceWithID(cfg config.Config, rowID, resolvedID string, target follow.Target, o readOpts, ls *session.LiveStatus) {
+	var turns []session.NormTurn
+	var cursor int
 	if o.trace && o.format == "json" {
 		limit := o.limit
 		if limit <= 0 {
 			limit = 200
 		}
-		cursor := target.Cursor()
-		rawTurns := session.RecentTurnsWithTrace(target.Format, target.ID, target.File, target.Database, target.Isolated, limit)
-		turns := make([]session.NormTurn, 0, len(rawTurns))
+		cursor = target.Cursor()
+		rawTurns := session.RecentTurnsWithTraceForConfig(cfg, target.Format, target.ID, target.File, target.Database, target.Isolated, limit)
+		turns = make([]session.NormTurn, 0, len(rawTurns))
 		for i, t := range rawTurns {
-			nt := session.NormTurn{
-				Seq:   i + 1,
-				Role:  t.Role,
-				Model: t.Model,
-				Text:  t.Text,
-				Trace: t.Trace,
-			}
+			nt := session.NormTurn{Seq: i + 1, Role: t.Role, Model: t.Model, Text: t.Text, Trace: t.Trace}
 			if !t.Time.IsZero() {
 				nt.Ts = t.Time.UTC().Format(time.RFC3339Nano)
 			}
@@ -610,23 +582,22 @@ func readOnceWithID(rowID, resolvedID string, target follow.Target, o readOpts, 
 			}
 			turns = append(turns, nt)
 		}
-		exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: rowID, ResolvedID: resolvedID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
-		return
-	}
-	since := o.since
-	if o.fromNow {
-		since = target.Cursor()
-	}
-	turns, cursor := target.Turns(since)
-	if o.limit > 0 && len(turns) > o.limit {
-		turns = turns[len(turns)-o.limit:]
-	}
-	if o.format == "text" {
-		for _, turn := range turns {
-			ts, _ := time.Parse(time.RFC3339, turn.Ts)
-			fmt.Printf("[%s %s] %s\n", turn.Role, view.TurnTime(ts), strings.TrimSpace(turn.Text))
+	} else {
+		since := o.since
+		if o.fromNow {
+			since = target.Cursor()
 		}
-		return
+		turns, cursor = target.Turns(since)
+		if o.limit > 0 && len(turns) > o.limit {
+			turns = turns[len(turns)-o.limit:]
+		}
+		if o.format == "text" {
+			for _, turn := range turns {
+				ts, _ := time.Parse(time.RFC3339, turn.Ts)
+				fmt.Printf("[%s %s] %s\n", turn.Role, view.TurnTime(ts), strings.TrimSpace(turn.Text))
+			}
+			return
+		}
 	}
 	exitOnError(json.NewEncoder(os.Stdout).Encode(readRow{ID: rowID, ResolvedID: resolvedID, Turns: turns, Cursor: cursor, LiveStatus: ls}), 1, "ax:")
 }
@@ -639,6 +610,9 @@ func readTarget(cfg config.Config, sessions []session.Session, id string, o read
 	}
 	for _, s := range targets {
 		if s.ID == id || len(targets) == 1 {
+			if s.AmbiguousHistory {
+				return follow.Target{}, fmt.Errorf("%w: multiple saved histories for %q", service.ErrAmbiguousID, s.ID)
+			}
 			h := harnessByName(cfg.Harnesses)[s.Harness]
 			return follow.Target{ID: s.ID, Name: cmp.Or(s.Name, s.Title), Group: s.Group, Format: h.Format, File: s.File, WaitingRe: h.WaitingRe, Database: s.Database, Isolated: s.Isolated}, nil
 		}
@@ -744,6 +718,9 @@ func sessionKnownAfter(s session.Session, started time.Time) bool {
 func filterActive(sessions []session.Session, snap map[string]live.Entry) []session.Session {
 	var openCode map[string]bool
 	return slices.DeleteFunc(sessions, func(s session.Session) bool {
+		if s.Managed {
+			return false
+		}
 		if s.Isolated {
 			if openCode == nil {
 				openCode = live.OpenCodeSessions()

@@ -18,18 +18,45 @@ import (
 
 func isolatedCLIConfig(home, backupDir string) config.Config {
 	cfg := config.Default()
-	for i := range cfg.Harnesses {
-		h := &cfg.Harnesses[i]
+	cfg.Mux = "process"
+	for _, h := range cfg.Harnesses {
 		if h.Format == "claude" {
 			h.Glob = config.StringList{filepath.Join(home, ".claude", "projects", "*", "*.jsonl")}
-		} else {
-			h.Glob = nil
-			h.DB = nil
+			cfg.Harnesses = []config.Harness{h}
+			break
 		}
 	}
 	cfg.Backups = []config.BackupLocation{{Name: "lab", URI: backupDir}}
 	config.ResolveStores(&cfg, map[string]bool{"claude": true})
 	return cfg
+}
+
+func TestBackupCLIRejectsConflictingRecord(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	cfg := isolatedCLIConfig(home, t.TempDir())
+	id := uuid.NewString()
+	rec := backup.SessionRecord{
+		Origin:   backup.SessionOrigin{SessionID: id, Harness: "claude", Format: "claude", Dir: home},
+		Summary:  session.Details{Harness: "codex"},
+		Messages: []backup.Message{{Role: "user", Parts: []backup.Part{{Kind: "text", Text: "private message"}}}},
+	}
+	var data bytes.Buffer
+	if _, err := backup.WriteArchive(&data, backup.Manifest{}, []backup.SessionRecord{rec}); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"verify", "-"}, {"inspect", "-", "--session", id}, {"restore", "-", "--all", "--dry-run"}, {"restore", "-", "--all"}} {
+		var out bytes.Buffer
+		code := runBackupCommand(cfg, args, bytes.NewReader(data.Bytes()), &out, &out)
+		if code != 1 || !strings.Contains(out.String(), "identity mismatch") || strings.Contains(out.String(), "private message") {
+			t.Fatalf("%v: exit=%d %s", args, code, out.String())
+		}
+	}
+	if rows := session.IndexSaved(cfg); len(rows) != 0 {
+		t.Fatalf("published inconsistent record: %+v", rows)
+	}
 }
 
 func TestBackupCLICreateListInspectVerifyRestoreAndStdio(t *testing.T) {
@@ -44,13 +71,7 @@ func TestBackupCLICreateListInspectVerifyRestoreAndStdio(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(srcHome, "state"))
 
 	cfg := isolatedCLIConfig(srcHome, backupDir)
-	var claudeH config.Harness
-	for _, h := range cfg.Harnesses {
-		if h.Format == "claude" {
-			claudeH = h
-			break
-		}
-	}
+	claudeH := cfg.Harnesses[0]
 	sid := uuid.NewString()
 	now := time.Now().UTC().Truncate(time.Second)
 	_, err := convert.WriteWithID(convert.Conversation{
@@ -133,4 +154,23 @@ func TestBackupCLICreateListInspectVerifyRestoreAndStdio(t *testing.T) {
 	if code != 0 || !strings.Contains(out.String(), `"skipped": 1`) {
 		t.Fatalf("restore - --dry-run failed (%d): out=%s err=%s", code, out.String(), errBuf.String())
 	}
+
+	out.Reset()
+	code = runBackupCommand(cfg, []string{"verify", "-", "--json"}, bytes.NewReader(pipeZip.Bytes()), &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), `"ok": true`) {
+		t.Fatalf("verify stdin: %d %s %s", code, out.String(), errBuf.String())
+	}
+	dst := filepath.Join(srcHome, "remapped")
+	out.Reset()
+	code = runBackupCommand(cfg, []string{"restore", "-", "--all", "--on-conflict", "fork", "--remap-dir", srcProj + "=" + dst, "--json"}, bytes.NewReader(pipeZip.Bytes()), &out, &errBuf)
+	var result backup.RestoreResult
+	if code != 0 || json.Unmarshal(out.Bytes(), &result) != nil || result.Forked != 1 || len(result.Items) != 1 || result.Items[0].Dir != dst {
+		t.Fatalf("local remap: %d %s %s", code, out.String(), errBuf.String())
+	}
+	for _, row := range session.IndexSaved(cfg) {
+		if row.ID == result.Items[0].RestoredID && row.Dir == dst {
+			return
+		}
+	}
+	t.Fatal("remapped fork missing from saved Sessions")
 }

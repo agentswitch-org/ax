@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/session"
-	"github.com/google/uuid"
 )
 
 type grokRawUpdate struct {
@@ -57,20 +56,11 @@ func grokExtractText(raw json.RawMessage) string {
 		return s
 	}
 	var obj struct {
-		Type    string `json:"type"`
-		Text    string `json:"text"`
-		Content string `json:"content"`
-		Output  string `json:"output"`
+		Text, Content, Output string
 	}
 	if json.Unmarshal(raw, &obj) == nil {
-		if obj.Text != "" {
-			return obj.Text
-		}
-		if obj.Content != "" {
-			return obj.Content
-		}
-		if obj.Output != "" {
-			return obj.Output
+		if text := cmp.Or(obj.Text, obj.Content, obj.Output); text != "" {
+			return text
 		}
 	}
 	return trimmed
@@ -238,37 +228,24 @@ func (c *Conversation) readGrok() error {
 			if name := cmp.Or(strings.TrimSpace(u.Name), strings.TrimSpace(u.Kind)); name != "" {
 				pt.name = name
 			}
-			inRaw := u.RawInput
-			if len(inRaw) == 0 {
-				inRaw = u.Input
+			if inRaw := cmp.Or(string(u.RawInput), string(u.Input)); inRaw != "" {
+				pt.args = json.RawMessage(inRaw)
 			}
-			if len(inRaw) > 0 {
-				pt.args = inRaw
+			outText := grokExtractText(u.RawOutput)
+			if outText == "" {
+				outText = grokExtractText(u.Output)
 			}
-			outRaw := u.RawOutput
-			if len(outRaw) == 0 {
-				outRaw = u.Output
+			if outText == "" && u.SessionUpdate == "tool_call_update" {
+				outText = grokExtractText(u.Content)
 			}
-			if outText := grokExtractText(outRaw); outText != "" {
-				pt.output = outText
-				pt.done = true
-				pt.resAt = at
-			} else if len(u.Content) > 0 && u.SessionUpdate == "tool_call_update" {
-				if outText := grokExtractText(u.Content); outText != "" {
-					pt.output = outText
-					pt.done = true
-					pt.resAt = at
-				}
+			if outText != "" {
+				pt.output, pt.done, pt.resAt = outText, true, at
 			}
-			st := strings.ToLower(strings.TrimSpace(u.Status))
-			switch st {
+			switch strings.ToLower(strings.TrimSpace(u.Status)) {
 			case "completed", "done", "succeeded", "success":
-				pt.done = true
-				pt.resAt = at
+				pt.done, pt.resAt = true, at
 			case "failed", "error":
-				pt.done = true
-				pt.isErr = true
-				pt.resAt = at
+				pt.done, pt.isErr, pt.resAt = true, true, at
 			}
 		}
 	}
@@ -281,34 +258,30 @@ func (c *Conversation) readGrok() error {
 }
 
 func (c Conversation) writeGrok(root string, result Result, now time.Time, allowLoss bool) (Result, error) {
-	if result.ID == "" {
-		id, err := uuid.NewRandom()
-		if err != nil {
-			return result, err
-		}
-		result.ID = id.String()
-	}
-
 	var updates bytes.Buffer
 	enc := json.NewEncoder(&updates)
 	enc.SetEscapeHTML(false)
+	emit := func(method string, us int64, update object) error {
+		return enc.Encode(object{"method": method, "timestamp_us": us, "params": object{"sessionId": result.ID, "update": update}})
+	}
+	collectTexts := func(parts []Part, lossPrefix string) []string {
+		var texts []string
+		for _, p := range parts {
+			if p.Kind == "text" {
+				texts = append(texts, p.Text)
+			} else {
+				c.Losses[lossPrefix+strings.TrimSpace(p.Kind)]++
+			}
+		}
+		return texts
+	}
 
 	var firstAt, lastAt time.Time
 	var lastModel string
 	count := 0
 
 	for _, m := range c.Messages {
-		at := m.Time
-		if at.IsZero() {
-			at = now
-			c.Notes["missing message timestamp replaced with conversion time"]++
-		}
-		if firstAt.IsZero() || at.Before(firstAt) {
-			firstAt = at
-		}
-		if at.After(lastAt) {
-			lastAt = at
-		}
+		at := c.messageTime(m, now, &firstAt, &lastAt)
 		if m.Model != "" {
 			lastModel = m.Model
 		}
@@ -316,28 +289,14 @@ func (c Conversation) writeGrok(root string, result Result, now time.Time, allow
 
 		switch m.Role {
 		case "user":
-			var texts []string
-			for _, p := range m.Parts {
-				if p.Kind == "text" {
-					texts = append(texts, p.Text)
-				} else {
-					c.Losses["Grok content: "+strings.TrimSpace(p.Kind)]++
-				}
-			}
+			texts := collectTexts(m.Parts, "Grok content: ")
 			if len(texts) == 0 {
 				continue
 			}
 			count++
-			if err := enc.Encode(map[string]any{
-				"method":       "session/update",
-				"timestamp_us": us,
-				"params": map[string]any{
-					"sessionId": result.ID,
-					"update": map[string]any{
-						"sessionUpdate": "user_message_chunk",
-						"content":       map[string]string{"type": "text", "text": strings.Join(texts, "\n")},
-					},
-				},
+			if err := emit("session/update", us, object{
+				"sessionUpdate": "user_message_chunk",
+				"content":       map[string]string{"type": "text", "text": strings.Join(texts, "\n")},
 			}); err != nil {
 				return result, err
 			}
@@ -347,35 +306,21 @@ func (c Conversation) writeGrok(root string, result Result, now time.Time, allow
 				switch p.Kind {
 				case "text":
 					emitted = true
-					if err := enc.Encode(map[string]any{
-						"method":       "session/update",
-						"timestamp_us": us,
-						"params": map[string]any{
-							"sessionId": result.ID,
-							"update": map[string]any{
-								"sessionUpdate": "agent_message_chunk",
-								"content":       map[string]string{"type": "text", "text": p.Text},
-							},
-						},
+					if err := emit("session/update", us, object{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]string{"type": "text", "text": p.Text},
 					}); err != nil {
 						return result, err
 					}
 				case "call":
 					emitted = true
-					if err := enc.Encode(map[string]any{
-						"method":       "session/update",
-						"timestamp_us": us,
-						"params": map[string]any{
-							"sessionId": result.ID,
-							"update": map[string]any{
-								"sessionUpdate": "tool_call",
-								"toolCallId":    p.ID,
-								"name":          p.Name,
-								"title":         p.Name,
-								"status":        "running",
-								"rawInput":      normalizeJSONObject(p.Arguments),
-							},
-						},
+					if err := emit("session/update", us, object{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    p.ID,
+						"name":          p.Name,
+						"title":         p.Name,
+						"status":        "running",
+						"rawInput":      normalizeJSONObject(p.Arguments),
 					}); err != nil {
 						return result, err
 					}
@@ -387,32 +332,18 @@ func (c Conversation) writeGrok(root string, result Result, now time.Time, allow
 				count++
 			}
 		case "tool":
-			var texts []string
-			for _, p := range m.Parts {
-				if p.Kind == "text" {
-					texts = append(texts, p.Text)
-				} else {
-					c.Losses["Grok tool content: "+strings.TrimSpace(p.Kind)]++
-				}
-			}
+			texts := collectTexts(m.Parts, "Grok tool content: ")
 			status := "completed"
 			if m.Error {
 				status = "failed"
 			}
 			count++
-			if err := enc.Encode(map[string]any{
-				"method":       "session/update",
-				"timestamp_us": us,
-				"params": map[string]any{
-					"sessionId": result.ID,
-					"update": map[string]any{
-						"sessionUpdate": "tool_call_update",
-						"toolCallId":    m.CallID,
-						"name":          cmp.Or(m.Tool, "tool"),
-						"status":        status,
-						"rawOutput":     strings.Join(texts, "\n"),
-					},
-				},
+			if err := emit("session/update", us, object{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    m.CallID,
+				"name":          cmp.Or(m.Tool, "tool"),
+				"status":        status,
+				"rawOutput":     strings.Join(texts, "\n"),
 			}); err != nil {
 				return result, err
 			}
@@ -420,58 +351,27 @@ func (c Conversation) writeGrok(root string, result Result, now time.Time, allow
 	}
 
 	result.Messages = count
-	if len(c.Losses) > 0 && !allowLoss {
-		return result, fmt.Errorf("conversion would omit or change unsupported content; inspect losses and use --allow-loss to accept them")
+	if err := c.checkOutput("Grok", count, allowLoss); err != nil {
+		return result, err
 	}
-	if count == 0 {
-		return result, fmt.Errorf("no portable messages remain for Grok")
-	}
-
-	if firstAt.IsZero() {
-		firstAt = now
-	}
-	if lastAt.IsZero() {
-		lastAt = now
-	}
-	if err := enc.Encode(map[string]any{
-		"method":       "_x.ai/session/update",
-		"timestamp_us": lastAt.UnixMicro(),
-		"params": map[string]any{
-			"sessionId": result.ID,
-			"update": map[string]any{
-				"sessionUpdate": "turn_completed",
-				"stop_reason":   "end_turn",
-			},
-		},
-	}); err != nil {
+	firstAt, lastAt = cmp.Or(firstAt, now), cmp.Or(lastAt, now)
+	if err := emit("_x.ai/session/update", lastAt.UnixMicro(), object{"sessionUpdate": "turn_completed", "stop_reason": "end_turn"}); err != nil {
 		return result, err
 	}
 
-	title := cmp.Or(c.Source.Name, c.Source.Title)
-	if title == "" {
-		for _, m := range c.Messages {
-			if m.Role == "user" && len(m.Parts) > 0 && m.Parts[0].Kind == "text" {
-				title = m.Parts[0].Text
-				break
-			}
-		}
-	}
-	project := strings.Map(func(r rune) rune {
+	title := cmp.Or(c.Source.Name, c.Source.Title, c.firstUserText())
+	project := strings.Trim(strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
 			return r
 		}
 		return '-'
-	}, c.Source.Dir)
-	project = strings.Trim(project, "-")
+	}, c.Source.Dir), "-")
 	if project == "" {
 		project = "session"
 	}
 
-	summary := map[string]any{
-		"info": map[string]string{
-			"id":  result.ID,
-			"cwd": c.Source.Dir,
-		},
+	summary := object{
+		"info":              map[string]string{"id": result.ID, "cwd": c.Source.Dir},
 		"generated_title":   title,
 		"title_is_manual":   c.Source.Name != "",
 		"parent_session_id": c.Source.Parent,
@@ -483,38 +383,30 @@ func (c Conversation) writeGrok(root string, result Result, now time.Time, allow
 		"updated_at":        lastAt.UTC().Format(time.RFC3339Nano),
 		"last_active_at":    lastAt.UTC().Format(time.RFC3339Nano),
 	}
-	summaryBytes, err := json.MarshalIndent(summary, "", "  ")
-	if err != nil {
-		return result, err
-	}
-	summaryBytes = append(summaryBytes, '\n')
-
-	usageObj := map[string]any{
-		"sessionId": result.ID,
-		"session": map[string]any{
-			"inputTokens":         c.Source.InTok + c.Source.CacheReadT + c.Source.CacheWriteT,
-			"outputTokens":        c.Source.OutTok,
-			"cachedReadTokens":    c.Source.CacheReadT,
-			"cacheCreationTokens": c.Source.CacheWriteT,
-		},
+	usageSession := object{
+		"inputTokens":         c.Source.InTok + c.Source.CacheReadT + c.Source.CacheWriteT,
+		"outputTokens":        c.Source.OutTok,
+		"cachedReadTokens":    c.Source.CacheReadT,
+		"cacheCreationTokens": c.Source.CacheWriteT,
 	}
 	if c.Source.HasCost {
-		usageObj["session"].(map[string]any)["costUSDTicks"] = int64(c.Source.Cost * 1e10)
+		usageSession["costUSDTicks"] = int64(c.Source.Cost * 1e10)
 	}
-	usageBytes, err := json.MarshalIndent(usageObj, "", "  ")
-	if err != nil {
-		return result, err
-	}
-	usageBytes = append(usageBytes, '\n')
-
 	relDir := filepath.Join("sessions", project, result.ID)
+	writeJSON := func(name string, v any) error {
+		b, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			return err
+		}
+		return writeFileExclusiveInRoot(root, filepath.Join(relDir, name), append(b, '\n'), 0o600)
+	}
 	if err := writeFileExclusiveInRoot(root, filepath.Join(relDir, "updates.jsonl"), updates.Bytes(), 0o600); err != nil {
 		return result, err
 	}
-	if err := writeFileExclusiveInRoot(root, filepath.Join(relDir, "usage.json"), usageBytes, 0o600); err != nil {
+	if err := writeJSON("usage.json", object{"sessionId": result.ID, "session": usageSession}); err != nil {
 		return result, err
 	}
-	if err := writeFileExclusiveInRoot(root, filepath.Join(relDir, "summary.json"), summaryBytes, 0o600); err != nil {
+	if err := writeJSON("summary.json", summary); err != nil {
 		return result, err
 	}
 	result.Path = filepath.Join(root, relDir, "summary.json")
@@ -524,9 +416,6 @@ func (c Conversation) writeGrok(root string, result Result, now time.Time, allow
 // LoadGrokReadOnly reads a Grok session into canonical Conversation messages
 // preserving tool calls and tool outputs.
 func LoadGrokReadOnly(source session.Session) (Conversation, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	if err := c.readGrok(); err != nil {
-		return c, err
-	}
-	return c, nil
+	c := newConversation(source)
+	return c, c.readGrok()
 }

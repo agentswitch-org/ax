@@ -23,7 +23,7 @@ func ReadTernSurface(ctx context.Context, m Multiplexer, p Pane) (text string, h
 		}
 		member, found := c.memberByName("tern")
 		if !found || owner != "tern" || locOwner != owner {
-			return "", true, errors.New("Tern pane and Target do not match")
+			return "", true, errors.New("Tern pane and Location do not match")
 		}
 		m, p.ID, p.Location = member.backend, id, loc
 	}
@@ -53,7 +53,7 @@ func ReadTernSurface(ctx context.Context, m Multiplexer, p Pane) (text string, h
 		}
 		loc, b, err := s.find(p.ID)
 		if err != nil || loc.Instance != p.Location.Instance || loc.SessionID != p.Location.SessionID || loc.WindowID != p.Location.WindowID {
-			return "", errors.New("Tern block or Target changed during capture")
+			return "", errors.New("Tern block or Location changed during capture")
 		}
 		block := ternID(b.ID)
 		if t.foregroundGroup(ctx, block) != p.PID {

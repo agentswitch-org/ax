@@ -301,23 +301,23 @@ func TestDeduplicateTernTmuxViewers(t *testing.T) {
 	t.Cleanup(func() { ternViewerClientsFn = orig })
 	ternViewerClientsFn = func(sockets []string) map[int]ternViewerClient {
 		return map[int]ternViewerClient{
-			48536: {instance: "100:200", windowID: "@49", paneID: "%52", pid: 48536},
-			55187: {instance: "100:200", windowID: "@50", paneID: "%54", pid: 55187},
-			60156: {instance: "100:200", windowID: "@8", paneID: "%8", pid: 60156},
+			10101: {instance: "100:200", windowID: "@11", paneID: "%21", pid: 10101},
+			10202: {instance: "100:200", windowID: "@12", paneID: "%22", pid: 10202},
+			10303: {instance: "100:200", windowID: "@2", paneID: "%2", pid: 10303},
 		}
 	}
 
 	ternDefaultParent := Location{Instance: "tern::inst", SessionID: "4", Session: "Default"}
-	ternDefaultViewerTab := Location{Instance: "tern::inst", SessionID: "4", Session: "Default", WindowID: "10", Window: "tmux ax-project / OMP review"}
-	ternProjectParent := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project"}
-	ternNativeTab := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project", WindowID: "20", Window: "ax·omp"}
-	ternPureViewerTab := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project", WindowID: "21", Window: "tmux OMP / Tern integration"}
-	ternMixedTab := Location{Instance: "tern::inst", SessionID: "5", Session: "ax:project", WindowID: "22", Window: "mixed split"}
+	ternDefaultViewerTab := Location{Instance: "tern::inst", SessionID: "4", Session: "Default", WindowID: "10", Window: "tmux demo-alpha / api review"}
+	ternProjectParent := Location{Instance: "tern::inst", SessionID: "5", Session: "demo:alpha"}
+	ternNativeTab := Location{Instance: "tern::inst", SessionID: "5", Session: "demo:alpha", WindowID: "20", Window: "ui·omp"}
+	ternPureViewerTab := Location{Instance: "tern::inst", SessionID: "5", Session: "demo:alpha", WindowID: "21", Window: "tmux ops / core integration"}
+	ternMixedTab := Location{Instance: "tern::inst", SessionID: "5", Session: "demo:alpha", WindowID: "22", Window: "mixed split"}
 
-	tmuxParent := Location{Instance: "tmux::100:200", SessionID: "$3", Session: "ax-project"}
-	tmuxDev := Location{Instance: "tmux::100:200", SessionID: "$3", Session: "ax-project", WindowID: "@8", Window: "Development"}
-	tmuxReview := Location{Instance: "tmux::100:200", SessionID: "$3", Session: "ax-project", WindowID: "@49", Window: "OMP review"}
-	tmuxTernInt := Location{Instance: "tmux::100:200", SessionID: "$25", Session: "OMP", WindowID: "@50", Window: "Tern integration"}
+	tmuxParent := Location{Instance: "tmux::100:200", SessionID: "$1", Session: "demo-alpha"}
+	tmuxDev := Location{Instance: "tmux::100:200", SessionID: "$1", Session: "demo-alpha", WindowID: "@2", Window: "Development"}
+	tmuxReview := Location{Instance: "tmux::100:200", SessionID: "$1", Session: "demo-alpha", WindowID: "@11", Window: "api review"}
+	tmuxTernInt := Location{Instance: "tmux::100:200", SessionID: "$12", Session: "ops", WindowID: "@12", Window: "core integration"}
 
 	sock := filepath.Join(t.TempDir(), "tmux-test.sock")
 	inv := Inventory{
@@ -341,14 +341,14 @@ func TestDeduplicateTernTmuxViewers(t *testing.T) {
 			tmuxTernInt.Key():          {Location: tmuxTernInt},
 		},
 		Panes: []Pane{
-			{Location: ternDefaultViewerTab, ID: "tern::inst-101", PID: 48536, Cmd: "tmux"},
-			{Location: ternNativeTab, ID: "tern::inst-201", PID: 34710, Cmd: "omp", Agent: "omp", SessionID: "omp-1"},
-			{Location: ternPureViewerTab, ID: "tern::inst-211", PID: 55187, Cmd: "tmux"},
-			{Location: ternMixedTab, ID: "tern::inst-221", PID: 60156, Cmd: "tmux"},
-			{Location: ternMixedTab, ID: "tern::inst-222", PID: 60999, Cmd: "zsh"},
-			{Location: tmuxDev, ID: "tmux::%8", PID: 83847, Cmd: "node"},
-			{Location: tmuxReview, ID: "tmux::%52", PID: 59903, Cmd: "codex"},
-			{Location: tmuxTernInt, ID: "tmux::%54", PID: 49817, Cmd: "agy"},
+			{Location: ternDefaultViewerTab, ID: "tern::inst-101", PID: 10101, Cmd: "tmux"},
+			{Location: ternNativeTab, ID: "tern::inst-201", PID: 10404, Cmd: "omp", Agent: "omp", SessionID: "omp-1"},
+			{Location: ternPureViewerTab, ID: "tern::inst-211", PID: 10202, Cmd: "tmux"},
+			{Location: ternMixedTab, ID: "tern::inst-221", PID: 10303, Cmd: "tmux"},
+			{Location: ternMixedTab, ID: "tern::inst-222", PID: 10505, Cmd: "zsh"},
+			{Location: tmuxDev, ID: "tmux::%2", PID: 20101, Cmd: "node"},
+			{Location: tmuxReview, ID: "tmux::%21", PID: 20202, Cmd: "codex"},
+			{Location: tmuxTernInt, ID: "tmux::%22", PID: 20303, Cmd: "agy"},
 		},
 	}
 
@@ -367,8 +367,8 @@ func TestDeduplicateTernTmuxViewers(t *testing.T) {
 		}
 	}
 	// Origin inside a hidden Tern viewer tab resolves to the authoritative tmux Target and pane.
-	if inv.Origin.Key() != tmuxReview.Key() || inv.OriginPane != "tmux::%52" {
-		t.Fatalf("origin = (%+v, %q), want (%+v, %q)", inv.Origin, inv.OriginPane, tmuxReview, "tmux::%52")
+	if inv.Origin.Key() != tmuxReview.Key() || inv.OriginPane != "tmux::%21" {
+		t.Fatalf("origin = (%+v, %q), want (%+v, %q)", inv.Origin, inv.OriginPane, tmuxReview, "tmux::%21")
 	}
 	// Hidden viewer blocks are moved out of inv.Panes and retained in viewerPanes for reuse.
 	for _, p := range inv.Panes {
@@ -436,6 +436,52 @@ func TestTernFocusLocationSafety(t *testing.T) {
 	}
 	if strings.Contains(cond, "#{!=:#{pane_current_command},zsh}") {
 		t.Fatalf("ternTargetViewerCondition must allow shell targets: %q", cond)
+	}
+}
+
+func TestTernLauncherOpaqueOrigin(t *testing.T) {
+	// Window plugins and the daemon need not use the same numeric namespace.
+	// The caller, tab and owner would collide if decoded as floating point.
+	const raw = `{"sessions":[{"id":1,"shown":true,"tabs":[
+		{"id":18014398509481985,"shown":true,"blocks":[
+			{"id":7,"live":true},
+			{"id":18014398509481986,"live":true},
+			{"id":18014398509481987,"command":"exec env AX_ORIGIN_TERN_PANE=4503599627632642 'ax' pick",
+			 "live":true,"focused":true,"pip":{"owner":18014398509481986}}]},
+		{"id":5,"blocks":[{"id":6,"live":true}]}]}]}`
+	const caller, hint, owner = "18014398509481987", "4503599627632642", "18014398509481986"
+	t.Setenv("TERN_PANE", caller)
+	t.Setenv("AX_ORIGIN_TERN_PANE", hint)
+	for _, tc := range []struct {
+		name, from, to string
+	}{
+		{"native owner", "", ""},
+		{"stale launch", "PANE=4503599627632642 ", "PANE=45035996276326420 "},
+		{"different tab", `"owner":18014398509481986`, `"owner":6`},
+		{"dead owner", `"id":18014398509481986,"live":true`, `"id":18014398509481986,"live":false`},
+		{"stashed", `"pip":{`, `"pip":{"stashed":"left",`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s ternSnapshot
+			if err := json.Unmarshal([]byte(strings.Replace(raw, tc.from, tc.to, 1)), &s); err != nil {
+				t.Fatal(err)
+			}
+			_, block := s.shownBlock()
+			origin := s.launcherOrigin(block, hint)
+			src, err := s.pickerSource(caller, origin)
+			if tc.from != "" {
+				if err == nil {
+					t.Fatalf("accepted wrong picker owner %s", origin)
+				}
+				return
+			}
+			if err != nil || origin != owner || ternID(src.Block) != caller {
+				t.Fatalf("wrong picker source %+v via %q: %v", src, origin, err)
+			}
+			if got, err := s.Sessions[0].Tabs[0].anchor(); err != nil || got != owner {
+				t.Fatalf("split anchored to %q, want %s: %v", got, owner, err)
+			}
+		})
 	}
 }
 

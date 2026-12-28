@@ -12,87 +12,35 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/app"
 	"github.com/agentswitch-org/ax/internal/config"
-	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/relayagent"
 	"github.com/agentswitch-org/ax/internal/service"
-	"github.com/agentswitch-org/ax/internal/session"
 )
 
 func runConnectCommand(args []string, stdout, stderr io.Writer) int {
 	var (
-		serverURL    string
-		name         string
-		token        string
-		tokenFile    string
-		tokenEnv     = "AX_PEER_TOKEN"
-		caFile       string
-		pollEvery    = 1500 * time.Millisecond
-		insecureHTTP bool
+		serverURL, name, token, tokenFile, caFile string
+		tokenEnv                                  = "AX_PEER_TOKEN"
+		pollEvery                                 = 1500 * time.Millisecond
+		insecureHTTP                              bool
 	)
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "-h" || arg == "--help" || arg == "help":
-			connectUsage(stdout)
-			return 0
-		case arg == "--insecure-http":
-			insecureHTTP = true
-		case arg == "--name" && i+1 < len(args):
-			name = strings.TrimSpace(args[i+1])
-			i++
-		case strings.HasPrefix(arg, "--name="):
-			name = strings.TrimSpace(strings.TrimPrefix(arg, "--name="))
-		case arg == "--token" && i+1 < len(args):
-			token = strings.TrimSpace(args[i+1])
-			i++
-		case strings.HasPrefix(arg, "--token="):
-			token = strings.TrimSpace(strings.TrimPrefix(arg, "--token="))
-		case arg == "--token-file" && i+1 < len(args):
-			tokenFile = config.ExpandHome(strings.TrimSpace(args[i+1]))
-			i++
-		case strings.HasPrefix(arg, "--token-file="):
-			tokenFile = config.ExpandHome(strings.TrimSpace(strings.TrimPrefix(arg, "--token-file=")))
-		case arg == "--token-env" && i+1 < len(args):
-			tokenEnv = strings.TrimSpace(args[i+1])
-			i++
-		case strings.HasPrefix(arg, "--token-env="):
-			tokenEnv = strings.TrimSpace(strings.TrimPrefix(arg, "--token-env="))
-		case arg == "--ca-file" && i+1 < len(args):
-			caFile = config.ExpandHome(strings.TrimSpace(args[i+1]))
-			i++
-		case strings.HasPrefix(arg, "--ca-file="):
-			caFile = config.ExpandHome(strings.TrimSpace(strings.TrimPrefix(arg, "--ca-file=")))
-		case arg == "--poll" && i+1 < len(args):
-			d, err := time.ParseDuration(args[i+1])
-			if err != nil || d <= 0 {
-				fmt.Fprintf(stderr, "ax connect: invalid --poll duration %q\n", args[i+1])
-				return 2
-			}
-			pollEvery = d
-			i++
-		case strings.HasPrefix(arg, "--poll="):
-			raw := strings.TrimPrefix(arg, "--poll=")
-			d, err := time.ParseDuration(raw)
-			if err != nil || d <= 0 {
-				fmt.Fprintf(stderr, "ax connect: invalid --poll duration %q\n", raw)
-				return 2
-			}
-			pollEvery = d
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "ax connect: unknown flag %q\n", arg)
-			connectUsage(stderr)
-			return 2
-		default:
-			if serverURL != "" {
-				fmt.Fprintf(stderr, "ax connect: unexpected argument %q\n", arg)
-				connectUsage(stderr)
-				return 2
-			}
-			serverURL = arg
-		}
+	if code, done := parseCLI(cliSpec{
+		name: "ax connect",
+		values: []valueFlag{
+			fnFlag("--name", func(v string) { name = strings.TrimSpace(v) }),
+			fnFlag("--token", func(v string) { token = strings.TrimSpace(v) }),
+			fnFlag("--token-file", func(v string) { tokenFile = config.ExpandHome(strings.TrimSpace(v)) }),
+			fnFlag("--token-env", func(v string) { tokenEnv = strings.TrimSpace(v) }),
+			fnFlag("--ca-file", func(v string) { caFile = config.ExpandHome(strings.TrimSpace(v)) }),
+			durationFlag("--poll", "--poll duration", &pollEvery),
+		},
+		bools:      map[string]func(){"--insecure-http": setBool(&insecureHTTP)},
+		help:       connectUsage,
+		helpWord:   true,
+		usageOnErr: true,
+		singlePos:  &serverURL,
+	}, args, stdout, stderr); done {
+		return code
 	}
-
 	if serverURL == "" {
 		fmt.Fprintln(stderr, "ax connect: server URL is required")
 		connectUsage(stderr)
@@ -124,11 +72,9 @@ func runConnectCommand(args []string, stdout, stderr io.Writer) int {
 			cfg.Hosts = nil
 			return cfg, nil
 		},
-		LocalOnly:    true,
-		PollInterval: pollEvery,
-		SetPermissions: func(_ context.Context, cfg config.Config, m mux.Multiplexer, s session.Session, mode string) error {
-			return app.SetSessionPermissions(cfg, m, s, mode)
-		},
+		LocalOnly:      true,
+		PollInterval:   pollEvery,
+		SetPermissions: app.SetSessionPermissions,
 	})
 
 	agent, err := relayagent.New(relayagent.Options{
@@ -149,7 +95,6 @@ func runConnectCommand(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
 	if err := agent.Run(ctx); err != nil {
 		fmt.Fprintf(stderr, "ax connect: %v\n", err)
 		return 1

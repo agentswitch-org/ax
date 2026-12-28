@@ -65,33 +65,47 @@ local function launch(cx, verb)
     cx.layout:new_tab(spec)
 end
 
+local focusGeneration = 0
 local function yank(cx)
     if cx.hosts:current().kind ~= "local" then
         cx:toast("warning", "Copy a Session ID on the local host")
         return
     end
     local origin = cx.session:focused()
-    if not origin then return end
-    local pane = string.format("%.0f", origin)
+    local info = origin and cx.session:pane(origin)
+    if not info then return end
+    local generation = focusGeneration
+    local mode = info.at_prompt and "prompt" or "origin"
     -- A window process gets TERN_WINDOW_KEY, but no terminal block environment.
     local settings = tern.getenv("TERN_CONFIG_DIR") or tern.plugin.dir:match("^(.*)/plugins/agentswitch$")
     local socket = tern.getenv("TERN_DAEMON_SOCKET") or tern.getenv("TERN_PANE_SOCKET")
     if not socket and settings then socket = settings .. "/daemon.sock" end
-    local env = { AX_ORIGIN_TERN_PANE = pane, TERN_PANE = pane, TERM_PROGRAM = "tern",
-        TERN_PANE_SOCKET = socket, TMUX = "", TMUX_PANE = "" }
-    local argv = { "/bin/sh", "-c", "exec " .. config.command .. " current --last --yank --json" }
+    local key = tern.getenv("TERN_WINDOW_KEY")
+    if not socket or not key then
+        cx:toast("error", "Cannot identify the Tern window")
+        return
+    end
+    local env = { AX_TERN_COPY = mode, AX_ORIGIN_TERN_PANE = "", TERN_PANE = string.format("%.0f", origin),
+        TERM_PROGRAM = "tern", TERN_WINDOW_KEY = key, TERN_PANE_SOCKET = socket, TMUX = "", TMUX_PANE = "" }
+    local argv = { "/bin/sh", "-c", "exec " .. config.command .. " current --json" }
     local started, err = pcall(tern.process.run, argv, { env = env, timeout_ms = 15000 }, function(result, window)
         if result.status ~= 0 then
             window:toast("error", "Cannot copy Session ID", result.stderr)
             return
         end
         local ok, data = pcall(tern.json.decode, result.stdout)
-        if not ok or type(data) ~= "table" or type(data.id) ~= "string" then
-            window:toast("error", "Invalid AgentSwitch response")
+        local now = window.session:pane(origin)
+        if generation ~= focusGeneration or window.hosts:current().kind ~= "local" or window.session:focused() ~= origin or not now or now.tab ~= info.tab then
+            window:toast("error", "Tern focus changed; copy again")
             return
         end
-        -- OSC 52 from a background process is captured, not sent to a terminal.
-        if result.stderr:find("\27]52;", 1, true) then window:copy(data.id) end
+        if not ok or type(data) ~= "table" or type(data.id) ~= "string" or data.id == "" or
+            not ((data.source == "origin" and data.live == true) or
+                (data.source == "last_opened" and mode == "prompt" and now.at_prompt)) then
+            window:toast("error", "Cannot verify Session ID")
+            return
+        end
+        window:copy(data.id)
         local title = data.name ~= "" and data.name or data.title
         local source = data.source == "origin" and "origin" or "last opened"
         window:toast("success", "Copied " .. data.id, title and title ~= "" and title .. " (" .. source .. ")" or source)
@@ -147,7 +161,7 @@ local function navigationOverrides(cx, enable)
         local actions = effective[chord]
         if enable then
             local source = config.keys[chord]
-            if source and source:match("^navigator ") and value == nil and actions and #actions == 1 and actions[1] == first then
+            if source and (source:match("^navigator ") or source:match("^focus_pane:")) and value == nil and actions and #actions == 1 and actions[1] == first then
                 cx.settings:bind(chord, { first, id })
                 count += 1
             end
@@ -194,6 +208,7 @@ tern.on("window_start", function(cx)
     if info then remember(info.tab, id) end
 end)
 tern.on("focus", function(ev, cx)
+    focusGeneration += 1
     remember(ev.tab, ev.pane)
     if popupPane then
         if not cx.session:pane(popupPane) then
@@ -245,6 +260,9 @@ for chord, action in pairs(config.keys) do
         table.insert(launchKeys.new, chord)
     elseif action == "plugin.agentswitch.yank" then
         table.insert(launchKeys.yank, chord)
+    elseif editor[chord] and action:match("^focus_pane:") then
+        tern.command({ id = "nav_" .. chord:sub(-1), title = "AgentSwitch: Navigate " .. action:sub(12),
+            run = function(cx) cx:action(action) end })
     elseif key and editor[chord] then
         tern.command({ id = "nav_" .. chord:sub(-1), title = "AgentSwitch: Navigate " .. directions[direction],
             run = function(cx) navigate(cx, key, direction) end })

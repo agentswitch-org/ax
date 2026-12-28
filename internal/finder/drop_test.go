@@ -107,12 +107,14 @@ func TestSessionDropSelectionAndPartialFailure(t *testing.T) {
 	pointer(p, mouseDown, g.list.x+6, g.list.y+4)
 	pointer(p, mouseDrag, g.list.x+1, g.list.y)
 	pointer(p, mouseDrag, 3, parentY)
-	if !strings.Contains(view.StripANSI(p.footerLine()), "separate Targets in work") {
-		t.Fatal("missing separate Target hint")
+	if !strings.Contains(view.StripANSI(p.footerLine()), "separate windows in work") {
+		t.Fatalf("missing separate child Location hint: %q", view.StripANSI(p.footerLine()))
 	}
+	p.sc.events <- ev{t: evCtrlC}
 	pointer(p, mouseUp, 3, parentY)
-	if !strings.Contains(p.notice, "4: cannot move") || len(p.marks) != 1 || !p.marks["4"] || p.visual >= 0 {
-		t.Fatalf("failed Session not retained: %v, %s", p.marks, p.notice)
+	frame := view.StripANSI(strings.Join(p.sc.lastFrame, "\n"))
+	if !strings.Contains(frame, "cannot move") || !strings.Contains(frame, "Session: 4") || len(p.marks) != 1 || !p.marks["4"] || p.visual >= 0 {
+		t.Fatalf("failed Session not retained: %v\n%s", p.marks, frame)
 	}
 }
 

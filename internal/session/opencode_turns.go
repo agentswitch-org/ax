@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"strings"
@@ -62,15 +63,36 @@ func (m openCodeMessage) failure(role string) string {
 	return failureText(e.message())
 }
 
-func (m openCodeMessage) turn(t NormTurn, created int64, parts string) NormTurn {
-	t.Model = m.ModelID
-	if t.Model == "" {
-		t.Model = opencodeModel(string(m.Model))
+func (m openCodeMessage) modelName() string {
+	return cmp.Or(m.ModelID, opencodeModel(string(m.Model)))
+}
+
+func (m openCodeMessage) normTokens() NormTokens {
+	return NormTokens{In: m.Tokens.Input, Out: m.Tokens.Output, CacheRead: m.Tokens.Cache.Read, CacheWrite: m.Tokens.Cache.Write}
+}
+
+func (m openCodeMessage) inlineText(trim bool) string {
+	var text []string
+	for _, part := range m.Content {
+		if part.Type != "text" {
+			continue
+		}
+		if trim {
+			if t := strings.TrimSpace(part.Text); t != "" {
+				text = append(text, t)
+			}
+		} else {
+			text = append(text, part.Text)
+		}
 	}
+	return strings.Join(text, "\n")
+}
+
+func (m openCodeMessage) turn(t NormTurn, created int64, parts string) NormTurn {
+	t.Model, t.Tokens = m.modelName(), m.normTokens()
 	if created > 0 {
 		t.Ts = time.UnixMilli(created).UTC().Format(time.RFC3339Nano)
 	}
-	t.Tokens = NormTokens{In: m.Tokens.Input, Out: m.Tokens.Output, CacheRead: m.Tokens.Cache.Read, CacheWrite: m.Tokens.Cache.Write}
 	if msg := m.failure(t.Role); msg != "" {
 		t.Role, t.Text = "error", msg
 		return t
@@ -80,13 +102,7 @@ func (m openCodeMessage) turn(t NormTurn, created int64, parts string) NormTurn 
 		t.Text = m.Text
 	}
 	if t.Text == "" && t.Role == "assistant" {
-		var text []string
-		for _, part := range m.Content {
-			if part.Type == "text" {
-				text = append(text, part.Text)
-			}
-		}
-		t.Text = strings.Join(text, "\n")
+		t.Text = m.inlineText(false)
 	}
 	return t
 }

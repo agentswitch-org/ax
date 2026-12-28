@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -116,8 +118,13 @@ func classifyNativeOMP(ctx context.Context, backend string, panes []mux.Pane) {
 			if ctx.Err() != nil {
 				return
 			}
-			if _, ok := ompJournalWriter(ctx, p.PID, journalSource{}); ok {
-				p.Agent = "omp"
+			// Before the first save there is no journal. The installed image
+			// and foreground group can identify the program, never a UUID.
+			if ompForegroundBinary(p.PID, journalSource{}) != nil {
+				argv := live.ProcessArgv(p.PID)
+				if len(argv) != 0 && harness.InteractiveCommand(config.Harness{Format: "omp"}, argv) {
+					p.Agent = "omp"
+				}
 			}
 		}
 	}

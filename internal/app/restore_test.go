@@ -1,16 +1,20 @@
 package app
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
 	"github.com/agentswitch-org/ax/internal/testcmd"
@@ -180,11 +184,10 @@ func TestCodexRoundThirtyTwoPickerEndpointPinning(t *testing.T) {
 			Panes: []mux.Pane{{ID: "%5", Locator: "work:1.0", Cmd: "kubectl", Tag: "podbox/rem-1", Endpoint: wantEP}},
 		},
 	}
-	winFor, err := (App{mux: staleMux}).sessionWindows(config.Config{Hosts: []config.Host{dynHost}}, []session.Session{sess})
-	if err != nil {
+	batch := service.OpenBatch{Config: config.Config{Hosts: []config.Host{dynHost}}, Mux: staleMux, Sessions: []session.Session{sess}}
+	if gotWin, err := batch.Target(sess, ""); err != nil {
 		t.Fatalf("sessionWindows: %v", err)
-	}
-	if gotWin := winFor(sess, ""); gotWin != "" {
+	} else if gotWin != "" {
 		t.Fatalf("expected repointed remote tag pane not to match sessionWindows, got %q", gotWin)
 	}
 
@@ -567,10 +570,35 @@ func TestCodexRoundFortyThreePlaceSessionsUsesDiscoverAndVerifyScreen(t *testing
 	}
 }
 
+func writeClaudeRegistration(t *testing.T, home, id string, pid int, started time.Time) {
+	t.Helper()
+	regPath := filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json")
+	if err := os.MkdirAll(filepath.Dir(regPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"pid":%d,"startedAt":%d,"sessionId":%q}`, pid, started.UnixMilli(), id)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCodexRoundFortyFourPlaceSessionsRejectsInferredAndMismatchedHarness(t *testing.T) {
-	t.Run("untagged-match-inferred-claude-pane-not-moved", func(t *testing.T) {
+	setupUntaggedClaude := func(t *testing.T) (config.Config, string, string, int, time.Time, mux.Location, *appRestoreTestMux, session.Session) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
-		t.Setenv("AX_CONFIG", filepath.Join(t.TempDir(), "config.toml"))
+		for _, k := range config.StoreEnvironmentKeys() {
+			t.Setenv(k, "")
+		}
+		cfgPath := filepath.Join(home, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("auto_stores=false\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AX_CONFIG", cfgPath)
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
 		repo := t.TempDir()
 		pid := os.Getpid()
 		started := live.ProcessStartedAt(pid)
@@ -593,14 +621,54 @@ func TestCodexRoundFortyFourPlaceSessionsRejectsInferredAndMismatchedHarness(t *
 				}},
 			},
 		}
-		sess := session.Session{Details: session.Details{ID: "claude-inferred-1", Harness: "claude", Dir: repo, Title: "C"}, Created: started.Add(time.Second)}
+		const id = "cfe738ab-4f68-43bb-98a1-10e590446bfe"
+		sess := session.Session{
+			Details: session.Details{ID: id, Harness: "claude", Dir: repo, Title: "C"},
+			Format:  "claude",
+			Created: started.Add(time.Second),
+		}
+		return cfg, home, id, pid, started, dstLoc, rm, sess
+	}
+
+	t.Run("untagged-claude-pane-not-moved-when-owner-absent", func(t *testing.T) {
+		cfg, _, id, _, _, dstLoc, rm, sess := setupUntaggedClaude(t)
+		rows, locs, inv, err := adopt.Discover(rm, []session.Session{sess}, cfg.HarnessNames())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if locs[id] != "" || inv.LiveSessions[id].ID != "" {
+			t.Fatalf("untagged cwd+timestamp pane must not claim saved Session: locs=%v live=%+v", locs, inv.LiveSessions)
+		}
+		foundNative := false
+		for _, r := range rows {
+			if adopt.IsNativeID(r.ID) && r.LivePane == "p-untagged" && r.Harness == "claude" {
+				foundNative = true
+				break
+			}
+		}
+		if !foundNative {
+			t.Fatalf("expected untagged claude pane as explicit native row, got %+v", rows)
+		}
 		a := App{mux: rm}
-		_, failed := a.placeSessions(config.Default(), []session.Session{sess}, []session.Session{sess}, dstLoc)
-		if failed["claude-inferred-1"] == nil {
-			t.Fatalf("expected placeSessions to reject moving untagged Match-inferred Claude pane, winCalls=%+v", rm.winCalls)
+		_, failed := a.placeSessions(cfg, []session.Session{sess}, []session.Session{sess}, dstLoc)
+		if len(failed) != 0 {
+			t.Fatalf("expected absent saved Session to cold-resume cleanly instead of failing: %+v", failed)
+		}
+		if len(rm.winCalls) != 1 || rm.winCalls[0].Pane != "" || rm.winCalls[0].Command == "" || rm.winCalls[0].Agent != id {
+			t.Fatalf("expected cold resume without moving untagged pane p-untagged, got %+v", rm.winCalls)
+		}
+	})
+
+	t.Run("untagged-claude-pane-not-moved-and-active-owner-blocks-duplicate", func(t *testing.T) {
+		cfg, home, id, pid, started, dstLoc, rm, sess := setupUntaggedClaude(t)
+		writeClaudeRegistration(t, home, id, pid, started)
+		a := App{mux: rm}
+		_, failed := a.placeSessions(cfg, []session.Session{sess}, []session.Session{sess}, dstLoc)
+		if failed[id] == nil {
+			t.Fatalf("expected confirmed native Claude owner to block duplicate launch, winCalls=%+v", rm.winCalls)
 		}
 		if len(rm.winCalls) != 0 {
-			t.Fatalf("expected PlaceAgent not to be called for untagged inferred pane, got %+v", rm.winCalls)
+			t.Fatalf("expected PlaceAgent neither to move untagged pane nor launch duplicate, got %+v", rm.winCalls)
 		}
 	})
 

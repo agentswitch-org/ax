@@ -17,7 +17,9 @@ import (
 )
 
 //go:embed pi/route.ts
-var piRouteExtension []byte
+var piRouteSource []byte
+
+var piRouteExtension = withRouteHelpers(piRouteSource)
 
 // ExecPiLaunch runs inside the newly placed Target. The service has already
 // allocated the Session ID and expanded the model and launch arguments. A
@@ -29,14 +31,13 @@ func ExecPiLaunch(args []string) error {
 		return fmt.Errorf("invalid Pi launch identity or arguments")
 	}
 	plan := nativeCommand{Argv: append([]string{"pi", "--session-id"}, args...)}
-	preparePiRoute(config.Harness{Format: "pi"}, id, "", &plan)
-	return execNativeFn(id, plan)
+	return execInteractive(config.Harness{Name: "pi", Format: "pi"}, id, plan)
 }
 
 func preparePiRoute(h config.Harness, id, transcript string, plan *nativeCommand) {
 	args := plan.Argv
 	if h.Format != "pi" || id == "" || len(args) < 3 || filepath.Base(args[0]) != "pi" ||
-		!slices.Contains([]string{"tmux", "tern"}, mux.DetectedName()) {
+		!slices.Contains([]string{"tmux", "tern", "rex"}, mux.DetectedName()) {
 		return
 	}
 	launch := args[1] == "--session-id" && args[2] == id
@@ -44,12 +45,20 @@ func preparePiRoute(h config.Harness, id, transcript string, plan *nativeCommand
 	if (!launch && !resume) || !harness.PiRouteAllowed(args[3:]) {
 		return
 	}
+	if err := installPiRoute(plan); err != nil {
+		axlog.Printf("Pi TUI extension: %v", err)
+	}
+}
+
+func installPiRoute(plan *nativeCommand) error {
 	path := filepath.Join(axdir.State("pi-tui"), "route.ts")
 	if data, _ := os.ReadFile(path); !bytes.Equal(data, piRouteExtension) {
 		if err := axdir.WriteFileAtomic(path, piRouteExtension, 0600); err != nil {
-			axlog.Printf("Pi TUI extension: %v", err)
-			return
+			return err
 		}
 	}
-	plan.Argv = slices.Insert(args, 3, "--extension", path)
+	if !slices.Contains(plan.Argv[3:], path) {
+		plan.Argv = slices.Insert(plan.Argv, 3, "--extension", path)
+	}
+	return nil
 }

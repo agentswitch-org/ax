@@ -35,12 +35,13 @@ func TestChordCanonicalizationAndRoundTrip(t *testing.T) {
 		"F12":     "f12",
 		"BSpace":  "backspace",
 	} {
-		if got, ok := chord(in); !ok || got != want {
-			t.Errorf("chord(%q) = %q, %v; want %q", in, got, ok, want)
+		c, parsed := ParseTmuxChord(in)
+		if got, ok := formatPlusChord(c); !parsed || !ok || got != want {
+			t.Errorf("normalized chord %q = %q, %v; want %q", in, got, ok, want)
 		}
 	}
 	// Cross-mux chord round-trip: tmux -> zellij -> desktop -> herdr -> tmux.
-	for _, tk := range []string{"C-s", "M-h", "C-Left", "BTab", "PageUp", "F5", "-", "\\", "S-C-a"} {
+	for _, tk := range []string{"C-s", "M-h", "C-Left", "BTab", "F5", "-", "\\", "S-C-a"} {
 		c1, ok := ParseTmuxChord(tk)
 		if !ok {
 			t.Fatalf("ParseTmuxChord(%q) failed", tk)

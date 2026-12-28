@@ -16,11 +16,12 @@ func TestBuildTmuxViewerArgv(t *testing.T) {
 	}
 	joined := strings.Join(argv, " ")
 	for _, want := range []string{
-		"new-session -t $3 -s ax-web-",
-		"; set-option destroy-unattached on",
-		"; set-option -t =" + argv[7] + ": mouse on",
-		"; select-window -t =" + argv[7] + ":@7",
-		"; select-pane -t =" + argv[7] + ":@7.%12",
+		"new-session -d -s ax-web-",
+		"; set-option -t =" + argv[6] + ": destroy-unattached on",
+		"; set-option -t =" + argv[6] + ": mouse on",
+		"; link-window -k -s $3:@7 -t =" + argv[6] + ":^",
+		"; select-pane -t =" + argv[6] + ":@7.%12",
+		"; attach-session -E -t =" + argv[6],
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected %q in %q", want, joined)
@@ -32,7 +33,7 @@ func TestBuildTmuxViewerArgv(t *testing.T) {
 
 	// Hide status option scoped only to the temporary viewer session.
 	argvHidden := buildTmuxViewerArgv("/usr/bin/tmux", "", "$3", "@7", "%12", true)
-	if !strings.Contains(strings.Join(argvHidden, " "), "; set-option status off") {
+	if !strings.Contains(strings.Join(argvHidden, " "), "; set-option -t ="+argvHidden[4]+": status off") {
 		t.Fatalf("expected status off in %v", argvHidden)
 	}
 

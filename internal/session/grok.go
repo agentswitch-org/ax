@@ -119,12 +119,7 @@ func readGrokTurnState(s *Session) {
 				continue
 			}
 			matched++
-			var stamp time.Time
-			if r.Micros > 0 {
-				stamp = time.UnixMicro(r.Micros)
-			} else if r.Timestamp > 0 {
-				stamp = time.Unix(r.Timestamp, 0)
-			}
+			stamp := grokStamp(r.Micros, r.Timestamp, false)
 			u := r.Params.Update
 			if r.Method == "session/update" && r.Params.Meta.RequestTrimmedTokens != nil && r.Params.Meta.TotalTokens > 0 {
 				s.CtxTok = r.Params.Meta.TotalTokens
@@ -249,7 +244,7 @@ type grokUpdate struct {
 }
 
 func (r *grokUpdate) stamp() string {
-	if at := grokStamp(r.Micros, r.Timestamp); !at.IsZero() {
+	if at := grokStamp(r.Micros, r.Timestamp, true); !at.IsZero() {
 		return at.Format(time.RFC3339Nano)
 	}
 	return ""

@@ -249,6 +249,13 @@ func TestRemoteArgv(t *testing.T) {
 		}
 	})
 
+	for _, verb := range []string{"tag", "archive", "unarchive", "kill", "convert", "move"} {
+		argv, err := remoteArgv(config.Host{Name: "box", Transport: "ssh box", Shell: "posix"}, verb, []string{"s1"}, false)
+		if err != nil || !strings.Contains(strings.Join(argv, " "), "AX_ORIGIN_CLIENT=ssh:") {
+			t.Errorf("%s missing peer-policy marker: %v %v", verb, argv, err)
+		}
+	}
+
 	t.Run("pwsh host quotes per shell", func(t *testing.T) {
 		h := config.Host{Name: "box01", Transport: "ssh -t box01", Shell: "pwsh"}
 		argv, err := remoteArgv(h, "send", []string{"abc", "o'brien"}, false)

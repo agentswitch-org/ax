@@ -12,26 +12,50 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/creack/pty"
 )
 
-const ptyInputQueueBytes = 256 << 10
+var errRelayManagedPin = errors.New("select the current managed Session and run")
 
-type ptyInputEvent struct {
-	data   []byte
-	resize *[2]uint16
+// validateRelayTerminalPlan requires an exact incoming canonical Session ID and
+// managed generation before attaching to (or triggering a managed resume for) a
+// managed run at the connector boundary. Unpinned legacy requests stay confined
+// to legacy unmanaged terminals.
+func validateRelayTerminalPlan(req peerlink.PTYOpenReq, plan service.TerminalPlan, managedAvailable bool) error {
+	if plan.NeedsTmuxResume && managedAvailable {
+		return errRelayManagedPin
+	}
+	if plan.Mode == service.ManagedTerminalMode || plan.RunID != "" || req.RunID != "" {
+		if plan.Mode != service.ManagedTerminalMode || req.RunID == "" || req.SessionID == "" ||
+			plan.SessionID != req.SessionID || plan.RunID != req.RunID {
+			return errRelayManagedPin
+		}
+	}
+	return nil
 }
 
+const (
+	ptyInputQueueBytes  = 256 << 10
+	ptyInputQueueFrames = 128
+)
+
 type localPTY struct {
-	mu          sync.Mutex
-	ptmx        *os.File
-	cmd         *exec.Cmd
-	cancel      context.CancelFunc
-	closed      bool
-	inCh        chan ptyInputEvent
-	queuedBytes int
+	mu     sync.Mutex
+	ptmx   *os.File
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	closed bool
+	in     *service.TerminalInputQueue
+}
+
+func newLocalPTY(cancel context.CancelFunc) *localPTY {
+	return &localPTY{
+		cancel: cancel,
+		in:     service.NewTerminalInputQueue(ptyInputQueueFrames, ptyInputQueueBytes),
+	}
 }
 
 func (p *localPTY) attach(ptmx *os.File, cmd *exec.Cmd) bool {
@@ -56,42 +80,15 @@ func (p *localPTY) enqueueData(data []byte) bool {
 	if len(data) == 0 {
 		return true
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return false
-	}
-	if p.queuedBytes+len(cp) > ptyInputQueueBytes {
-		p.mu.Unlock()
+	if !p.in.TryPushData(data) {
 		p.close()
 		return false
 	}
-	select {
-	case p.inCh <- ptyInputEvent{data: cp}:
-		p.queuedBytes += len(cp)
-		p.mu.Unlock()
-		return true
-	default:
-		p.mu.Unlock()
-		p.close()
-		return false
-	}
+	return true
 }
 
 func (p *localPTY) enqueueResize(cols, rows uint16) {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return
-	}
-	sz := [2]uint16{cols, rows}
-	select {
-	case p.inCh <- ptyInputEvent{resize: &sz}:
-	default:
-	}
-	p.mu.Unlock()
+	p.in.PushResize(cols, rows)
 }
 
 func (p *localPTY) close() {
@@ -104,8 +101,8 @@ func (p *localPTY) close() {
 	cancel := p.cancel
 	cmd := p.cmd
 	ptmx := p.ptmx
-	close(p.inCh)
 	p.mu.Unlock()
+	p.in.Discard()
 	if cancel != nil {
 		cancel()
 	}
@@ -130,27 +127,32 @@ func newPTYManager(tokenEnv string) *ptyManager {
 	}
 }
 
+func sendPTYClose(conn *peerlink.Conn, streamID uint64, exitCode int, errMsg string) {
+	_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, ExitCode: exitCode, Error: errMsg})
+}
+
 func (m *ptyManager) open(ctx context.Context, svc *service.Service, conn *peerlink.Conn, streamID uint64, req peerlink.PTYOpenReq) {
+	if err := checkPTYOpenPolicy(svc, req); err != nil {
+		sendPTYClose(conn, streamID, 0, err.Error())
+		return
+	}
 	if strings.Contains(strings.TrimSpace(req.SessionID), "/") {
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, Error: "peer agent only accepts local session ids"})
+		sendPTYClose(conn, streamID, 0, "peer agent only accepts local session ids")
 		return
 	}
 	pCtx, cancel := context.WithCancel(ctx)
-	lp := &localPTY{
-		cancel: cancel,
-		inCh:   make(chan ptyInputEvent, 128),
-	}
+	lp := newLocalPTY(cancel)
 	m.mu.Lock()
 	if len(m.streams) >= peerlink.MaxPTYStreams {
 		m.mu.Unlock()
 		cancel()
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, Error: peerlink.ErrStreamLimit.Error()})
+		sendPTYClose(conn, streamID, 0, peerlink.ErrStreamLimit.Error())
 		return
 	}
 	if _, dup := m.streams[streamID]; dup {
 		m.mu.Unlock()
 		cancel()
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, Error: "duplicate terminal stream id"})
+		sendPTYClose(conn, streamID, 0, "duplicate terminal stream id")
 		return
 	}
 	m.streams[streamID] = lp
@@ -169,11 +171,10 @@ func (m *ptyManager) runStream(pCtx context.Context, svc *service.Service, conn 
 		lp.close()
 	}()
 
-	cols := req.Cols
+	cols, rows := req.Cols, req.Rows
 	if cols < 20 || cols > 400 {
 		cols = 120
 	}
-	rows := req.Rows
 	if rows < 5 || rows > 200 {
 		rows = 36
 	}
@@ -182,19 +183,48 @@ func (m *ptyManager) runStream(pCtx context.Context, svc *service.Service, conn 
 		Args:       req.Args,
 		HideStatus: req.HideStatus,
 		AttachOnly: req.AttachOnly,
+		RunID:      req.RunID,
 	}
 	plan, err := svc.PlanSessionTerminal(pCtx, req.SessionID, opts)
+	if err == nil {
+		err = checkPTYPlanPolicy(svc, plan)
+	}
+	if err == nil {
+		err = validateRelayTerminalPlan(req, plan, broker.Available())
+	}
+	if err == nil {
+		plan, err = svc.FinalizeSessionTerminal(pCtx, plan)
+	}
+	if err == nil {
+		err = validateRelayTerminalPlan(req, plan, broker.Available())
+	}
 	if err != nil {
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, Error: err.Error()})
+		sendPTYClose(conn, streamID, 0, err.Error())
 		return
 	}
-	plan, err = svc.FinalizeSessionTerminal(pCtx, plan)
-	if err != nil {
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, Error: err.Error()})
+	switch plan.Mode {
+	case service.ManagedTerminalMode:
+		err := plan.RunManagedTerminal(pCtx, cols, rows, lp.in, nil, func() error {
+			return conn.SendFrameCtx(pCtx, peerlink.Frame{Type: peerlink.FramePTYReady, StreamID: streamID})
+		}, func(data []byte) error {
+			return conn.SendFrameCtx(pCtx, peerlink.Frame{Type: peerlink.FramePTYData, StreamID: streamID, Data: data})
+		})
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		sendPTYClose(conn, streamID, 0, errMsg)
+		return
+	case service.RexTerminalMode:
+		lp.runRexTerminal(pCtx, svc, conn, streamID, plan, cols, rows)
 		return
 	}
 	if strings.TrimSpace(plan.Bin) == "" || strings.ContainsAny(plan.Bin, "\x00\r\n") {
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, Error: "empty terminal command"})
+		sendPTYClose(conn, streamID, 0, "empty terminal command")
+		return
+	}
+	if err := svc.CheckViewer(pCtx, &plan); err != nil {
+		sendPTYClose(conn, streamID, 0, err.Error())
 		return
 	}
 	cmd := exec.CommandContext(pCtx, plan.Bin, plan.Args...)
@@ -209,20 +239,18 @@ func (m *ptyManager) runStream(pCtx context.Context, svc *service.Service, conn 
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
 	if err != nil {
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, Error: err.Error()})
+		sendPTYClose(conn, streamID, 0, err.Error())
 		return
 	}
 
-	waitDone := make(chan int, 1)
 	reap := func() int {
-		exitCode := 0
 		if wErr := cmd.Wait(); wErr != nil {
 			var ee *exec.ExitError
 			if errors.As(wErr, &ee) {
-				exitCode = ee.ExitCode()
+				return ee.ExitCode()
 			}
 		}
-		return exitCode
+		return 0
 	}
 
 	if !lp.attach(ptmx, cmd) {
@@ -233,19 +261,21 @@ func (m *ptyManager) runStream(pCtx context.Context, svc *service.Service, conn 
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for ev := range lp.inCh {
-			if ev.resize != nil {
-				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: ev.resize[0], Rows: ev.resize[1]})
+		for {
+			ev, ok := lp.in.Pop(pCtx)
+			if !ok {
+				return
+			}
+			if svc.CheckViewer(pCtx, &plan) != nil {
+				lp.close()
+				return
+			}
+			if ev.Cols != 0 {
+				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: ev.Cols, Rows: ev.Rows})
 				continue
 			}
-			if len(ev.data) > 0 {
-				lp.mu.Lock()
-				lp.queuedBytes -= len(ev.data)
-				if lp.queuedBytes < 0 {
-					lp.queuedBytes = 0
-				}
-				lp.mu.Unlock()
-				if _, wErr := ptmx.Write(ev.data); wErr != nil {
+			if len(ev.Data) > 0 {
+				if _, wErr := ptmx.Write(ev.Data); wErr != nil {
 					return
 				}
 			}
@@ -257,8 +287,10 @@ func (m *ptyManager) runStream(pCtx context.Context, svc *service.Service, conn 
 	for {
 		n, rErr := ptmx.Read(buf)
 		if n > 0 {
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
+			if svc.CheckViewer(pCtx, &plan) != nil {
+				break
+			}
+			chunk := append([]byte(nil), buf[:n]...)
 			if wErr := conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYData, StreamID: streamID, Data: chunk}); wErr != nil {
 				sendFailed = true
 				lp.close()
@@ -272,50 +304,44 @@ func (m *ptyManager) runStream(pCtx context.Context, svc *service.Service, conn 
 
 	lp.close()
 	<-writerDone
-	go func() {
-		waitDone <- reap()
-	}()
-	exitCode := <-waitDone
+	exitCode := reap()
 	if !sendFailed {
-		_ = conn.SendFrame(peerlink.Frame{Type: peerlink.FramePTYClose, StreamID: streamID, ExitCode: exitCode})
+		sendPTYClose(conn, streamID, exitCode, "")
 	}
 }
 
-func (m *ptyManager) write(streamID uint64, data []byte) {
+func (m *ptyManager) lookup(streamID uint64, remove bool) *localPTY {
 	m.mu.Lock()
 	lp := m.streams[streamID]
+	if remove {
+		delete(m.streams, streamID)
+	}
 	m.mu.Unlock()
-	if lp != nil {
+	return lp
+}
+
+func (m *ptyManager) write(streamID uint64, data []byte) {
+	if lp := m.lookup(streamID, false); lp != nil {
 		_ = lp.enqueueData(data)
 	}
 }
 
 func (m *ptyManager) resize(streamID uint64, cols, rows uint16) {
-	m.mu.Lock()
-	lp := m.streams[streamID]
-	m.mu.Unlock()
-	if lp != nil {
+	if lp := m.lookup(streamID, false); lp != nil {
 		lp.enqueueResize(cols, rows)
 	}
 }
 
 func (m *ptyManager) close(streamID uint64) {
-	m.mu.Lock()
-	lp := m.streams[streamID]
-	delete(m.streams, streamID)
-	m.mu.Unlock()
-	if lp != nil {
+	if lp := m.lookup(streamID, true); lp != nil {
 		lp.close()
 	}
 }
 
 func (m *ptyManager) closeAll() {
 	m.mu.Lock()
-	all := make([]*localPTY, 0, len(m.streams))
-	for id, lp := range m.streams {
-		delete(m.streams, id)
-		all = append(all, lp)
-	}
+	all := m.streams
+	m.streams = map[uint64]*localPTY{}
 	m.mu.Unlock()
 	for _, lp := range all {
 		lp.close()

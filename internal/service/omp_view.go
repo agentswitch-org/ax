@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
@@ -51,20 +54,101 @@ func DiscoverForView(ctx context.Context, m mux.Multiplexer, backend string, ind
 				p.Agent, p.SessionID, p.SessionVerified = "", "", false
 			}
 		}
-		if names["omp"] && len(indexed) != 0 {
+		rejectConflictingWriters(inv, indexed)
+		if names["omp"] {
 			classifyNativeOMP(ctx, backend, inv.Panes)
 		}
 	}
 	return adopt.DiscoverWithInventory(m, indexed, names, inv, err)
 }
 
+// Each backend identifies its panes independently. A second physical writer
+// in a different backend must not turn the first claimant into an input route.
+// Linked windows share one pane; managed viewers share their supervisor.
+func rejectConflictingWriters(inv *mux.Inventory, indexed []session.Session) {
+	var owners map[string]string
+	for _, p := range inv.Panes {
+		if p.Managed || p.SessionID == "" || p.ID == "" || strings.Contains(p.SessionID, "/") {
+			continue
+		}
+		if owners == nil {
+			owners = make(map[string]string)
+		}
+		if id, ok := owners[p.SessionID]; ok && id != p.ID {
+			owners[p.SessionID] = ""
+		} else {
+			owners[p.SessionID] = p.ID
+		}
+	}
+	if len(owners) == 0 {
+		return
+	}
+	for i := range indexed {
+		s := &indexed[i]
+		if s.Host == "" && s.Managed {
+			owners[s.ID] = ""
+		}
+	}
+	for i := range inv.Panes {
+		p := &inv.Panes[i]
+		if id, ok := owners[p.SessionID]; !p.Managed && ok && id == "" {
+			inv.Disassociate(*p, p.SessionID)
+			p.SessionID, p.SessionVerified = "", false
+		}
+	}
+}
+
 // OMPViews is keyed by saved UUID. Valid only for the inventory just observed;
 // neither a route for input nor evidence for a mutation.
 type OMPViews map[string]OMPDisplay
 
+var ErrObservedOnly = fmt.Errorf("%w: cannot control a journal or process observation", ErrInvalidInput)
+
+// ViewOnly treats a peer report as a veto, never as a local pane handle.
+// A local UUID and the same UUID on a peer are independent Sessions.
+func (views OMPViews) ViewOnly(row session.Session) bool {
+	return row.ObservedOnly || row.Host == "" && views[row.ID].NativeID != ""
+}
+
+// A stale display map cannot displace a selected managed run. A display-only
+// row, including a managed process without a verified ID, never gets this path.
+func (views OMPViews) observedVisit(row session.Session) bool {
+	return row.ObservedOnly || row.Host == "" && !row.Managed && views[row.ID].NativeID != ""
+}
+
+// CheckSelection keeps the handoff visible in a popup. Passing this check
+// does not authorize focus: Visit rechecks the native writer and Target.
+func (views OMPViews) CheckSelection(row session.Session, focus bool) error {
+	if !views.observedVisit(row) {
+		return nil
+	}
+	v := views[row.ID]
+	if !focus || row.Host != "" || !localOMP(row) || row.Managed || row.ManagedRun != nil || row.ManagedRunID != "" || v.NativeID == "" {
+		return ErrObservedOnly
+	}
+	if caller := mux.DetectedName(); v.owner != "" && v.owner != caller {
+		owner, watch := v.owner, ""
+		if owner == "tern" {
+			owner = "Tern"
+			if caller == "rex" {
+				watch = "; watch only: ax read --watch-tern ID"
+			}
+		}
+		return observedHandoff(owner + ": save and exit OMP; refresh, Enter on same ID" + watch)
+	}
+	return nil
+}
+
+type observedHandoff string
+
+func (e observedHandoff) Error() string { return string(e) }
+func (observedHandoff) Unwrap() error   { return ErrObservedOnly }
+
 type OMPDisplay struct {
 	NativeID string
 	Working  bool
+	owner    string
+	target   string
 }
 
 func (v OMPDisplay) Activity() string {
@@ -116,6 +200,7 @@ func ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexe
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	probe, finish := batchTernOMP(ctx, m, inv, candidates, probe)
 	var wg sync.WaitGroup
 	workers := min(len(candidates), 4)
 	for n := range workers {
@@ -124,12 +209,12 @@ func ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexe
 				v := &candidates[i]
 				p := inv.LiveSessions[v.nativeID]
 				saved, working, ok := probe(ctx, m, p, indexed)
-				if !ok || saved.Host != "" || uuid.Validate(saved.ID) != nil || !sameCleanPath(saved.Dir, p.Cwd) {
+				if !ok || saved.Managed || saved.Host != "" || uuid.Validate(saved.ID) != nil || !sameCleanPath(saved.Dir, p.Cwd) {
 					continue
 				}
 				if _, routed := inv.LiveSessions[saved.ID]; !routed {
 					v.savedID, v.working = saved.ID, working
-					if locationViewMux("", p.Location.Instance, nil) != "tern" && p.AgentStatus == state.Working {
+					if p.AgentStatus == state.Working && locationViewMux("", p.Location.Instance, nil) != "tern" {
 						v.working = true
 					}
 				}
@@ -137,7 +222,15 @@ func ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexe
 		})
 	}
 	wg.Wait()
+	if finish != nil {
+		finish()
+	}
+	// Missing a competing writer is not evidence of a unique match.
+	if ctx.Err() != nil {
+		return nil
+	}
 	claims := make(OMPViews, len(candidates))
+	backend := mux.BackendName(m, config.Config{Mux: "none"})
 	for _, v := range candidates {
 		if v.savedID == "" {
 			continue
@@ -145,7 +238,12 @@ func ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexe
 		if _, duplicate := claims[v.savedID]; duplicate {
 			claims[v.savedID] = OMPDisplay{}
 		} else {
-			claims[v.savedID] = OMPDisplay{NativeID: v.nativeID, Working: v.working}
+			p := inv.LiveSessions[v.nativeID]
+			owner := backend
+			if backend == "composite" {
+				owner, _, _ = mux.UnwrapValue(p.ID)
+			}
+			claims[v.savedID] = OMPDisplay{NativeID: v.nativeID, Working: v.working, owner: owner, target: p.Location.Key()}
 		}
 	}
 	for id, v := range claims {
@@ -156,18 +254,10 @@ func ompViews(ctx context.Context, m mux.Multiplexer, inv *mux.Inventory, indexe
 	return claims
 }
 
-// Apply only to the view, after recording native occupancy. In particular,
-// never rewrite Inventory.LiveSessions or carry a binding to the next poll.
-func projectOMPViews(observations OMPViews, panes map[string]mux.Pane, locations []LocationView, runtimes map[string]state.Runtime) map[string]bool {
-	if len(observations) == 0 {
-		return nil
-	}
-	hidden := make(map[string]bool, len(observations))
-	for id, v := range observations {
-		p := panes[v.NativeID]
-		hidden[v.NativeID] = true
-		panes[id] = p
-		runtimes[id] = v.Runtime(runtimes[id].DirExists)
+// Only the displayed Locations carry these aliases, never occupancy history.
+func projectOMPLocations(observations OMPViews, panes map[string]mux.Pane, locations []LocationView) {
+	for id := range observations {
+		p := panes[id]
 		for i := range locations {
 			lv := &locations[i]
 			if !lv.Live || lv.Key != p.Location.Key() {
@@ -182,7 +272,13 @@ func projectOMPViews(observations OMPViews, panes map[string]mux.Pane, locations
 			break
 		}
 	}
-	return hidden
+}
+
+// Keep only the observation bit in the peer cache. Resolving a native handle
+// still requires the fresh report and Target checks in reportedOMPView.
+func peerOMPObservation(ws *wire.Session) bool {
+	return ws.ViewPaneID != "" && ws.State == state.Live && !ws.Managed && ws.ManagedRunID == "" &&
+		(ws.Harness == "omp" || ws.Format == "omp") && adopt.IsNativeID(ws.ViewPaneID) && uuid.Validate(ws.ID) == nil
 }
 
 // reportedOMPView accepts an exact handle in a fresh connector response only.

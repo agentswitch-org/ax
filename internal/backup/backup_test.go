@@ -29,8 +29,8 @@ func makeTestRecord(id, harnessName, dir, title string, last time.Time, mediaByt
 	rec := SessionRecord{
 		SchemaVersion: SchemaVersion,
 		Origin: SessionOrigin{
-			NodeID:    "node-cx001",
-			Hostname:  "cx-001",
+			NodeID:    "node-srv01",
+			Hostname:  "srv-01",
 			OS:        "linux",
 			Harness:   harnessName,
 			Format:    harnessName,
@@ -82,8 +82,8 @@ func TestArchiveWriteInspectVerifyAndMediaLimit(t *testing.T) {
 		BackupID:  "abc123",
 		Kind:      KindFull,
 		CreatedAt: now,
-		NodeID:    "node-cx001",
-		Hostname:  "cx-001",
+		NodeID:    "node-srv01",
+		Hostname:  "srv-01",
 		OS:        "linux",
 	}
 	writtenManifest, err := WriteArchive(&buf, m, []SessionRecord{rec})
@@ -104,7 +104,9 @@ func TestArchiveWriteInspectVerifyAndMediaLimit(t *testing.T) {
 	}
 
 	// Corrupt expected checksum and verify ReadSession rejects tampered data.
-	if _, err := ar.ReadSession(writtenManifest.Sessions[0].Entry, strings.Repeat("0", 64)); err == nil {
+	row := writtenManifest.Sessions[0]
+	row.SHA256 = strings.Repeat("0", 64)
+	if _, err := ar.ReadSession(row); err == nil {
 		t.Fatal("expected checksum mismatch error")
 	}
 }
@@ -209,7 +211,7 @@ func TestS3StoreSigV4RangeReadsAndList(t *testing.T) {
 	cfg := config.Config{
 		Backups: []config.BackupLocation{{
 			Name:      "test-s3",
-			URI:       "s3://ax-test-bucket/lab",
+			URI:       "s3://ax-test-bucket/bak",
 			Region:    "us-east-1",
 			Endpoint:  srv.URL,
 			PathStyle: true,
@@ -236,14 +238,14 @@ func TestS3StoreSigV4RangeReadsAndList(t *testing.T) {
 	if _, err := WriteArchive(&archiveBuf, Manifest{
 		BackupID:  "s3test01",
 		CreatedAt: now,
-		NodeID:    "node-cx001",
-		Hostname:  "cx-001",
+		NodeID:    "node-srv01",
+		Hostname:  "srv-01",
 	}, recs); err != nil {
 		t.Fatalf("WriteArchive: %v", err)
 	}
 
 	ctx := context.Background()
-	fname := FormatFilename(now, "cx-001", "s3test01")
+	fname := FormatFilename(now, "srv-01", "s3test01")
 	if _, err := st.Put(ctx, fname, bytes.NewReader(archiveBuf.Bytes())); err != nil {
 		t.Fatalf("s3 Put: %v", err)
 	}
@@ -280,24 +282,24 @@ func TestS3StoreSigV4RangeReadsAndList(t *testing.T) {
 
 func TestSFTPStoreWireProtocolAndRangeReads(t *testing.T) {
 	root := t.TempDir()
-	st := newSFTPStoreWithDialer("sftp://space/backups", root, func(ctx context.Context) (sftpTransport, error) {
+	st := newSFTPStoreWithDialer("sftp://vault/backups", root, func(ctx context.Context) (sftpTransport, error) {
 		return startInProcessSFTPServer(root), nil
 	})
 
 	now := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
-	rec := makeTestRecord("sftp-sess-1", "omp", "/src/ax", "space ssd test", now, 0)
+	rec := makeTestRecord("sftp-sess-1", "omp", "/src/app", "vault vol test", now, 0)
 	var archiveBuf bytes.Buffer
 	if _, err := WriteArchive(&archiveBuf, Manifest{
 		BackupID:  "sftptest1",
 		CreatedAt: now,
-		NodeID:    "node-mac",
-		Hostname:  "macbook",
+		NodeID:    "node-lap",
+		Hostname:  "laptop1",
 	}, []SessionRecord{rec}); err != nil {
 		t.Fatalf("WriteArchive: %v", err)
 	}
 
 	ctx := context.Background()
-	fname := FormatFilename(now, "macbook", "sftptest1")
+	fname := FormatFilename(now, "laptop1", "sftptest1")
 	if _, err := st.Put(ctx, fname, bytes.NewReader(archiveBuf.Bytes())); err != nil {
 		t.Fatalf("sftp Put: %v", err)
 	}
@@ -338,15 +340,15 @@ func TestInspectMergedAndStdioRoundTrip(t *testing.T) {
 	t2 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 
 	var b1, b2 bytes.Buffer
-	_, _ = WriteArchive(&b1, Manifest{BackupID: "old1", CreatedAt: t1, NodeID: "cx1", Hostname: "cx-001"}, []SessionRecord{
+	_, _ = WriteArchive(&b1, Manifest{BackupID: "old1", CreatedAt: t1, NodeID: "s01", Hostname: "srv-01"}, []SessionRecord{
 		makeTestRecord("shared-1", "claude", "/repo", "old title", t1, 0),
 		makeTestRecord("only-old", "codex", "/repo", "only old", t1, 0),
 	})
-	_, _ = WriteArchive(&b2, Manifest{BackupID: "new2", CreatedAt: t2, NodeID: "cx1", Hostname: "cx-001"}, []SessionRecord{
+	_, _ = WriteArchive(&b2, Manifest{BackupID: "new2", CreatedAt: t2, NodeID: "s01", Hostname: "srv-01"}, []SessionRecord{
 		makeTestRecord("shared-1", "claude", "/repo", "new title", t2, 0),
 	})
-	_, _ = st.Put(ctx, FormatFilename(t1, "cx-001", "old1"), bytes.NewReader(b1.Bytes()))
-	_, _ = st.Put(ctx, FormatFilename(t2, "cx-001", "new2"), bytes.NewReader(b2.Bytes()))
+	_, _ = st.Put(ctx, FormatFilename(t1, "srv-01", "old1"), bytes.NewReader(b1.Bytes()))
+	_, _ = st.Put(ctx, FormatFilename(t2, "srv-01", "new2"), bytes.NewReader(b2.Bytes()))
 
 	merged, _, err := InspectMerged(ctx, cfg, "local", FilterOptions{})
 	if err != nil {

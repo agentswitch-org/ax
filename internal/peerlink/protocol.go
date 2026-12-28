@@ -1,10 +1,12 @@
 package peerlink
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/agentfeed"
 	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/wire"
@@ -37,13 +39,22 @@ const (
 )
 
 const (
-	MethodReport         = "report"
-	MethodTurns          = "turns"
-	MethodSend           = "send"
-	MethodLaunch         = "launch"
-	MethodTernLocation   = "tern_location"
+	MethodReport       = "report"
+	MethodTurns        = "turns"
+	MethodAgentFeed    = "agent_feed"
+	MethodSend         = "send"
+	MethodStageDraft   = "stage_draft"
+	MethodLaunch       = "launch"
+	MethodLocation     = "location"
+	MethodTernLocation = "tern_location"
+	MethodRexLocation  = "rex_location"
+	// Old Relay decoders ignore unknown JSON fields. A distinct method keeps
+	// them from executing v2 SQL even when a capability report is stale.
+	MethodAXQL           = "axql.v2"
 	MethodResume         = "resume"
+	MethodStartTerminal  = "start_terminal"
 	MethodKill           = "kill"
+	MethodControlRun     = "control_run"
 	MethodSetMeta        = "set_meta"
 	MethodSetPermissions = "set_permissions"
 	MethodSearch         = "search"
@@ -71,6 +82,7 @@ const (
 const (
 	ErrCodeNotFound         = "not_found"
 	ErrCodeInvalidInput     = "invalid_input"
+	ErrCodeForbidden        = "forbidden"
 	ErrCodeAmbiguous        = "ambiguous"
 	ErrCodeNoMux            = "no_mux"
 	ErrCodeInternal         = "internal"
@@ -84,6 +96,7 @@ type Frame struct {
 	Type      string          `json:"type"`
 	ID        uint64          `json:"id,omitempty"`
 	Method    string          `json:"method,omitempty"`
+	Client    string          `json:"client,omitempty"`
 	StreamID  uint64          `json:"stream_id,omitempty"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
 	Error     string          `json:"error,omitempty"`
@@ -111,6 +124,19 @@ type WelcomeMsg struct {
 
 type ReportMsg struct {
 	Report wire.Report `json:"report"`
+}
+
+// AgentFeedReq is always one hop, with the exact generation from the
+// owner's inventory. A revision is only meaningful within this identity.
+type AgentFeedReq struct {
+	SessionID string `json:"session_id"`
+	RunID     string `json:"run_id"`
+	Revision  string `json:"revision,omitempty"`
+}
+
+type AgentFeedRes struct {
+	Snapshot  *agentfeed.Snapshot `json:"snapshot,omitempty"`
+	Unchanged bool                `json:"unchanged,omitempty"`
 }
 
 type TurnsReq struct {
@@ -149,15 +175,106 @@ type TargetLocation struct {
 	DisplayPath string `json:"display_path,omitempty"`
 }
 
-type TernLocationReq struct {
+type LocationReq struct {
 	Location TargetLocation `json:"location"`
+	Dest     TargetLocation `json:"dest,omitempty"`
+	Mux      string         `json:"mux,omitempty"`
 	Verb     string         `json:"verb"`
 	Value    string         `json:"value,omitempty"`
 }
 
-type TernLocationRes struct {
+type LocationRes struct {
 	Location TargetLocation `json:"location"`
 	PaneID   string         `json:"pane_id,omitempty"`
+}
+
+type AXQLReq struct {
+	SchemaVersion    int      `json:"schema_version"`
+	WriteHost        string   `json:"write_host,omitempty"`
+	TranscriptHost   string   `json:"transcript_host,omitempty"`
+	ScopeDigest      string   `json:"scope_digest,omitempty"`
+	Query            string   `json:"query"`
+	Confirm          string   `json:"confirm,omitempty"`
+	PageSize         int      `json:"page_size,omitempty"`
+	Cursor           string   `json:"cursor,omitempty"`
+	Scopes           []string `json:"scopes,omitempty"`
+	ExpectedNodeID   string   `json:"expected_node_id,omitempty"`
+	MaxResultRows    int      `json:"max_result_rows,omitempty"`
+	MaxUpdateRows    int      `json:"max_update_rows,omitempty"`
+	MaxPlacementRows int      `json:"max_placement_rows,omitempty"`
+}
+
+type AXQLDiagnostic struct {
+	Kind    string `json:"kind"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message"`
+	Start   int    `json:"start"`
+	End     int    `json:"end"`
+	Hint    string `json:"hint,omitempty"`
+}
+
+type AXQLErrPayload struct {
+	Category    string           `json:"code"`
+	HTTPStatus  int              `json:"http_status,omitempty"`
+	Message     string           `json:"error"`
+	Diagnostics []AXQLDiagnostic `json:"diagnostics,omitempty"`
+	Rejected    []string         `json:"rejected,omitempty"`
+	Applied     int              `json:"applied,omitempty"`
+	Failed      []string         `json:"failed,omitempty"`
+}
+
+type AXQLResponse struct {
+	Kind                string    `json:"kind,omitempty"`
+	Entity              string    `json:"entity"`
+	Host                string    `json:"host,omitempty"`
+	Columns             []string  `json:"columns"`
+	ColumnTypes         []string  `json:"column_types,omitempty"`
+	Rows                [][]any   `json:"rows"`
+	Keys                []string  `json:"keys,omitempty"`
+	SessionKeys         []string  `json:"session_keys,omitempty"`
+	NextCursor          string    `json:"next_cursor,omitempty"`
+	Total               int       `json:"total"`
+	PageSize            int       `json:"page_size,omitempty"`
+	HasMore             bool      `json:"has_more,omitempty"`
+	Preview             string    `json:"preview,omitempty"`
+	Confirm             string    `json:"confirm,omitempty"`
+	RequiresConfirm     bool      `json:"requires_confirm,omitempty"`
+	Action              string    `json:"action,omitempty"`
+	RequestedStatus     string    `json:"requested_status,omitempty"`
+	Destination         string    `json:"destination,omitempty"`
+	DestinationMux      string    `json:"destination_mux,omitempty"`
+	DestinationInstance string    `json:"destination_instance,omitempty"`
+	DestinationParentID string    `json:"destination_parent_id,omitempty"`
+	Applied             int       `json:"applied"`
+	Unchanged           int       `json:"unchanged,omitempty"`
+	AlreadyArchived     int       `json:"already_archived,omitempty"`
+	AlreadyPlaced       int       `json:"already_placed,omitempty"`
+	WillResume          int       `json:"will_resume,omitempty"`
+	WillUnarchive       int       `json:"will_unarchive,omitempty"`
+	WillMove            int       `json:"will_move,omitempty"`
+	WillPrefer          int       `json:"will_prefer,omitempty"`
+	ReadOnly            bool      `json:"read_only,omitempty"`
+	SnapshotAt          time.Time `json:"snapshot_at,omitzero"`
+	ExpiresAt           time.Time `json:"expires_at,omitzero"`
+}
+
+// UnmarshalJSON preserves exact integer precision in Rows via json.Number.
+func (r *AXQLResponse) UnmarshalJSON(data []byte) error {
+	type alias AXQLResponse
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var aux alias
+	if err := dec.Decode(&aux); err != nil {
+		return err
+	}
+	*r = AXQLResponse(aux)
+	return nil
+}
+
+type AXQLRes struct {
+	SchemaVersion int             `json:"schema_version"`
+	Response      *AXQLResponse   `json:"response,omitempty"`
+	Error         *AXQLErrPayload `json:"error,omitempty"`
 }
 
 type LaunchReq struct {
@@ -172,12 +289,14 @@ type LaunchReq struct {
 }
 
 type LaunchRes struct {
-	ID       string          `json:"id"`
-	Harness  string          `json:"harness"`
-	Format   string          `json:"format,omitempty"`
-	Dir      string          `json:"dir"`
-	PaneID   string          `json:"pane_id,omitempty"`
-	Location *TargetLocation `json:"location,omitempty"`
+	ID              string          `json:"id"`
+	ManagedLaunchID string          `json:"managed_launch_id,omitempty"`
+	ManagedRunID    string          `json:"managed_run_id,omitempty"`
+	Harness         string          `json:"harness"`
+	Format          string          `json:"format,omitempty"`
+	Dir             string          `json:"dir"`
+	PaneID          string          `json:"pane_id,omitempty"`
+	Location        *TargetLocation `json:"location,omitempty"`
 }
 
 type ResumeReq struct {
@@ -289,17 +408,18 @@ type ExportIRCloseReq struct {
 }
 
 type ImportIRBeginReq struct {
-	Harness  string          `json:"harness"`
-	Dir      string          `json:"dir"`
-	Model    string          `json:"model,omitempty"`
-	Name     string          `json:"name,omitempty"`
-	Yolo     bool            `json:"yolo,omitempty"`
-	Args     string          `json:"args,omitempty"`
-	Target   string          `json:"target,omitempty"`
-	Location *TargetLocation `json:"location,omitempty"`
-	Launch   bool            `json:"launch"`
-	Focus    bool            `json:"focus,omitempty"`
-	Size     int64           `json:"size"`
+	Harness   string          `json:"harness"`
+	Dir       string          `json:"dir"`
+	Model     string          `json:"model,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Yolo      bool            `json:"yolo,omitempty"`
+	Args      string          `json:"args,omitempty"`
+	Target    string          `json:"target,omitempty"`
+	Location  *TargetLocation `json:"location,omitempty"`
+	Launch    bool            `json:"launch"`
+	Focus     bool            `json:"focus,omitempty"`
+	AllowLoss *bool           `json:"allow_loss,omitempty"`
+	Size      int64           `json:"size"`
 }
 
 type ImportIRBeginRes struct {
@@ -335,13 +455,14 @@ type ImportIRReq struct {
 	Location     *TargetLocation      `json:"location,omitempty"`
 	Launch       bool                 `json:"launch"`
 	Focus        bool                 `json:"focus,omitempty"`
+	AllowLoss    *bool                `json:"allow_loss,omitempty"`
 }
 
 func (r ImportIRReq) Begin(size int64) ImportIRBeginReq {
 	return ImportIRBeginReq{
 		Harness: r.Harness, Dir: r.Dir, Model: r.Model, Name: r.Name,
 		Yolo: r.Yolo, Args: r.Args, Target: r.Target, Location: r.Location,
-		Launch: r.Launch, Focus: r.Focus, Size: size,
+		Launch: r.Launch, Focus: r.Focus, AllowLoss: r.AllowLoss, Size: size,
 	}
 }
 
@@ -349,7 +470,7 @@ func (r ImportIRBeginReq) WithConversation(conv convert.Conversation) ImportIRRe
 	return ImportIRReq{
 		Harness: r.Harness, Dir: r.Dir, Model: r.Model, Name: r.Name,
 		Yolo: r.Yolo, Args: r.Args, Target: r.Target, Location: r.Location,
-		Launch: r.Launch, Focus: r.Focus, Conversation: conv,
+		Launch: r.Launch, Focus: r.Focus, AllowLoss: r.AllowLoss, Conversation: conv,
 	}
 }
 
@@ -433,6 +554,7 @@ type MediaCloseReq struct {
 
 type PTYOpenReq struct {
 	SessionID  string `json:"session_id"`
+	RunID      string `json:"run_id,omitempty"`
 	Cols       uint16 `json:"cols"`
 	Rows       uint16 `json:"rows"`
 	Yolo       bool   `json:"yolo,omitempty"`

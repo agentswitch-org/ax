@@ -120,6 +120,74 @@ func (s *stubCompositeMux) changeLocation(loc Location, verb, value string, dest
 	return nil
 }
 
+func TestCallerTargetPreservesNativeAndExplicitOwners(t *testing.T) {
+	clearMuxHost(t)
+	t.Setenv("TERM_PROGRAM", "rex")
+	t.Setenv("REX_BLOCK", "block:12345678-1234-4321-9876-000000000001")
+	if DetectedName() != "rex" {
+		t.Skip("native caller detection unavailable")
+	}
+	tm := &stubCompositeMux{active: true, hasWindows: true}
+	rx := &stubCompositeMux{active: true, hasWindows: true}
+	c := newCompositeMembers([]compositeMember{{"tmux", tm}, {"rex", rx}})
+	cfg := config.Config{Muxes: []string{"tmux", "rex"}}
+	const native = "window:12345678-1234-4321-9876-000000000002"
+	for _, group := range []string{"review", "tmux::work", native} {
+		if err := c.Open("", "title", "run", "", CallerTarget(c, cfg, group), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(rx.opened, []string{"review|title|run", native + "|title|run"}) || !slices.Equal(tm.opened, []string{"work|title|run"}) {
+		t.Fatalf("wrong member: Rex=%v tmux=%v", rx.opened, tm.opened)
+	}
+	rx.active = false
+	if got := CallerTarget(c, cfg, "review"); got != "review" {
+		t.Fatalf("inactive caller forced %q", got)
+	}
+	c = newCompositeMembers([]compositeMember{{"tmux", tm}, {"tern", tm}})
+	if got := CallerTarget(c, config.Config{Muxes: []string{"tmux", "tern"}}, ""); got != "" {
+		t.Fatalf("unconfigured caller forced %q", got)
+	}
+}
+
+func TestRexCompositeNativeSelectors(t *testing.T) {
+	const block = "block:12345678-1234-4321-9876-000000000001"
+	const window = "window:12345678-1234-4321-9876-000000000002"
+	const parent = "session:12345678-1234-4321-9876-000000000003"
+	tm := &stubCompositeMux{active: true, hasWindows: true}
+	rx := &stubCompositeMux{active: true, hasWindows: true}
+	c := newCompositeMembers([]compositeMember{{"tmux", tm}, {"rex", rx}})
+	for _, selector := range []string{block, "rex::" + block} {
+		if err := c.Focus(selector); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := c.ReadScreen(selector); err != nil || got != "screen:"+block || c.PaneTail(selector, 10) != "tail:"+block {
+			t.Fatalf("read %s: %q, %v", selector, got, err)
+		}
+		if !IsRawPaneTarget("box/"+selector) || !isNativePaneID("box/"+selector) {
+			t.Fatalf("host qualification hid a block: %s", selector)
+		}
+	}
+	for _, target := range []string{parent, "rex::" + window} {
+		if err := c.Open("", "title", "run", "", target, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveLaunchTarget(tm, config.Config{Mux: "tmux"}, target); err == nil {
+			t.Fatalf("accepted Rex target %q on tmux", target)
+		}
+	}
+	if !slices.Equal(rx.focused, []string{block, block}) || !slices.Equal(rx.opened, []string{parent + "|title|run", window + "|title|run"}) || len(tm.focused)+len(tm.opened) != 0 {
+		t.Fatalf("wrong owner: %+v, %+v", rx, tm)
+	}
+	if _, _, err := c.PlaceAgentPane(Location{Instance: "tmux::socket"}, AgentPlacement{Pane: block}); err == nil {
+		t.Fatal("accepted a raw Rex move source on tmux")
+	}
+	rx.active = false
+	if c.Focus(block) == nil || c.Open("", "", "run", "", parent, false) == nil || len(tm.focused)+len(tm.opened) != 0 {
+		t.Fatal("inactive Rex fell through to tmux")
+	}
+}
+
 func TestCompositeMuxAggregatesAndRoutes(t *testing.T) {
 	locA := Location{Instance: "srv1", SessionID: "$1", Session: "dev", WindowID: "@1", Window: "api"}
 	locB := Location{Instance: "gui0", SessionID: "ws-1", Session: "desktop", WindowID: "win-42", Window: "Browser"}
@@ -325,8 +393,11 @@ func TestNewForConfigAndEffectiveMuxName(t *testing.T) {
 		t.Fatalf("multi Muxes = %q", got)
 	}
 	ctrl := Controls("composite")
-	if ctrl.ParentName != "Location" || ctrl.ChildName != "Target" || !ctrl.Restore {
+	if ctrl.ParentName != "parent Location" || ctrl.ChildName != "child Location" || !ctrl.Restore {
 		t.Fatalf("unexpected composite controls: %+v", ctrl)
+	}
+	if def := defaultExternalLocationControls(); def.ParentName != "parent Location" || def.ChildName != "child Location" || !def.Restore {
+		t.Fatalf("unexpected default external controls: %+v", def)
 	}
 	if m := NewForConfig(config.Config{Muxes: []string{"tmux", "zellij"}}); m == nil {
 		t.Fatalf("expected non-nil composite mux")
@@ -338,7 +409,7 @@ func TestNewForConfigAndEffectiveMuxName(t *testing.T) {
 		t.Fatalf("muxes=[auto] -> %q, want composite", got)
 	}
 	expanded := ExpandAutoMuxes([]string{"auto"})
-	for _, want := range []string{"tmux", "herdr", "herdr-app", "zellij", "tern"} {
+	for _, want := range []string{"tmux", "herdr", "herdr-app", "zellij", "tern", "rex"} {
 		if !slices.Contains(expanded, want) {
 			t.Fatalf("ExpandAutoMuxes missing %q: %v", want, expanded)
 		}
@@ -635,5 +706,62 @@ func TestCompositeSendAndInterruptVerifyNonVerifiedSenderMember(t *testing.T) {
 	}
 	if err := cm.SendVerified("zellij::main/terminal_1", "sess-b", "hello", true); err != nil {
 		t.Fatalf("expected SendVerified for active sess-b to succeed: %v", err)
+	}
+}
+
+type exportedCreatorMux struct {
+	none
+	createdParent []string
+}
+
+func (e *exportedCreatorMux) Active() bool { return true }
+func (e *exportedCreatorMux) CreateLocation(parent Location, name string) (Location, error) {
+	e.createdParent = append(e.createdParent, parent.Instance+":"+name)
+	return Location{Instance: "inst1", SessionID: "$9", Session: name}, nil
+}
+
+func TestValidateParentNameAndCompositeLocationCapabilities(t *testing.T) {
+	if err := ValidateParentName("tmux", "axql_test"); err != nil {
+		t.Fatalf("valid tmux parent name rejected: %v", err)
+	}
+	for _, bad := range []string{"", " lead", "bad.name", "bad:name", "a::b", "ctrl\nname"} {
+		if err := ValidateParentName("tmux", bad); err == nil {
+			t.Fatalf("expected ValidateParentName(tmux, %q) to fail", bad)
+		}
+	}
+	if err := ValidateParentName("zellij", "-flag"); err == nil {
+		t.Fatal("expected zellij leading-dash name to fail")
+	}
+
+	tm := &stubCompositeMux{active: true, hasWindows: true}
+	rx := &stubCompositeMux{active: true, hasWindows: true}
+	cm := newCompositeMembers([]compositeMember{{"tmux", tm}, {"rex", rx}})
+	cfg := config.Config{Muxes: []string{"tmux", "rex"}}
+
+	// Ambiguous unqualified parent on composite must fail pre-flight.
+	if err := CanCreateLocation(cm, cfg, Location{}, "axql_test"); err == nil {
+		t.Fatal("expected unqualified composite CanCreateLocation to fail")
+	}
+	if err := CanCreateLocation(cm, cfg, Location{Instance: "tmux::"}, "bad.name"); err == nil {
+		t.Fatal("expected invalid tmux name through composite CanCreateLocation to fail")
+	}
+	if err := CanCreateLocation(cm, cfg, Location{Instance: "tmux::"}, "axql_test"); err != nil {
+		t.Fatalf("expected qualified composite CanCreateLocation to succeed: %v", err)
+	}
+	if err := CanPlaceAgent(cm, cfg, Location{}); err == nil {
+		t.Fatal("expected unqualified composite CanPlaceAgent to fail")
+	}
+	if err := CanPlaceAgent(cm, cfg, Location{Instance: "tmux::inst", SessionID: "$1", Session: "axql_test"}); err != nil {
+		t.Fatalf("expected qualified composite CanPlaceAgent to succeed: %v", err)
+	}
+
+	// Exported LocationCreator fallback works directly and through composite.
+	ext := &exportedCreatorMux{}
+	if loc, err := CreateLocation(ext, Location{}, "axql_test"); err != nil || loc.Session != "axql_test" || loc.SessionID != "$9" {
+		t.Fatalf("CreateLocation(LocationCreator) = (%+v, %v)", loc, err)
+	}
+	cmExt := newCompositeMembers([]compositeMember{{"tmux", ext}})
+	if loc, err := CreateLocation(cmExt, Location{Instance: "tmux::"}, "axql_test"); err != nil || loc.Session != "axql_test" || loc.Instance != "tmux::inst1" {
+		t.Fatalf("composite CreateLocation(LocationCreator) = (%+v, %v)", loc, err)
 	}
 }

@@ -110,6 +110,7 @@ type RestoreResult struct {
 	Skipped     int            `json:"skipped"`
 	Errors      int            `json:"errors"`
 	Items       []ImportResult `json:"items"`
+	Written     bool           `json:"-"` // At least one Session was published, not merely planned.
 }
 
 type watermarkState struct {
@@ -205,7 +206,7 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 		targetLocation = targetStore.Location()
 	}
 
-	sessions := session.Index(cfg)
+	sessions := session.IndexSaved(cfg)
 	byID := make(map[string]int, len(sessions))
 	var ids []SessionSummary
 	for i := range sessions {
@@ -249,6 +250,20 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 	selected := make([]bool, len(sessions))
 	unchanged := make(map[int]bool)
 	links := map[int]NativeFile{}
+	resolveGrokLink := func(i int, s session.Session) (NativeFile, error) {
+		if link, ok := links[i]; ok {
+			return link, nil
+		}
+		parent, ok := byID[sessionKey(s.Harness, s.Parent)]
+		if !ok {
+			return NativeFile{}, fmt.Errorf("missing parent %s", s.Parent)
+		}
+		link, err := grokRelationship(sessions[parent], s.ID)
+		if err == nil {
+			links[i] = link
+		}
+		return link, err
+	}
 	for i, s := range sessions {
 		if err := ctx.Err(); err != nil {
 			return CreateResult{}, err
@@ -269,20 +284,16 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 			continue
 		}
 
-		child := linkedChild(s.Format, s.Subagent)
-		if child {
-			parent, ok := byID[sessionKey(s.Harness, s.Parent)]
-			if !ok || opts.NoNative {
+		if linkedChild(s.Format, s.Subagent) {
+			if _, ok := byID[sessionKey(s.Harness, s.Parent)]; !ok || opts.NoNative {
 				warnings = append(warnings, fmt.Sprintf("%s/%s: child requires a native parent Session", s.Harness, s.ID))
 				continue
 			}
 			if s.Format == "grok" {
-				link, err := grokRelationship(sessions[parent], s.ID)
-				if err != nil {
+				if _, err := resolveGrokLink(i, s); err != nil {
 					warnings = append(warnings, fmt.Sprintf("%s/%s: %v", s.Harness, s.ID, err))
 					continue
 				}
-				links[i] = link
 			}
 		}
 		if wmTarget != "" {
@@ -334,16 +345,8 @@ func Create(ctx context.Context, cfg config.Config, opts CreateOptions) (CreateR
 			Hostname:      hostname,
 		})
 		if err == nil && rec.Native != nil && s.Format == "grok" && s.Subagent {
-			link, ok := links[i]
-			if !ok {
-				idx, found := byID[sessionKey(s.Harness, s.Parent)]
-				if !found {
-					err = fmt.Errorf("missing parent %s", s.Parent)
-				} else {
-					link, err = grokRelationship(sessions[idx], s.ID)
-				}
-			}
-			if err == nil {
+			var link NativeFile
+			if link, err = resolveGrokLink(i, s); err == nil {
 				rec.Native.Files = append(rec.Native.Files, link)
 			}
 		}
@@ -451,22 +454,10 @@ func List(ctx context.Context, cfg config.Config, fromTarget, hostFilter string,
 		}
 		entry := BackupEntry{Object: o}
 		if readManifests {
-			ra, size, err := st.OpenReaderAt(ctx, o.Name)
-			if err != nil {
+			if m, err := readStoreManifest(ctx, st, o.Name); err != nil {
 				entry.Error = err.Error()
 			} else {
-				ar, err := OpenArchive(ra, size)
-				if err != nil {
-					entry.Error = err.Error()
-				} else {
-					m, err := ar.ReadManifest()
-					if err != nil {
-						entry.Error = err.Error()
-					} else {
-						entry.Manifest = &m
-					}
-				}
-				_ = ra.Close()
+				entry.Manifest = &m
 			}
 		}
 		if hostFilter != "" {
@@ -492,6 +483,19 @@ func List(ctx context.Context, cfg config.Config, fromTarget, hostFilter string,
 		entries = append(entries, entry)
 	}
 	return entries, st.Location(), nil
+}
+
+func readStoreManifest(ctx context.Context, st Store, name string) (Manifest, error) {
+	ra, size, err := st.OpenReaderAt(ctx, name)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer ra.Close()
+	ar, err := OpenArchive(ra, size)
+	if err != nil {
+		return Manifest{}, err
+	}
+	return ar.ReadManifest()
 }
 
 // Inspect reads only manifest.json from an archive (via range read when remote)
@@ -546,15 +550,8 @@ func InspectMerged(ctx context.Context, cfg config.Config, fromTarget string, fi
 		out = append(out, v)
 	}
 	slices.SortFunc(out, func(a, b MergedSession) int {
-		at := cmp.Or(a.Summary.Last, a.BackupTime)
-		bt := cmp.Or(b.Summary.Last, b.BackupTime)
-		if !at.Equal(bt) {
-			if at.After(bt) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.Summary.SessionID, b.Summary.SessionID)
+		at, bt := cmp.Or(a.Summary.Last, a.BackupTime), cmp.Or(b.Summary.Last, b.BackupTime)
+		return cmp.Or(bt.Compare(at), strings.Compare(a.Summary.SessionID, b.Summary.SessionID))
 	})
 	return out, loc, nil
 }
@@ -578,7 +575,7 @@ func ReadSessionRecord(ctx context.Context, cfg config.Config, archiveRef, fromT
 	}
 	for _, s := range m.Sessions {
 		if ids[s.SessionID] {
-			rec, err := ar.ReadSession(s.Entry, s.SHA256)
+			rec, err := ar.ReadSession(s)
 			return rec, m, err
 		}
 	}
@@ -651,10 +648,7 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		rec, err := ar.ReadSession(sum.Entry, sum.SHA256)
-		if err == nil && (rec.Origin.SessionID != sum.SessionID || rec.Origin.Harness != sum.Harness || rec.Origin.ParentID != sum.Parent) {
-			err = fmt.Errorf("manifest identity mismatch for %s", sum.Entry)
-		}
+		rec, err := ar.ReadSession(sum)
 		if err != nil {
 			res.Errors++
 			res.Items = append(res.Items, ImportResult{
@@ -680,6 +674,7 @@ func Restore(ctx context.Context, cfg config.Config, opts RestoreOptions) (Resto
 			parent:        parent,
 			guard:         &guard,
 		})
+		res.Written = res.Written || imp.written
 		res.Items = append(res.Items, imp)
 		if imp.Status != "error" {
 			parents[sessionKey(sum.Harness, sum.SessionID)] = &imp
@@ -767,25 +762,14 @@ func FilterSummaries(in []SessionSummary, f FilterOptions) []SessionSummary {
 }
 
 func matchesAnyFold(val string, list []string) bool {
-	for _, item := range list {
-		if strings.EqualFold(strings.TrimSpace(item), val) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(list, func(item string) bool { return strings.EqualFold(strings.TrimSpace(item), val) })
 }
 
 func matchesSessionID(id string, wanted []string) bool {
-	for _, w := range wanted {
+	return slices.ContainsFunc(wanted, func(w string) bool {
 		w = strings.TrimSpace(w)
-		if w == "" {
-			continue
-		}
-		if id == w || strings.HasPrefix(id, w) {
-			return true
-		}
-	}
-	return false
+		return w != "" && (id == w || strings.HasPrefix(id, w))
+	})
 }
 
 func matchesDir(dir, pattern string) bool {

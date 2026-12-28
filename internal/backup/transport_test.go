@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -152,22 +153,22 @@ func sftpReply(kind byte, words ...uint32) *sftpClient {
 }
 func TestSFTPSubsystemAndProtocol(t *testing.T) {
 	for _, suffix := range []string{"", "/"} {
-		u, _ := url.Parse("sftp://user@space:22" + suffix)
+		u, _ := url.Parse("sftp://user@vault:22" + suffix)
 		s, err := newSFTPStore(u)
 		if err != nil {
 			t.Fatal(err)
 		}
 		args := s.sshArgs()
-		if !slices.Equal(args[len(args)-4:], []string{"-s", "--", "user@space", "sftp"}) {
+		if !slices.Equal(args[len(args)-4:], []string{"-s", "--", "user@vault", "sftp"}) {
 			t.Fatalf("ssh argv: %q", args)
 		}
 		if got, err := s.remotePath("a.axbak"); err != nil || got != suffix+"a.axbak" {
 			t.Fatalf("suffix %q: %q %v", suffix, got, err)
 		}
 	}
-	u, _ := url.Parse("sftp://space/a.axbak")
+	u, _ := url.Parse("sftp://vault/a.axbak")
 	dir, key := splitObjectURI(u)
-	if dir != "sftp://space/" || key != "a.axbak" {
+	if dir != "sftp://vault/" || key != "a.axbak" {
 		t.Fatalf("split root: %s %s", dir, key)
 	}
 	if err := sftpReply(sftpVersion, 4).handshake(); err == nil {
@@ -184,6 +185,87 @@ func TestSFTPSubsystemAndProtocol(t *testing.T) {
 		if _, err := c.readRange("file", 0, 3); err == nil {
 			t.Fatal("accepted short/oversized read")
 		}
+	}
+}
+
+// Replay framed v3 replies, then drop the transport at the end of the stream.
+func sftpReplay(frames ...[]byte) *sftpStore {
+	return newSFTPStoreWithDialer("sftp://vault/backups", "/backups", func(context.Context) (sftpTransport, error) {
+		raw := sftpFrame(sftpVersion, 3, nil)
+		for _, frame := range frames {
+			raw = append(raw, frame...)
+		}
+		return replyStream{bytes.NewReader(raw)}, nil
+	})
+}
+
+func sftpFrame(kind byte, id uint32, payload []byte) []byte {
+	b := appendU32(nil, uint32(5+len(payload)))
+	b = append(b, kind)
+	return append(appendU32(b, id), payload...)
+}
+
+func TestSFTPListingRequiresProtocolEOF(t *testing.T) {
+	handle := sftpFrame(sftpHandle, 1, appendStr(nil, "dir"))
+	entry := func(name string, mode uint32) []byte {
+		b := appendStr(appendStr(appendU32(nil, 1), name), name)
+		return sftpFrame(sftpName, 2, appendU32(appendU32(b, sftpAttrPermissions), mode))
+	}
+	status := func(id, code uint32) []byte {
+		return sftpFrame(sftpStatus, id, appendStr(appendStr(appendU32(nil, code), ""), "en"))
+	}
+	page := entry("one.axbak", 0o100600)
+	for _, tc := range []struct {
+		name   string
+		frames [][]byte
+		want   int
+	}{
+		{"drop before first page", [][]byte{handle}, -1},
+		{"drop after first page", [][]byte{handle, page}, -1},
+		{"drop after status header", [][]byte{handle, page, status(3, sftpFXEOF)[:4]}, -1},
+		{"drop in subdirectory", [][]byte{handle, entry("host", 0o040700), status(3, sftpFXEOF), status(4, sftpFXOK), sftpFrame(sftpHandle, 5, appendStr(nil, "child"))}, -1},
+		{"empty", [][]byte{handle, status(2, sftpFXEOF), status(3, sftpFXOK)}, 0},
+		{"complete", [][]byte{handle, page, status(3, sftpFXEOF), status(4, sftpFXOK)}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects, err := sftpReplay(tc.frames...).List(t.Context())
+			if tc.want < 0 {
+				if err != io.ErrUnexpectedEOF || len(objects) != 0 {
+					t.Fatalf("interrupted listing = %v, %v", objects, err)
+				}
+			} else if err != nil || len(objects) != tc.want || (tc.want == 1 && objects[0].Name != "one.axbak") {
+				t.Fatalf("completed listing = %v, %v", objects, err)
+			}
+		})
+	}
+}
+
+func TestSFTPReadAtDistinguishesTruncationFromFileEOF(t *testing.T) {
+	attrs := sftpFrame(sftpAttrs, 1, appendU64(appendU32(nil, sftpAttrSize), 4))
+	handle := sftpFrame(sftpHandle, 2, appendStr(nil, "file"))
+	part := sftpFrame(sftpData, 3, appendStr(nil, "ab"))
+	for _, tc := range []struct {
+		name   string
+		frames [][]byte
+	}{
+		{"drop before data", [][]byte{attrs, handle}},
+		{"drop after short data", [][]byte{attrs, handle, part}},
+		{"early protocol EOF", [][]byte{attrs, handle, part, sftpFrame(sftpStatus, 4, appendStr(appendStr(appendU32(nil, sftpFXEOF), ""), "en"))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, size, err := sftpReplay(tc.frames...).OpenReaderAt(t.Context(), "one.axbak")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			var buf [4]byte
+			if n, err := r.ReadAt(buf[:], 0); n != 0 || err != io.ErrUnexpectedEOF {
+				t.Fatalf("truncated read = %d, %v", n, err)
+			}
+			if n, err := r.ReadAt(buf[:], size); n != 0 || err != io.EOF {
+				t.Fatalf("read at logical EOF = %d, %v", n, err)
+			}
+		})
 	}
 }
 

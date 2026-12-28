@@ -70,6 +70,24 @@ func TestLightPaletteAndColorlessSelection(t *testing.T) {
 	if strings.Contains(row, "38;") || strings.Contains(row, "48;") || Width(row) != 20 {
 		t.Fatalf("NO_COLOR failed: %q", row)
 	}
+	// Composite syntax styles adapt to light backgrounds and degrade to monochrome attributes under NO_COLOR.
+	colorEnabled, lightBackground = true, true
+	if got := paletteCode("1;38;5;75"); got != "1;38;5;25" {
+		t.Fatalf("light composite bold blue = %q, want 1;38;5;25", got)
+	}
+	if got := paletteCode("2;3;38;5;244"); got != "2;3;38;5;242" {
+		t.Fatalf("light composite comment = %q, want 2;3;38;5;242", got)
+	}
+	colorEnabled = false
+	if got := paletteCode("1;38;5;75"); got != "1" {
+		t.Fatalf("NO_COLOR composite bold blue = %q, want 1", got)
+	}
+	if got := paletteCode("2;3;38;5;244"); got != "2;3" {
+		t.Fatalf("NO_COLOR composite comment = %q, want 2;3", got)
+	}
+	if got := ANSI("38;5;114", "'str'"); got != "'str'" {
+		t.Fatalf("NO_COLOR plain fg style leaked escapes: %q", got)
+	}
 	for value, want := range map[string]bool{"15;0": false, "0;15": true, "0;7": true, "0;default;15": true, "": false} {
 		if backgroundIsLight(value) != want {
 			t.Fatalf("background %s", value)
@@ -82,10 +100,13 @@ func TestNavbarKeepsReleaseVersionAndControlsAtEightyColumns(t *testing.T) {
 	defer func() { build.Version = old }()
 	build.Version = "v0.2.1-dirty"
 	line := StripANSI(Navbar("NORMAL", Metrics{Sessions: 1, Total: 2, Live: 1}, "↻ Running       Group: ↻ Directory", 80))
-	for _, want := range []string{"v0.2.1-dirty", "1/2 sessions", "Running", "Directory"} {
+	for _, want := range []string{" ax v0.2.1-dirty", "1/2 sessions", "Running", "Directory"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("header lost %q: %q", want, line)
 		}
+	}
+	if strings.Contains(line, "AgentSwitch") {
+		t.Fatalf("header still contains legacy brand: %q", line)
 	}
 	if Width(line) > 80 {
 		t.Fatalf("header overflowed: %q", line)

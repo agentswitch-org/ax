@@ -201,6 +201,11 @@ func TestAllBuiltinHarnessesBackupAcceptance(t *testing.T) {
 
 			// Step D: Restore lossless native backup onto a brand-new host with remapped dir.
 			dstHome := t.TempDir()
+			if bh.Format == "omp" {
+				// Exercise offline journal verification, not the workstation's OMP.
+				// The ownership tests supply controlled lease responses.
+				t.Setenv("PATH", t.TempDir())
+			}
 			dstState := filepath.Join(dstHome, "state")
 			dstProject := filepath.Join(dstHome, "migrated", "alpha")
 			if err := os.MkdirAll(dstProject, 0o700); err != nil {
@@ -378,6 +383,9 @@ func assertSessionTurnsContain(t *testing.T, format string, s session.Session, w
 func seedCanonicalForHarness(t *testing.T, home, projectDir, format string) acceptanceSeed {
 	t.Helper()
 	id := uuid.NewString()
+	if format == "opencode" {
+		id = "ses_" + strings.ReplaceAll(id, "-", "")
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 	seed := acceptanceSeed{
 		sessionID: id,

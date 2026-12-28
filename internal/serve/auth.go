@@ -24,10 +24,11 @@ var ErrUnsupportedAuthMethod = errors.New("unsupported authentication method")
 // populate Subject, Provider, and per-principal ReadOnly enforcement without
 // changing Server handlers or middleware.
 type Identity struct {
-	Subject      string `json:"subject"`
-	Provider     string `json:"provider"`
-	ReadOnly     bool   `json:"read_only,omitempty"`
-	SessionNonce string `json:"-"`
+	Subject      string   `json:"subject"`
+	Provider     string   `json:"provider"`
+	ReadOnly     bool     `json:"read_only,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+	SessionNonce string   `json:"-"`
 }
 
 // IdentityFromContext returns the authenticated Identity stored on ctx, if any.

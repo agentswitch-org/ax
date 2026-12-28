@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/agentfeed"
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
@@ -36,6 +37,7 @@ func (a App) HookState(args []string) {
 		SessionID      string `json:"session_id"`
 		Event          string `json:"hook_event_name"`
 		Notification   string `json:"notification_type"`
+		AgentID        string `json:"agent_id"`
 		Cwd            string `json:"cwd"`
 		TranscriptPath string `json:"transcript_path"`
 	}
@@ -49,6 +51,11 @@ func (a App) HookState(args []string) {
 			return
 		}
 		activity = "input"
+	}
+	if payload.AgentID == "" {
+		if closeFeed := agentfeed.ClaudeHook(payload.SessionID, payload.Event, activity); closeFeed != nil {
+			defer closeFeed()
+		}
 	}
 	id := payload.SessionID
 	if id == "" {
@@ -112,6 +119,7 @@ func stageHookSessionMedia(id, cwd, transcriptPath string, isProtected func(stri
 	if cwd != "" && !isProtected(cwd) {
 		return
 	}
+	var cfg config.Config
 	var sess session.Session
 	if cwd != "" && transcriptPath != "" {
 		sess = session.Session{
@@ -120,7 +128,8 @@ func stageHookSessionMedia(id, cwd, transcriptPath string, isProtected func(stri
 			File:    transcriptPath,
 		}
 	} else {
-		cfg, err := config.Load()
+		var err error
+		cfg, err = config.Load()
 		if err != nil {
 			return
 		}
@@ -143,7 +152,7 @@ func stageHookSessionMedia(id, cwd, transcriptPath string, isProtected func(stri
 	if sess.Dir == "" || !isProtected(sess.Dir) {
 		return
 	}
-	turns := service.RecentNormTurns(sess, hookMediaStageTurnLimit)
+	turns := service.RecentNormTurns(cfg, sess, hookMediaStageTurnLimit)
 	if len(turns) == 0 {
 		return
 	}

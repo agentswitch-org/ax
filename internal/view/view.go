@@ -17,7 +17,6 @@ import (
 	"github.com/agentswitch-org/ax/internal/models"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/state"
-	"github.com/agentswitch-org/ax/internal/textcache"
 	terminal "github.com/charmbracelet/x/ansi"
 )
 
@@ -200,93 +199,79 @@ var registry = []column{
 	{"tags", "Tags", 18, false, "labels attached to the session"},
 	{"model", "Model", 12, false, "the model in use"},
 	{"effort", "Eff", 6, false, "reasoning effort level"},
-	{"opened", "Last opened", 11, true, "last opened through ax; ? means unrecorded"},
+	{"opened", "Last opened", 11, true, "last opened through AgentSwitch; ? means unrecorded"},
 	{"age", "Updated", 9, true, "time since last conversation activity"},
 	{"ctx", "Ctx%", 4, true, "percentage of the context window used"},
 	{"ctx_ratio", "Ctx ratio", 11, true, "context tokens used/window, e.g. 21K/128K"},
 	{"cost", "Cost", 8, true, "dollars spent so far"},
 	{"tokens", "Tokens", 9, true, "tokens in / out"},
 	{"dir", "Dir", 24, false, "working directory"},
-	{"win", "Target", 14, false, "mux address of the session's pane"},
+	{"win", "Location", 14, false, "Client address; Rex shows session / window"},
 	{"title", "Title", 80, false, "latest turn summary"},
 	{"id", "ID", 8, false, "session id (first 8 chars)"},
 }
 
 func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) string {
 	nonAgent := s.NonAgent || m.NonAgent
+	if nonAgent {
+		switch c.key {
+		case "lifecycle", "state":
+			return ANSI("2", "pane")
+		case "archived", "spin", "activity", "yolo", "tags", "model", "effort", "opened", "ctx", "ctx_ratio", "cost", "tokens":
+			return ""
+		case "age":
+			if !s.Last.IsZero() {
+				return ANSI("2", Age(s.Last))
+			}
+			return ""
+		}
+		if strings.HasPrefix(c.key, "tag:") {
+			return ""
+		}
+	}
 	switch c.key {
 	case "host":
 		return Clip(s.Host, w)
 	case "status":
 		return statusCell(m, frame)
 	case "lifecycle":
-		if nonAgent {
-			return ANSI("2", "pane")
-		}
 		return lifecycleCell(displayLife(m))
 	case "archived":
-		if m.Archived && !nonAgent {
+		if m.Archived {
 			return ANSI("2", "yes")
 		}
 		return ""
 	case "harness":
 		return Clip(harnessBadge(s), w)
 	case "state":
-		if nonAgent {
-			return ANSI("2", "pane")
-		}
 		return stateCell(m.State)
 	case "spin":
-		if nonAgent {
-			return ""
-		}
 		return StatusIcon(m, frame)
 	case "activity":
-		if nonAgent {
-			return ""
-		}
 		return activityCell(m)
 	case "yolo":
-		if !nonAgent && (m.Yolo || m.YoloPending != "") {
+		if m.Yolo || m.YoloPending != "" {
 			return ANSI(yoloANSI(m, frame), yoloSkull)
 		}
 		return ""
 	case "name":
 		return Clip(displayName(s), w)
 	case "tags":
-		if nonAgent {
-			return ""
-		}
 		return tagsCell(s.Labels, w)
 	case "model":
-		if nonAgent {
-			return ""
+		label := SessionModelLabel(s)
+		if label == "?" || strings.HasPrefix(label, "<") {
+			return ANSI("2", label)
 		}
-		m := SessionModelLabel(s)
-		if m == "?" || strings.HasPrefix(m, "<") {
-			return ANSI("2", m)
-		}
-		return m
+		return label
 	case "opened":
-		if nonAgent {
-			return ""
-		}
 		return ANSI("2", openedAge(s.LastOpened))
 	case "age":
-		if nonAgent {
-			if !s.Last.IsZero() {
-				return ANSI("2", Age(s.Last))
-			}
-			return ""
-		}
 		if at := ActivityTime(s, m); !at.IsZero() {
 			return ageColor(at, Age(at))
 		}
 		return ANSI("2", UpdatedAge(s, m))
 	case "ctx", "ctx_ratio":
-		if nonAgent {
-			return ""
-		}
 		cell, f := contextMetric(c.key, s, db, m)
 		if len(cell) > w {
 			return "" // A truncated denominator would show a different limit.
@@ -299,9 +284,6 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		}
 		return cell
 	case "cost":
-		if nonAgent {
-			return ""
-		}
 		cell := costStr(s, db)
 		switch v := Cost(s, db); {
 		case v >= 100:
@@ -313,9 +295,6 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		}
 		return cell
 	case "tokens":
-		if nonAgent {
-			return ""
-		}
 		if s.InTok == 0 && s.OutTok == 0 {
 			return ANSI("2", "-")
 		}
@@ -326,6 +305,9 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		}
 		return dirCell(s.Dir, w)
 	case "win":
+		if m.Mux == "rex" && m.LocationPath != "" {
+			return ANSI("36", rexTarget(m.LocationPath, w))
+		}
 		target := m.Locator
 		if nonAgent && m.LocationPath != "" && (target == "" || target == s.LivePane) {
 			target = m.LocationPath
@@ -337,9 +319,6 @@ func (c column) cell(s session.Session, db models.DB, m RowMeta, w, frame int) s
 		return ANSI("2", s.ID[:min(8, len(s.ID))])
 	}
 	if key, ok := strings.CutPrefix(c.key, "tag:"); ok {
-		if nonAgent {
-			return ""
-		}
 		return Clip(session.LabelValue(s.Labels, key), w)
 	}
 	return c.text(s, m)
@@ -383,41 +362,12 @@ func (c column) text(s session.Session, m RowMeta) string {
 }
 
 func (c column) less(a, b session.Session, db models.DB, meta map[string]RowMeta) bool {
-	var am, bm RowMeta
-	switch c.key {
-	case "status", "lifecycle", "archived", "state", "spin", "activity", "yolo", "win", "ctx", "ctx_ratio":
-		am, bm = meta[session.Key(a)], meta[session.Key(b)]
+	if c.key == "age" && !a.Last.IsZero() && !b.Last.IsZero() {
+		return a.Last.Before(b.Last)
 	}
-	switch c.key {
-	case "status":
-		return statusRank(am) < statusRank(bm)
-	case "lifecycle":
-		return lifecycleRank(displayLife(am)) < lifecycleRank(displayLife(bm))
-	case "archived":
-		return am.Archived && !bm.Archived
-	case "state":
-		return stateRank(am.State) < stateRank(bm.State)
-	case "spin", "activity":
-		return activityRank(am.Activity) < activityRank(bm.Activity)
-	case "yolo":
-		return am.Yolo && !bm.Yolo
-	case "opened":
-		return a.LastOpened.Before(b.LastOpened)
-	case "age":
-		if !a.Last.IsZero() && !b.Last.IsZero() {
-			return a.Last.Before(b.Last)
-		}
-		return ActivityTime(a, meta[session.Key(a)]).Before(ActivityTime(b, meta[session.Key(b)]))
-	case "ctx", "ctx_ratio":
-		af := readContext(a, db, am).fraction(c.key)
-		bf := readContext(b, db, bm).fraction(c.key)
-		return af < bf
-	case "cost":
-		return Cost(a, db) < Cost(b, db)
-	case "tokens":
-		return (a.InTok + a.OutTok) < (b.InTok + b.OutTok)
-	}
-	return c.text(a, am) < c.text(b, bm)
+	kind, ea := c.sortEntryFor(0, a, db, meta)
+	_, eb := c.sortEntryFor(0, b, db, meta)
+	return sortEntryLess(kind, ea, eb)
 }
 
 type ColInfo struct {
@@ -822,67 +772,50 @@ func ColumnLabel(cfg config.Config, col int) string { return colDisplayLabel(col
 
 func ColumnFilterText(cfg config.Config, db models.DB, s session.Session, m RowMeta, col int) string {
 	c := columnAt(cfg, col)
-	switch c.key {
-	case "status":
-		return StripANSI(statusCell(m, 0))
-	case "lifecycle":
-		if s.NonAgent || m.NonAgent {
+	if s.NonAgent || m.NonAgent {
+		switch c.key {
+		case "lifecycle", "state":
 			return "pane"
-		}
-		return displayLife(m)
-	case "archived":
-		if !s.NonAgent && !m.NonAgent && (m.Archived || s.Archived) {
-			return "yes"
-		}
-		return ""
-	case "state":
-		if s.NonAgent || m.NonAgent {
-			return "pane"
-		}
-		return m.State
-	case "spin":
-		if s.NonAgent || m.NonAgent {
+		case "archived", "spin", "activity", "yolo", "opened", "ctx", "ctx_ratio", "cost", "tokens", "model", "effort":
 			return ""
-		}
-		return m.Activity
-	case "activity":
-		if s.NonAgent || m.NonAgent {
-			return ""
-		}
-		return StripANSI(activityCell(m))
-	case "yolo":
-		if !s.NonAgent && !m.NonAgent && (m.Yolo || m.YoloPending != "") {
-			return "yolo bypass"
-		}
-		return ""
-	case "opened":
-		if s.NonAgent || m.NonAgent {
-			return ""
-		}
-		return openedAge(s.LastOpened) + " " + TurnTime(s.LastOpened)
-	case "age":
-		if s.NonAgent || m.NonAgent {
+		case "age":
 			if s.Last.IsZero() {
 				return ""
 			}
 			return Age(s.Last)
 		}
+	}
+	switch c.key {
+	case "status":
+		return StripANSI(statusCell(m, 0))
+	case "lifecycle":
+		return displayLife(m)
+	case "archived":
+		if m.Archived || s.Archived {
+			return "yes"
+		}
+		return ""
+	case "state":
+		return m.State
+	case "spin":
+		return m.Activity
+	case "activity":
+		return StripANSI(activityCell(m))
+	case "yolo":
+		if m.Yolo || m.YoloPending != "" {
+			return "yolo bypass"
+		}
+		return ""
+	case "opened":
+		return openedAge(s.LastOpened) + " " + TurnTime(s.LastOpened)
+	case "age":
 		return UpdatedAge(s, m)
 	case "ctx", "ctx_ratio":
-		if s.NonAgent || m.NonAgent {
-			return ""
-		}
 		text, _ := contextMetric(c.key, s, db, m)
 		return text
 	case "cost":
-		if s.NonAgent || m.NonAgent {
-			return ""
-		}
 		return costStr(s, db)
 	case "tokens":
-		if s.NonAgent || m.NonAgent {
-			return ""
-		}
 		if s.InTok == 0 && s.OutTok == 0 {
 			return "-"
 		}
@@ -890,6 +823,9 @@ func ColumnFilterText(cfg config.Config, db models.DB, s session.Session, m RowM
 	case "dir":
 		return strings.TrimSpace(TildePath(s.Dir) + " " + s.Dir)
 	case "win":
+		if m.Mux == "rex" && m.LocationPath != "" {
+			return m.LocationPath
+		}
 		return strings.TrimSpace(winTarget(m.Locator, 0) + " " + m.LocationPath)
 	case "title":
 		return cmp.Or(s.Title, "(no title)")
@@ -1009,6 +945,60 @@ type sortEntry struct {
 	s   string
 }
 
+func (c column) sortEntryFor(idx int, s session.Session, db models.DB, meta map[string]RowMeta) (sortKeyKind, sortEntry) {
+	e := sortEntry{idx: idx}
+	var m RowMeta
+	switch c.key {
+	case "status", "lifecycle", "archived", "state", "spin", "activity", "yolo", "win", "ctx", "ctx_ratio", "age":
+		m = meta[session.Key(s)]
+	}
+	switch c.key {
+	case "status":
+		return sortKeyInt, sortEntry{idx: idx, i: statusRank(m)}
+	case "lifecycle":
+		return sortKeyInt, sortEntry{idx: idx, i: lifecycleRank(displayLife(m))}
+	case "archived":
+		if !m.Archived {
+			e.i = 1
+		}
+		return sortKeyInt, e
+	case "state":
+		return sortKeyInt, sortEntry{idx: idx, i: stateRank(m.State)}
+	case "spin", "activity":
+		return sortKeyInt, sortEntry{idx: idx, i: activityRank(m.Activity)}
+	case "yolo":
+		if !m.Yolo {
+			e.i = 1
+		}
+		return sortKeyInt, e
+	case "opened":
+		return sortKeyTime, sortEntry{idx: idx, t: s.LastOpened}
+	case "age":
+		return sortKeyTime, sortEntry{idx: idx, t: ActivityTime(s, m)}
+	case "ctx", "ctx_ratio":
+		return sortKeyFloat, sortEntry{idx: idx, f: readContext(s, db, m).fraction(c.key)}
+	case "cost":
+		return sortKeyFloat, sortEntry{idx: idx, f: Cost(s, db)}
+	case "tokens":
+		return sortKeyInt, sortEntry{idx: idx, i: s.InTok + s.OutTok}
+	default:
+		return sortKeyText, sortEntry{idx: idx, s: c.text(s, m)}
+	}
+}
+
+func sortEntryLess(kind sortKeyKind, a, b sortEntry) bool {
+	switch kind {
+	case sortKeyInt:
+		return a.i < b.i
+	case sortKeyFloat:
+		return a.f < b.f
+	case sortKeyTime:
+		return a.t.Before(b.t)
+	default:
+		return a.s < b.s
+	}
+}
+
 func Sort(cfg config.Config, ss []session.Session, db models.DB, col int, desc bool, meta map[string]RowMeta) {
 	cols := layout(cfg)
 	if col >= len(cols) || len(ss) < 2 {
@@ -1018,66 +1008,20 @@ func Sort(cfg config.Config, ss []session.Session, db models.DB, col int, desc b
 	if col >= 0 {
 		c = cols[col]
 	}
-	kind := sortKeyText
+	var kind sortKeyKind
 	entries := make([]sortEntry, len(ss))
 	for idx, s := range ss {
-		e := sortEntry{idx: idx}
-		var m RowMeta
-		switch c.key {
-		case "status", "lifecycle", "archived", "state", "spin", "activity", "yolo", "win", "ctx", "ctx_ratio", "age":
-			m = meta[session.Key(s)]
-		}
-		switch c.key {
-		case "status":
-			kind, e.i = sortKeyInt, statusRank(m)
-		case "lifecycle":
-			kind, e.i = sortKeyInt, lifecycleRank(displayLife(m))
-		case "archived":
-			kind = sortKeyInt
-			if !m.Archived {
-				e.i = 1
-			}
-		case "state":
-			kind, e.i = sortKeyInt, stateRank(m.State)
-		case "spin", "activity":
-			kind, e.i = sortKeyInt, activityRank(m.Activity)
-		case "yolo":
-			kind = sortKeyInt
-			if !m.Yolo {
-				e.i = 1
-			}
-		case "opened":
-			kind, e.t = sortKeyTime, s.LastOpened
-		case "age":
-			kind, e.t = sortKeyTime, ActivityTime(s, m)
-		case "ctx", "ctx_ratio":
-			kind, e.f = sortKeyFloat, readContext(s, db, m).fraction(c.key)
-		case "cost":
-			kind, e.f = sortKeyFloat, Cost(s, db)
-		case "tokens":
-			kind, e.i = sortKeyInt, s.InTok+s.OutTok
-		default:
-			kind, e.s = sortKeyText, c.text(s, m)
-		}
-		entries[idx] = e
-	}
-	less := func(a, b sortEntry) bool {
-		switch kind {
-		case sortKeyInt:
-			return a.i < b.i
-		case sortKeyFloat:
-			return a.f < b.f
-		case sortKeyTime:
-			return a.t.Before(b.t)
-		default:
-			return a.s < b.s
-		}
+		kind, entries[idx] = c.sortEntryFor(idx, s, db, meta)
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		if desc {
-			return less(entries[j], entries[i])
+		// A shell redraw must not displace a conversation in Updated order.
+		if c.key == "age" && ss[entries[i].idx].NonAgent != ss[entries[j].idx].NonAgent {
+			return !ss[entries[i].idx].NonAgent
 		}
-		return less(entries[i], entries[j])
+		if desc {
+			return sortEntryLess(kind, entries[j], entries[i])
+		}
+		return sortEntryLess(kind, entries[i], entries[j])
 	})
 	ordered := make([]session.Session, len(ss))
 	for i, e := range entries {
@@ -1108,6 +1052,7 @@ type HostStatus struct {
 	Name     string
 	State    string
 	Sessions int
+	AXQLKey  string `json:"-"` // Only a currently verified, unsuppressed peer report can supply this.
 }
 
 func MachineTag(h HostStatus) string {
@@ -1197,44 +1142,12 @@ func modeBadge(mode, badge string) string {
 	return ANSI(color, badge)
 }
 
-func TextFile(cfg config.Config, s session.Session) string {
-	if s.Host != "" {
-		return ""
-	}
-	for _, h := range cfg.Harnesses {
-		if h.Name == s.Harness {
-			if h.Format == "opencode" {
-				return s.File
-			}
-			return textcache.Ensure(h.Format, s.File)
-		}
-	}
-	return s.File
-}
-
-func Preview(cfg config.Config, db models.DB, s session.Session) string {
-	var format string
-	for _, h := range cfg.Harnesses {
-		if h.Name == s.Harness {
-			format = h.Format
-		}
-	}
-	if format == "" {
-		return ""
-	}
-
-	if s.Host != "" {
-		return previewHeader(s, db) + "\n" + strings.Repeat("─", 60) +
-			"\n\nremote session on " + s.Host
-	}
-	if format == "opencode" {
-		return sanitizePreviewFile(s.File)
-	}
+func Preview(db models.DB, s session.Session, turns []session.Turn) string {
 	var b strings.Builder
 	b.WriteString(previewHeader(s, db) + "\n")
 	b.WriteString(ANSI("90", strings.Repeat("─", 60)) + "\n")
 	date := ""
-	for _, t := range session.RecentTextForSession(format, s.ID, s.File, 12, true) {
+	for _, t := range turns {
 		who, style := cmp.Or(t.Role, "?"), "2"
 		switch t.Role {
 		case "user":
@@ -1243,7 +1156,7 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 			who, style = "agent", "1"
 		case "error":
 			who, style = "Request failed", "1;31"
-		case "tool", "toolResult":
+		case "tool", "toolResult", "trace":
 			who, style = "tool", "2"
 		}
 		stamp := "?"
@@ -1257,6 +1170,18 @@ func Preview(cfg config.Config, db models.DB, s session.Session) string {
 			}
 		}
 		text := t.Text
+		if t.Role == "trace" {
+			var parts []string
+			for _, item := range t.Trace {
+				parts = append(parts, cmp.Or(item.Name, item.Kind)+" "+item.Summary)
+				for _, body := range []string{item.Text, item.Input, item.Output} {
+					if body != "" {
+						parts = append(parts, body)
+					}
+				}
+			}
+			text = strings.Join(parts, "\n")
+		}
 		if t.Role != "error" {
 			text = transcriptText(clipLines(text, 6))
 		}
@@ -1381,28 +1306,17 @@ func highlightPlain(seg string, qRunes []rune) (string, bool) {
 	return b.String(), true
 }
 
-func sanitizePreviewFile(path string) string {
-	const maxPreviewBytes = 2 << 20
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	buf := make([]byte, maxPreviewBytes+1)
-	n, _ := f.Read(buf)
-	if n == 0 {
-		return ""
-	}
-	truncated := n > maxPreviewBytes
-	if truncated {
-		n = maxPreviewBytes
-	}
-	text := strings.Map(func(r rune) rune {
+func stripControlChars(raw string) string {
+	return strings.Map(func(r rune) rune {
 		if r != '\n' && r != '\t' && unicode.IsControl(r) {
 			return -1
 		}
 		return r
-	}, StripANSI(string(buf[:n])))
+	}, StripANSI(raw))
+}
+
+func PreviewText(raw string, truncated bool) string {
+	text := stripControlChars(raw)
 	if truncated {
 		text += "\n…"
 	}
@@ -1463,17 +1377,21 @@ func Cost(s session.Session, db models.DB) float64 {
 		float64(s.CacheReadT)*info.CacheRead + float64(s.CacheWriteT)*info.CacheWrite) / 1e6
 }
 
-func NewWindowTitle(dir, harness, backend string) string {
-	if backend != "tmux" && backend != "herdr-app" {
-		return harness
-	}
+func dirBaseName(dir string) string {
 	if len(dir) >= 2 && dir[1] == ':' {
 		dir = strings.ReplaceAll(dir[2:], `\`, "/")
 	} else if strings.HasPrefix(dir, `\\`) {
 		dir = strings.ReplaceAll(dir, `\`, "/")
 	}
 	dir = strings.TrimRight(dir, "/")
-	project := dir[strings.LastIndexByte(dir, '/')+1:]
+	return dir[strings.LastIndexByte(dir, '/')+1:]
+}
+
+func NewWindowTitle(dir, harness, backend string) string {
+	if backend != "tmux" && backend != "herdr-app" {
+		return harness
+	}
+	project := dirBaseName(dir)
 	if project == "" || project == "." || project == ".." {
 		return harness
 	}
@@ -1491,14 +1409,7 @@ func WindowTitle(s session.Session, backend string) string {
 		}
 		title = NewWindowTitle(s.Dir, s.Harness, backend)
 	} else {
-		dir := s.Dir
-		if len(dir) >= 2 && dir[1] == ':' {
-			dir = strings.ReplaceAll(dir[2:], `\`, "/")
-		} else if strings.HasPrefix(dir, `\\`) {
-			dir = strings.ReplaceAll(dir, `\`, "/")
-		}
-		dir = strings.TrimRight(dir, "/")
-		title = dir[strings.LastIndexByte(dir, '/')+1:] + "·" + s.Harness
+		title = dirBaseName(s.Dir) + "·" + s.Harness
 	}
 	if s.Host != "" {
 		title = s.Host + ":" + title
@@ -1628,133 +1539,35 @@ func isSafeWidth1Rune(r rune) bool {
 	return r >= 0x2800 && r <= 0x28FF
 }
 
-// fastANSIWidth computes the terminal cell width when s contains only
-// printable ASCII, CSI escape sequences, and standalone 1-cell UI runes.
-func fastANSIWidth(s string) (int, bool) {
-	w := 0
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b >= 0x20 && b <= 0x7e {
-			w++
-			i++
-			continue
+// fastScan scans s in one pass when it contains only printable ASCII, CSI
+// escape sequences, and standalone 1-cell UI runes. If cutAt > 0, cut records
+// the byte offset immediately after the cutAt-th cell. If needNormalized is
+// true, leading/trailing/consecutive spaces reject the fast path.
+func fastScan(s string, cutAt int, needNormalized bool) (w, cut int, hasESC, ok bool) {
+	csiLo := byte(0x20)
+	if needNormalized {
+		if len(s) > 0 && (s[0] == ' ' || s[len(s)-1] == ' ') {
+			return 0, 0, false, false
 		}
-		if b == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
-				j++
-			}
-			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
-				i = j + 1
-				continue
-			}
-			return 0, false
-		}
-		if b >= utf8.RuneSelf {
-			r, size := utf8.DecodeRuneInString(s[i:])
-			if isSafeWidth1Rune(r) {
-				w++
-				i += size
-				continue
-			}
-		}
-		return 0, false
+		csiLo = 0x30
 	}
-	return w, true
-}
-
-// fastTruncate truncates s to n cells (with optional tail) when s contains
-// only printable ASCII, CSI sequences, and standalone 1-cell UI runes.
-func fastTruncate(s string, n int, tail string) (string, bool) {
-	if n == 0 {
-		return "", true
-	}
-	target := n
-	if tail != "" {
-		tw := Width(tail)
-		if tw > n {
-			return "", false
-		}
-		target = n - tw
-	}
-	w := 0
-	hasESC := false
-	cut := 0
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b >= 0x20 && b <= 0x7e {
-			w++
-			i++
-			if w == target {
-				cut = i
-			}
-			continue
-		}
-		if b == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
-			j := i + 2
-			for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
-				j++
-			}
-			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
-				hasESC = true
-				i = j + 1
-				continue
-			}
-			return "", false
-		}
-		if b >= utf8.RuneSelf {
-			r, size := utf8.DecodeRuneInString(s[i:])
-			if isSafeWidth1Rune(r) {
-				w++
-				i += size
-				if w == target {
-					cut = i
-				}
-				continue
-			}
-		}
-		return "", false
-	}
-	if w <= n {
-		return s, true
-	}
-	if hasESC {
-		if target == 0 {
-			return "", false
-		}
-		return s[:cut] + tail + "\x1b[0m", true
-	}
-	return s[:cut] + tail, true
-}
-
-// fastNormalizedClip checks whether s needs no whitespace collapsing and
-// computes its cell width and clip offset in one pass.
-func fastNormalizedClip(s string, n int) (string, bool) {
-	if len(s) == 0 {
-		return "", true
-	}
-	if s[0] == ' ' || s[len(s)-1] == ' ' {
-		return "", false
-	}
-	w := 0
-	hasESC := false
-	cut := 0
-	target := n - 1
 	prevSpace := false
 	for i := 0; i < len(s); {
 		b := s[i]
 		if b >= 0x20 && b <= 0x7e {
-			if b == ' ' {
-				if prevSpace {
-					return "", false
+			if needNormalized {
+				if b == ' ' {
+					if prevSpace {
+						return 0, 0, false, false
+					}
+					prevSpace = true
+				} else {
+					prevSpace = false
 				}
-				prevSpace = true
-			} else {
-				prevSpace = false
 			}
 			w++
 			i++
-			if w == target {
+			if w == cutAt {
 				cut = i
 			}
 			continue
@@ -1762,7 +1575,7 @@ func fastNormalizedClip(s string, n int) (string, bool) {
 		prevSpace = false
 		if b == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
 			j := i + 2
-			for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+			for j < len(s) && s[j] >= csiLo && s[j] <= 0x3f {
 				j++
 			}
 			if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
@@ -1770,34 +1583,22 @@ func fastNormalizedClip(s string, n int) (string, bool) {
 				i = j + 1
 				continue
 			}
-			return "", false
+			return 0, 0, false, false
 		}
 		if b >= utf8.RuneSelf {
 			r, size := utf8.DecodeRuneInString(s[i:])
 			if isSafeWidth1Rune(r) {
 				w++
 				i += size
-				if w == target {
+				if w == cutAt {
 					cut = i
 				}
 				continue
 			}
 		}
-		return "", false
+		return 0, 0, false, false
 	}
-	if w <= n {
-		return s, true
-	}
-	if target <= 0 {
-		if hasESC {
-			return "", false
-		}
-		return "…", true
-	}
-	if hasESC {
-		return s[:cut] + "\x1b[0m…", true
-	}
-	return s[:cut] + "…", true
+	return w, cut, hasESC, true
 }
 
 func Pad(s string, n int) string {
@@ -1814,7 +1615,7 @@ func Pad(s string, n int) string {
 }
 
 func Width(s string) int {
-	if w, ok := fastANSIWidth(s); ok {
+	if w, _, _, ok := fastScan(s, 0, false); ok {
 		return w
 	}
 	return terminal.StringWidth(s)
@@ -1822,16 +1623,10 @@ func Width(s string) int {
 
 // ScreenText makes a mux capture safe to print in the picker or CLI.
 func ScreenText(screen string) string {
-	text := strings.Map(func(r rune) rune {
-		if r != '\n' && r != '\t' && unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, StripANSI(screen))
-	if text = strings.TrimRight(text, " \t\n"); text == "" {
-		return "No terminal output"
+	if text := strings.TrimRight(stripControlChars(screen), " \t\n"); text != "" {
+		return text
 	}
-	return text
+	return "No terminal output"
 }
 
 func StripANSI(s string) string {
@@ -1845,8 +1640,22 @@ func Clip(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	if out, ok := fastNormalizedClip(s, n); ok {
-		return out
+	if len(s) == 0 {
+		return ""
+	}
+	if w, cut, hasESC, ok := fastScan(s, n-1, true); ok {
+		if w <= n {
+			return s
+		}
+		if n-1 <= 0 {
+			if !hasESC {
+				return "…"
+			}
+		} else if hasESC {
+			return s[:cut] + "\x1b[0m…"
+		} else {
+			return s[:cut] + "…"
+		}
 	}
 	s = strings.Join(strings.Fields(s), " ")
 	if Width(s) <= n {
@@ -1857,14 +1666,28 @@ func Clip(s string, n int) string {
 
 func Truncate(s string, n int, tail string) string {
 	n = max(n, 0)
-	if out, ok := fastTruncate(s, n, tail); ok {
-		return out
+	if n == 0 {
+		return ""
+	}
+	target := n
+	if tail != "" {
+		target = n - Width(tail)
+	}
+	if target >= 0 {
+		if w, cut, hasESC, ok := fastScan(s, target, false); ok {
+			if w <= n {
+				return s
+			}
+			if !hasESC {
+				return s[:cut] + tail
+			}
+			if target > 0 {
+				return s[:cut] + tail + "\x1b[0m"
+			}
+		}
 	}
 	if Width(s) <= n {
 		return s
-	}
-	if n == 0 {
-		return ""
 	}
 	cut := terminal.Truncate(s, n, tail)
 	if strings.ContainsRune(s, '\x1b') {
@@ -2008,6 +1831,21 @@ func tildeTail(p string, n int) string {
 		return "…"
 	}
 	return "…" + lastCells(p, n-1)
+}
+
+// Rex labels are names, not session:index.pane locators. Keep the window
+// and any duplicate-path badge visible when the parent doesn't fit.
+func rexTarget(path string, w int) string {
+	width := Width(path)
+	if w <= 0 || width <= w {
+		return path
+	}
+	if parent, window, ok := strings.Cut(path, " / "); ok {
+		if room := w - Width(window) - 3; room >= 2 {
+			return Truncate(parent, room, "…") + " / " + window
+		}
+	}
+	return "…" + CellWindow(path, width-w+1, w-1)
 }
 
 func winTarget(loc string, w int) string {

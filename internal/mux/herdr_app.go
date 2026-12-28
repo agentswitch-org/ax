@@ -247,6 +247,17 @@ func (t desktopTerminal) paneWithConfigAndHosts(loc Location, names map[string]b
 		words = append(words, shell.QuotePosix(word))
 	}
 	p.Start = strings.Join(words, " ")
+	checkArgv := argv
+	if len(checkArgv) == 0 && p.PID > 0 {
+		checkArgv = processArgvFn(p.PID)
+	}
+	if fgCandidate := paneCandidateHarness(p, checkArgv, names, harnesses); fgCandidate != "" {
+		if (len(checkArgv) > 0 && isNonInteractiveHarnessArgv(fgCandidate, checkArgv, harnesses, true)) ||
+			(len(f.Argv) > 0 && isNonInteractiveHarnessArgv(fgCandidate, f.Argv, harnesses, true)) {
+			p.fgRejected = true
+			return p
+		}
+	}
 	if pid := t.Labels[desktopPID]; pid == "" || pid == strconv.Itoa(f.PID) {
 		p.Tag = t.Labels[desktopAgent]
 	}
@@ -391,7 +402,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 				}
 			}
 		}
-		if v, ok := s.views[t.Address]; ok && !p.Shell() && (t.Status.State != "" || v.Status != "") {
+		if v, ok := s.views[t.Address]; ok && !p.Shell() && !p.fgRejected && (t.Status.State != "" || v.Status != "") {
 			p.Agent, p.AgentName = cmp.Or(t.Status.App, v.App, p.Cmd, "agent"), v.Name
 			// Core timestamps and turn counts belong to its reported status;
 			// the Desktop layout can lag by a refresh.
@@ -403,7 +414,7 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 				}
 			}
 		}
-		if id := registered[p.PID]; id != "" && !p.Shell() && live.Running(running[id]) {
+		if id := registered[p.PID]; id != "" && !p.Shell() && !p.fgRejected && live.Running(running[id]) {
 			allowRegistered := paneCmdMayOwnTagForConfig(p, names, cfg.Harnesses)
 			if allowRegistered {
 				var fgArgv []string
@@ -446,7 +457,8 @@ func (desktop) snapshot() (desktopSnapshot, error) {
 		}
 		s.Panes = append(s.Panes, p)
 	}
-	IdentifyPanes(s.Panes, cfg.Harnesses)
+	IdentifyPanesForConfig(s.Panes, cfg)
+	s.recordExternalIdentified(cfg)
 	s.indexPanes(s.Panes)
 	if layoutErr != nil {
 		return s, fmt.Errorf("open the Herdr Desktop window to use Locations: %w", layoutErr)
@@ -524,9 +536,15 @@ func piLaunchName(command string) string {
 	return ""
 }
 
-func (d desktop) Inventory() (Inventory, error) { s, err := d.snapshot(); return s.Inventory, err }
-func (d desktop) Panes() []Pane {
+func (d desktop) Inventory() (Inventory, error) { return managedInventory(d) }
+
+func (d desktop) nativeInventory() (Inventory, error) {
 	s, err := d.snapshot()
+	return s.Inventory, err
+}
+
+func (d desktop) Panes() []Pane {
+	s, err := d.Inventory()
 	if err != nil {
 		axlog.Printf("Herdr Desktop inventory: %v", err)
 	}

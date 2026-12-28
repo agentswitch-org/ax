@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/retention"
@@ -56,7 +57,7 @@ func TestOpeningTaggedWorkerRequiresOriginNotLastSelection(t *testing.T) {
 	}, nil)
 	p.lastSession = "worker"
 	p.selectOpeningSession()
-	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "All" {
+	if cur, ok := p.cur(); !ok || cur.ID != "root" || p.stateLabel() != "Top-level" {
 		t.Fatalf("last selection broadened default state: %s, %+v", p.stateLabel(), cur)
 	}
 	p.selfID = "worker"
@@ -152,7 +153,7 @@ func TestYankSessionTargetAndOrigin(t *testing.T) {
 	delete(inv.LiveSessions, "2")
 	press('y', "1", "yanked 1")
 	delete(inv.LiveSessions, "1")
-	press('y', "", "no live session in target")
+	press('y', "", "no live session in location")
 	p.Sessions[2].LastOpened = time.Time{}
 	press('Y', "", "no origin or recent session")
 }
@@ -203,15 +204,55 @@ func TestReopenSelectedTargetWithSameSession(t *testing.T) {
 }
 
 func TestPaneOnlyRenameUsesSessionIdentityWhenKnown(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	const uuid = "d3a0a696-0af9-4dd3-8f51-47af20158225"
-	for _, tc := range []struct{ key, known, persisted string }{{"pane-a", uuid, uuid}, {"pane-b", "", "pane-b"}, {"pane-c", "../unsafe", "pane-c"}} {
-		p := newTestPicker([]session.Session{{Details: session.Details{ID: tc.key}, LivePane: "t1"}}, nil)
-		p.locations.native = map[string]mux.Pane{tc.key: {ID: "t1", SessionID: tc.known}}
-		p.applyRename(tc.key, "review")
-		if meta.Load(tc.persisted).Name != "review" || p.Sessions[0].Name != "review" {
-			t.Fatalf("lost live rename: %+v", tc)
-		}
+	for _, scenario := range []string{"verified", "unknown", "unsafe", "tag only", "switched", "moved", "gone"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			loc := mux.Location{Instance: "server", SessionID: "$0", WindowID: "@1"}
+			pane := mux.Pane{Location: loc, ID: "%1", Locator: "work:1.0", Cmd: "claude", Agent: "claude", SessionID: uuid, SessionVerified: true}
+			switch scenario {
+			case "unknown":
+				pane.SessionID, pane.SessionVerified = "", false
+			case "unsafe":
+				pane.SessionID = "../unsafe"
+			case "tag only":
+				pane.Tag, pane.SessionVerified = uuid, false
+			}
+			m := &shellTargetMux{inv: mux.Inventory{Scope: "tmux:fixture", Panes: []mux.Pane{pane}}}
+			u := HostUpdate{Config: config.Default()}
+			u.DiscoverLocal(m, nil, nil, false)
+			if len(u.Sessions) != 1 || u.Sessions[0].LivePane != pane.ID {
+				t.Fatalf("expected one native row: %+v", u.Sessions)
+			}
+			p := newTestPicker(u.Sessions, u.Meta)
+			p.Config, p.mx, p.Inventory = u.Config, m, u.Inventory
+			row := u.Sessions[0]
+			const other = "3f75bc22-9230-4a2e-ae26-42bfb63519eb"
+			switch scenario {
+			case "switched":
+				pane.SessionID = other
+				m.inv.Panes = []mux.Pane{pane}
+			case "moved":
+				pane.Location.WindowID = "@2"
+				m.inv.Panes = []mux.Pane{pane}
+			case "gone":
+				m.inv.Panes = nil
+			}
+			p.applyRename(row, "review")
+			if scenario == "switched" || scenario == "moved" || scenario == "gone" {
+				if !strings.Contains(p.notice, "changed") || p.Sessions[0].Name != row.Name || meta.Load(uuid).Name != "" || meta.Load(other).Name != "" || meta.Load(row.ID).Name != "" {
+					t.Fatalf("stale rename: row=%+v notice=%q", p.Sessions[0], p.notice)
+				}
+				return
+			}
+			want, untouched := row.ID, uuid
+			if scenario == "verified" {
+				want, untouched = uuid, row.ID
+			}
+			if meta.Load(want).Name != "review" || meta.Load(untouched).Name != "" || p.Sessions[0].Name != "review" {
+				t.Fatalf("wrong identity: want %s, row=%+v notice=%q", want, p.Sessions[0], p.notice)
+			}
+		})
 	}
 }
 

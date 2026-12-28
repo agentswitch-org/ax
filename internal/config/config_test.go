@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/notify"
+	"github.com/agentswitch-org/ax/internal/policy"
 )
 
 func TestLoadRejectsInvalidStringLists(t *testing.T) {
@@ -127,6 +129,24 @@ func TestCodexAndPiBuiltinTemplates(t *testing.T) {
 	agy := byName["agy"]
 	if agy.Format != "antigravity" || strings.Join(agy.ResumeArgv, " ") != "agy --conversation {id}" || strings.Join(agy.LaunchArgv, " ") != "agy" || len(agy.DB) != 1 || agy.DB[0] != "~/.gemini/antigravity-cli/conversation_summaries.db" {
 		t.Fatalf("Antigravity native defaults = %+v", agy)
+	}
+}
+
+func TestTernNativeChatConfigDefaultAndOptOut(t *testing.T) {
+	if !Default().TernNativeChatOn() {
+		t.Fatal("default tern_native_chat must be enabled")
+	}
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("tern_native_chat = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TernNativeChatOn() {
+		t.Fatal("tern_native_chat = false should disable native Tern chat")
 	}
 }
 
@@ -499,5 +519,228 @@ func TestAutoUpdateConfigDefaultsAndOverrides(t *testing.T) {
 	}
 	if cfg.AutoUpdateOn() || !cfg.RequireAttestation || len(cfg.AutoUpdateHosts) != 1 || cfg.AutoUpdateHosts[0] != "lab" {
 		t.Fatalf("unexpected update config: auto=%v attest=%v hosts=%v", cfg.AutoUpdateOn(), cfg.RequireAttestation, cfg.AutoUpdateHosts)
+	}
+}
+
+func TestLoadPolicyAndAXQLBoundsConfig(t *testing.T) {
+	// Defaults on empty config.
+	def := Default()
+	if def.AXQL.EffectiveMaxResultRows() != 5000 || def.AXQL.EffectiveMaxUpdateRows() != 500 || def.AXQL.EffectiveMaxPlacementRows() != 20 {
+		t.Fatalf("unexpected AXQL defaults: %+v", def.AXQL)
+	}
+	if !def.PeerPolicy.AllowRemoteLocationsOn() {
+		t.Fatal("default PeerPolicy.AllowRemoteLocationsOn() = false, want true")
+	}
+	if caps, err := def.PeerPolicy.EffectiveCapabilities(); err != nil || caps != policy.All() {
+		t.Fatalf("default PeerPolicy.EffectiveCapabilities() = (%v, %v), want All", caps.Scopes(), err)
+	}
+
+	// Valid round-trip for [axql], [mcp], [peer_policy], and [server] scopes.
+	p := filepath.Join(t.TempDir(), "config.toml")
+	raw := `
+auto_stores = false
+
+[axql]
+editor = "builtin"
+max_result_rows = 12000
+max_update_rows = 250
+max_placement_rows = 35
+
+[mcp]
+read_only = false
+scopes = ["batch:write", "metadata:write", "READ"]
+
+[peer_policy]
+read_only = false
+scopes = ["metadata:write", "location:write"]
+allow_remote_locations = false
+
+[server]
+scopes = ["*"]
+
+[[server.user]]
+username = "ops"
+password_hash = "pbkdf2-sha256$210000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
+scopes = ["metadata:write", "batch:write"]
+
+[server.sso]
+issuer_url = "https://idp.example.com"
+client_id = "cid"
+scopes = ["openid", "profile", "email"]
+
+[server.sso.user_scopes]
+"alice@example.com" = ["read", "metadata:write"]
+`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", p)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AXQL.Editor != "builtin" || cfg.AXQL.EffectiveMaxResultRows() != 12000 || cfg.AXQL.EffectiveMaxUpdateRows() != 250 || cfg.AXQL.EffectiveMaxPlacementRows() != 35 {
+		t.Fatalf("unexpected AXQL bounds: %+v", cfg.AXQL)
+	}
+	if !slices.Equal(cfg.MCP.Scopes, []string{policy.ScopeRead, policy.ScopeMetadataWrite, policy.ScopeBatchWrite}) {
+		t.Fatalf("MCP.Scopes = %v", cfg.MCP.Scopes)
+	}
+	if cfg.PeerPolicy.AllowRemoteLocationsOn() {
+		t.Fatal("PeerPolicy.AllowRemoteLocationsOn() = true, want false")
+	}
+	peerCaps, err := cfg.PeerPolicy.EffectiveCapabilities()
+	if err != nil {
+		t.Fatalf("PeerPolicy.EffectiveCapabilities() error = %v", err)
+	}
+	if peerCaps.Has(policy.ScopeLocationWrite) || !peerCaps.Has(policy.ScopeMetadataWrite) || !peerCaps.Has(policy.ScopeRead) {
+		t.Fatalf("PeerPolicy.EffectiveCapabilities() = %v", peerCaps.Scopes())
+	}
+	if !slices.Equal(cfg.Server.Scopes, policy.AllScopes()) {
+		t.Fatalf("Server.Scopes = %v", cfg.Server.Scopes)
+	}
+	if len(cfg.Server.Users) != 1 || !slices.Equal(cfg.Server.Users[0].Scopes, []string{policy.ScopeMetadataWrite, policy.ScopeBatchWrite}) {
+		t.Fatalf("Server.Users scopes = %+v", cfg.Server.Users)
+	}
+	// OIDC scopes must NOT be rewritten or rejected by capability validation.
+	if !slices.Equal(cfg.Server.SSO.Scopes, []string{"openid", "profile", "email"}) {
+		t.Fatalf("Server.SSO.Scopes (OIDC) changed: %v", cfg.Server.SSO.Scopes)
+	}
+	if !slices.Equal(cfg.Server.SSO.UserScopes["alice@example.com"], []string{policy.ScopeRead, policy.ScopeMetadataWrite}) {
+		t.Fatalf("Server.SSO.UserScopes = %v", cfg.Server.SSO.UserScopes)
+	}
+	if err := cfg.Server.Validate(); err != nil {
+		t.Fatalf("Server.Validate() error = %v", err)
+	}
+
+	// PeerPolicy EffectiveCapabilities edge cases.
+	roPeer := PeerPolicyConfig{ReadOnly: true, Scopes: []string{policy.ScopeMetadataWrite, policy.ScopeLocationWrite}}
+	if caps, err := roPeer.EffectiveCapabilities(); err != nil || caps != policy.ReadOnly() {
+		t.Fatalf("read_only PeerPolicy.EffectiveCapabilities() = (%v, %v), want ReadOnly", caps.Scopes(), err)
+	}
+	noLocPeer := PeerPolicyConfig{AllowRemoteLocations: new(false)}
+	if caps, err := noLocPeer.EffectiveCapabilities(); err != nil || caps.Has(policy.ScopeLocationWrite) || !caps.Has(policy.ScopeMetadataWrite) || !caps.Has(policy.ScopeBatchWrite) {
+		t.Fatalf("allow_remote_locations=false default PeerPolicy = (%v, %v)", caps.Scopes(), err)
+	}
+}
+
+func TestAXQLEditorChoices(t *testing.T) {
+	for _, name := range []string{"", "auto", "nvim", "vim", "vi", "nano", "builtin"} {
+		if err := (AXQLConfig{Editor: name}).Validate(); err != nil {
+			t.Errorf("editor %q: %v", name, err)
+		}
+	}
+}
+
+func TestLoadRejectsInvalidPolicyAndAXQLBounds(t *testing.T) {
+	badCases := map[string]string{
+		"axql_editor":        "[axql]\neditor = 'vim -c foo'\n",
+		"axql_neg_result":    "[axql]\nmax_result_rows = -1\n",
+		"axql_huge_result":   "[axql]\nmax_result_rows = 100001\n",
+		"axql_neg_update":    "[axql]\nmax_update_rows = -1\n",
+		"axql_huge_update":   "[axql]\nmax_update_rows = 10001\n",
+		"axql_neg_place":     "[axql]\nmax_placement_rows = -1\n",
+		"axql_huge_place":    "[axql]\nmax_placement_rows = 501\n",
+		"mcp_bad_scope":      "[mcp]\nscopes = ['read', 'bogus']\n",
+		"mcp_empty_scope":    "[mcp]\nscopes = ['']\n",
+		"peer_bad_scope":     "[peer_policy]\nscopes = ['typo']\n",
+		"server_bad_scope":   "[server]\nscopes = ['unknown:write']\n",
+		"user_bad_scope":     "[[server.user]]\nusername='a'\npassword_hash='h'\nscopes=['bad']\n",
+		"sso_user_bad_scope": "[server.sso.user_scopes]\n'a@example.com' = ['not-a-scope']\n",
+		"sso_empty_user_key": "[server.sso.user_scopes]\n' ' = ['read']\n",
+	}
+	for name, body := range badCases {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(p, []byte("auto_stores=false\n"+body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AX_CONFIG", p)
+			if _, err := Load(); err == nil {
+				t.Fatalf("case %s: Load() succeeded, want validation error", name)
+			}
+		})
+	}
+}
+
+func TestLoadTranscriptReadScopeValidationAndCapabilities(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.toml")
+	raw := `
+auto_stores = false
+
+[mcp]
+read_only = false
+scopes = ["TRANSCRIPT:READ"]
+
+[peer_policy]
+read_only = false
+scopes = ["read"]
+
+[server]
+scopes = ["read", "transcript:read"]
+
+[[server.user]]
+username = "reader"
+password_hash = "pbkdf2-sha256$210000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA"
+scopes = ["transcript:read"]
+
+[server.sso.user_scopes]
+"reader@example.com" = ["TRANSCRIPT:READ", "read"]
+`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", p)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !slices.Equal(cfg.MCP.Scopes, []string{policy.ScopeTranscriptRead}) {
+		t.Fatalf("MCP.Scopes = %v", cfg.MCP.Scopes)
+	}
+	mcpCaps, err := cfg.MCP.EffectiveCapabilities()
+	if err != nil {
+		t.Fatalf("MCP.EffectiveCapabilities() error = %v", err)
+	}
+	if !mcpCaps.Has(policy.ScopeRead) || !mcpCaps.Has(policy.ScopeTranscriptRead) || mcpCaps.AllowWrite() || !mcpCaps.ReadOnly() || mcpCaps.AllowAXQLWrite() {
+		t.Fatalf("MCP transcript-only caps unexpected: %v allowWrite=%v", mcpCaps.Scopes(), mcpCaps.AllowWrite())
+	}
+
+	peerCaps, err := cfg.PeerPolicy.EffectiveCapabilities()
+	if err != nil {
+		t.Fatalf("PeerPolicy.EffectiveCapabilities() error = %v", err)
+	}
+	if !peerCaps.Has(policy.ScopeRead) || peerCaps.Has(policy.ScopeTranscriptRead) || peerCaps.AllowWrite() {
+		t.Fatalf("read-only PeerPolicy unexpectedly granted transcript or write: %v", peerCaps.Scopes())
+	}
+
+	roMCP := MCPConfig{ReadOnly: true, Scopes: []string{policy.ScopeTranscriptRead}}
+	if caps, err := roMCP.EffectiveCapabilities(); err != nil || caps.Has(policy.ScopeTranscriptRead) || caps != policy.ReadOnly() {
+		t.Fatalf("read_only MCPConfig = (%v, %v), want ReadOnly without transcript:read", caps.Scopes(), err)
+	}
+	roPeer := PeerPolicyConfig{ReadOnly: true, Scopes: []string{policy.ScopeTranscriptRead}}
+	if caps, err := roPeer.EffectiveCapabilities(); err != nil || caps.Has(policy.ScopeTranscriptRead) || caps != policy.ReadOnly() {
+		t.Fatalf("read_only PeerPolicyConfig = (%v, %v), want ReadOnly without transcript:read", caps.Scopes(), err)
+	}
+
+	if !slices.Equal(cfg.Server.Scopes, []string{policy.ScopeRead, policy.ScopeTranscriptRead}) {
+		t.Fatalf("Server.Scopes = %v", cfg.Server.Scopes)
+	}
+	if !slices.Equal(cfg.Server.Users[0].Scopes, []string{policy.ScopeTranscriptRead}) {
+		t.Fatalf("Server.Users[0].Scopes = %v", cfg.Server.Users[0].Scopes)
+	}
+	if !slices.Equal(cfg.Server.SSO.UserScopes["reader@example.com"], []string{policy.ScopeRead, policy.ScopeTranscriptRead}) {
+		t.Fatalf("Server.SSO.UserScopes = %v", cfg.Server.SSO.UserScopes)
+	}
+	if err := cfg.Server.Validate(); err != nil {
+		t.Fatalf("Server.Validate() error = %v", err)
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.toml")
+	if err := os.WriteFile(badPath, []byte("auto_stores=false\n[mcp]\nscopes=['transcript:write']\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AX_CONFIG", badPath)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), policy.ScopeTranscriptRead) {
+		t.Fatalf("expected error listing %q, got %v", policy.ScopeTranscriptRead, err)
 	}
 }

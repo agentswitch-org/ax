@@ -101,9 +101,7 @@ func (p *picker) finishRemoteRename(r renameResult) {
 			break
 		}
 	}
-	p.rowText = map[columnTextKey]string{}
-	p.applySort()
-	p.recomputeKeeping(ref)
+	p.refreshRows(ref)
 	p.flash("Renamed on " + edit.host.Name)
 }
 

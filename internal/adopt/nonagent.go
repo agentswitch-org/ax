@@ -2,32 +2,30 @@ package adopt
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"unicode"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
 
 func nonAgentID(scope string, p mux.Pane, cmd string) string {
-	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d", scope, p.Location.Instance, p.Target(), cmd, p.PID)))
-	return fmt.Sprintf("proc-%x", digest[:12])
+	return paneSyntheticID("proc-", scope, p, cmd)
 }
 
 // IsNonAgentID reports whether key is a synthetic non-agent pane identifier
 // (proc-<24hex>), distinct from native agent pane handles (pane-<24hex>).
-func IsNonAgentID(key string) bool {
-	value, ok := strings.CutPrefix(key, "proc-")
-	if !ok || len(value) != 24 {
-		return false
+func IsNonAgentID(key string) bool { return isSyntheticID(key, "proc-") }
+
+func skipCmdPrefixes(argv []string) []string {
+	for len(argv) > 0 && (argv[0] == "exec" || argv[0] == "env" || strings.Contains(argv[0], "=")) {
+		argv = argv[1:]
 	}
-	_, err := hex.DecodeString(value)
-	return err == nil
+	return argv
 }
 
 // NormalizeProcessName extracts a clean foreground process label (e.g. zsh,
@@ -36,12 +34,8 @@ func NormalizeProcessName(p mux.Pane) string {
 	raw := strings.TrimSpace(p.Cmd)
 	if raw == "" && strings.TrimSpace(p.Start) != "" {
 		if cmds, err := shell.Commands(p.Start); err == nil && len(cmds) > 0 {
-			for _, tok := range cmds[0] {
-				if tok == "exec" || tok == "env" || strings.Contains(tok, "=") {
-					continue
-				}
-				raw = tok
-				break
+			if rest := skipCmdPrefixes(cmds[0]); len(rest) > 0 {
+				raw = rest[0]
 			}
 		}
 	}
@@ -49,10 +43,7 @@ func NormalizeProcessName(p mux.Pane) string {
 	if raw == "" {
 		return "pane"
 	}
-	raw = filepath.Base(raw)
-	raw = strings.TrimPrefix(raw, "-")
-	raw = strings.TrimSuffix(raw, ".exe")
-	raw = strings.TrimSpace(raw)
+	raw = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(raw), "-"), ".exe"))
 	if raw == "" {
 		return "pane"
 	}
@@ -60,13 +51,8 @@ func NormalizeProcessName(p mux.Pane) string {
 }
 
 func isViewerPane(p mux.Pane) bool {
-	if strings.HasPrefix(p.Location.Session, "ax-tern-") || strings.HasPrefix(p.Location.Session, "ax-web-") {
-		return true
-	}
-	if strings.Contains(p.Start, "@ax_viewer") || strings.Contains(p.Start, "ax-tern-") || strings.Contains(p.Start, "ax-web-") {
-		return true
-	}
-	return false
+	return strings.HasPrefix(p.Location.Session, "ax-tern-") || strings.HasPrefix(p.Location.Session, "ax-web-") ||
+		strings.Contains(p.Start, "@ax_viewer") || strings.Contains(p.Start, "ax-tern-") || strings.Contains(p.Start, "ax-web-")
 }
 
 func startRunsAXPicker(start string) bool {
@@ -74,10 +60,7 @@ func startRunsAXPicker(start string) bool {
 		return false
 	}
 	cmds, err := shell.Commands(start)
-	if err != nil {
-		return false
-	}
-	return commandsRunAXPicker(cmds, 0)
+	return err == nil && commandsRunAXPicker(cmds, 0)
 }
 
 func commandsRunAXPicker(cmds [][]string, depth int) bool {
@@ -85,28 +68,19 @@ func commandsRunAXPicker(cmds [][]string, depth int) bool {
 		return false
 	}
 	for _, argv := range cmds {
-		i := 0
-		for i < len(argv) {
-			tok := argv[i]
-			if tok == "exec" || tok == "env" || strings.Contains(tok, "=") {
-				i++
-				continue
-			}
-			break
-		}
-		if i >= len(argv) {
+		argv = skipCmdPrefixes(argv)
+		if len(argv) == 0 {
 			continue
 		}
-		base := strings.TrimSuffix(strings.ToLower(strings.TrimPrefix(filepath.Base(argv[i]), "-")), ".exe")
-		rest := argv[i+1:]
+		base := strings.TrimSuffix(strings.ToLower(strings.TrimPrefix(filepath.Base(argv[0]), "-")), ".exe")
+		rest := argv[1:]
 		if base == "ax" {
 			sub := ""
 			for _, arg := range rest {
-				if strings.HasPrefix(arg, "-") {
-					continue
+				if !strings.HasPrefix(arg, "-") {
+					sub = arg
+					break
 				}
-				sub = arg
-				break
 			}
 			if sub == "" || sub == "pick" {
 				return true
@@ -132,21 +106,16 @@ func isAXPickerPane(p mux.Pane) bool {
 		return true
 	}
 	cmd := strings.ToLower(NormalizeProcessName(p))
-	if cmd == "ax" {
-		if strings.TrimSpace(p.Start) == "" {
-			return true
-		}
-		if startRunsAXPicker(p.Start) {
-			return true
-		}
-	}
-	if (cmd == "ax" || cmd == "env" || mux.IsInteractiveShell(cmd)) && startRunsAXPicker(p.Start) {
+	if cmd == "ax" && strings.TrimSpace(p.Start) == "" {
 		return true
 	}
-	return false
+	return (cmd == "ax" || cmd == "env" || mux.IsInteractiveShell(cmd)) && startRunsAXPicker(p.Start)
 }
 
 func paneMuxName(scope string, loc mux.Location) string {
+	if strings.HasPrefix(loc.Instance, "rex:") {
+		return "rex"
+	}
 	if strings.HasPrefix(loc.Instance, "tern:") {
 		return "tern"
 	}
@@ -160,14 +129,16 @@ func paneMuxName(scope string, loc mux.Location) string {
 	return backend
 }
 
-func sanitizePaneText(s string) string {
-	return strings.TrimSpace(strings.Map(func(r rune) rune {
+func replaceControlSpaces(s string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
-	}, s))
+	}, s)
 }
+
+func sanitizePaneText(s string) string { return strings.TrimSpace(replaceControlSpaces(s)) }
 
 func nonAgentTitle(p mux.Pane, cmd string) string {
 	cleanTitle := sanitizePaneText(p.Title)
@@ -188,23 +159,12 @@ func nonAgentTitle(p mux.Pane, cmd string) string {
 	return cmp.Or(cleanWin, cmd)
 }
 
-func isEligibleNonAgentPane(p mux.Pane, names map[string]bool) bool {
-	if p.Dead || p.CodexOpenElsewhere {
-		return false
-	}
-	if p.Target() == "" || p.Location.WindowID == "" {
-		return false
-	}
-	if p.SessionID != "" || p.Agent != "" {
-		return false
-	}
-	if isViewerPane(p) || isAXPickerPane(p) {
-		return false
-	}
-	if p.Harness(names) != "" || isCodexPane(p, names) {
-		return false
-	}
-	return true
+func isEligibleNonAgentPane(p mux.Pane, names map[string]bool, harnesses []config.Harness) bool {
+	return !p.Managed && !p.Dead && !p.CodexOpenElsewhere &&
+		p.Target() != "" && p.Location.WindowID != "" &&
+		p.SessionID == "" && p.Agent == "" &&
+		!isViewerPane(p) && !isAXPickerPane(p) &&
+		p.HarnessForConfig(names, harnesses) == "" && !mux.IsCodexPaneForConfig(p, names, harnesses)
 }
 
 // DiscoverNonAgentPanes builds read-only non-agent Session rows for live mux
@@ -222,31 +182,27 @@ func NonAgentPanes(inv *mux.Inventory, sessions []session.Session, names map[str
 	if inv == nil || len(inv.Panes) == 0 {
 		return nil, nil
 	}
-	claimedID := map[string]bool{}
-	claimedLocator := map[string]bool{}
-	markClaimed := func(p mux.Pane) {
-		if p.ID != "" {
-			claimedID[p.ID] = true
-			if _, raw, ok := mux.UnwrapValue(p.ID); ok && raw != "" {
-				claimedID[raw] = true
-			}
+	harnesses := inv.Harnesses()
+	claimedID, claimedLocator := map[string]bool{}, map[string]bool{}
+	claimID := func(id string) {
+		if id == "" {
+			return
 		}
-		if t := p.Target(); t != "" {
-			claimedID[t] = true
+		claimedID[id] = true
+		if _, raw, ok := mux.UnwrapValue(id); ok && raw != "" {
+			claimedID[raw] = true
 		}
+	}
+	for _, p := range inv.LiveSessions {
+		claimID(p.ID)
+		claimID(p.Target())
 		if p.Locator != "" {
 			claimedLocator[p.Locator] = true
 		}
 	}
-	for _, p := range inv.LiveSessions {
-		markClaimed(p)
-	}
 	for _, s := range sessions {
-		if !s.NonAgent && s.LivePane != "" {
-			claimedID[s.LivePane] = true
-			if _, raw, ok := mux.UnwrapValue(s.LivePane); ok && raw != "" {
-				claimedID[raw] = true
-			}
+		if !s.NonAgent {
+			claimID(s.LivePane)
 		}
 	}
 
@@ -254,7 +210,7 @@ func NonAgentPanes(inv *mux.Inventory, sessions []session.Session, names map[str
 	panesByKey := map[string]mux.Pane{}
 	seenPaneID := map[string]bool{}
 	for _, p := range inv.Panes {
-		if !isEligibleNonAgentPane(p, names) {
+		if !isEligibleNonAgentPane(p, names, harnesses) {
 			continue
 		}
 		if p.ID != "" && (claimedID[p.ID] || seenPaneID[p.ID]) {
@@ -300,8 +256,9 @@ func NonAgentPanes(inv *mux.Inventory, sessions []session.Session, names map[str
 // NonAgentPane resolves a live non-agent pane from an inventory by its proc-* ID.
 func NonAgentPane(inv *mux.Inventory, key string, names map[string]bool) (mux.Pane, error) {
 	if inv != nil && IsNonAgentID(key) {
+		harnesses := inv.Harnesses()
 		for _, p := range inv.Panes {
-			if !isEligibleNonAgentPane(p, names) {
+			if !isEligibleNonAgentPane(p, names, harnesses) {
 				continue
 			}
 			cmd := NormalizeProcessName(p)
@@ -310,23 +267,13 @@ func NonAgentPane(inv *mux.Inventory, key string, names map[string]bool) (mux.Pa
 			}
 		}
 	}
-	return mux.Pane{}, fmt.Errorf("pane is no longer running at this Target")
+	return mux.Pane{}, fmt.Errorf("pane is no longer running at this Location")
 }
 
 func resolveNonAgentPane(mx mux.Multiplexer, inventory *mux.Inventory, key string, names map[string]bool) (mux.Pane, *mux.Inventory, error) {
-	if inventory == nil {
-		inspector, ok := mx.(mux.Inspector)
-		if !ok || !mx.Active() {
-			return mux.Pane{}, nil, fmt.Errorf("pane requires an active multiplexer")
-		}
-		inv, err := inspector.Inventory()
-		if err != nil {
-			return mux.Pane{}, nil, err
-		}
-		inventory = &inv
-	}
-	p, err := NonAgentPane(inventory, key, names)
-	return p, inventory, err
+	return resolvePaneFromInventory(mx, inventory, "pane requires an active Client", func(inv *mux.Inventory) (mux.Pane, error) {
+		return NonAgentPane(inv, key, names)
+	})
 }
 
 // FocusNonAgent verifies the live non-agent pane against fresh mux inventory

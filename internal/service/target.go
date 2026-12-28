@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -56,7 +57,7 @@ func toTargetLocation(loc mux.Location) TargetLocation {
 }
 
 // TargetPane represents a single live (or dormant single-pane) tile inside a
-// Mux Target Location canvas.
+// Mux Location canvas.
 type TargetPane struct {
 	PaneID    string       `json:"pane_id"`
 	Left      int          `json:"left"`
@@ -73,7 +74,7 @@ type TargetPane struct {
 	Session   *SessionView `json:"session,omitempty"`
 }
 
-// TargetSibling describes another live Target Location in the same Parent.
+// TargetSibling describes another live child Location in the same Parent.
 type TargetSibling struct {
 	Location TargetLocation `json:"location"`
 	Label    string         `json:"label"`
@@ -81,7 +82,7 @@ type TargetSibling struct {
 	Agents   int            `json:"agents"`
 }
 
-// TargetLayout captures the spatial pane tree of a Mux Target Location so AX
+// TargetLayout captures the spatial pane tree of a Mux Location so AX
 // Web renders real splits, pane surfaces, and universal mux controls in sync
 // with the underlying multiplexer.
 type TargetLayout struct {
@@ -89,6 +90,7 @@ type TargetLayout struct {
 	Label        string          `json:"label"`
 	Mux          string          `json:"mux"`
 	Relay        bool            `json:"relay,omitempty"`
+	Managed      bool            `json:"managed,omitempty"`
 	Live         bool            `json:"live"`
 	Controllable bool            `json:"controllable"`
 	Closed       bool            `json:"closed,omitempty"`
@@ -100,9 +102,9 @@ type TargetLayout struct {
 	Siblings     []TargetSibling `json:"siblings,omitempty"`
 }
 
-// TargetActionOptions executes a universal multiplexer action against a Target
+// TargetActionOptions executes a universal multiplexer action against a
 // Location (splitting panes, moving focus, resizing, zooming, closing, or
-// cycling sibling Targets) and returns the refreshed TargetLayout.
+// cycling sibling Locations) and returns the refreshed TargetLayout.
 type TargetActionOptions struct {
 	Location  TargetLocation `json:"location"`
 	SessionID string         `json:"session_id,omitempty"` // fallback for dormant sessions
@@ -123,6 +125,10 @@ type PaneStreamConfig struct {
 	SessionID string
 	WindowID  string
 	PaneID    string
+	instance  string
+	panes     map[string]tmuxStreamPane
+	roots     []int
+	window    bool
 }
 
 type rawTmuxPane struct {
@@ -159,11 +165,13 @@ func canBatchTmuxQueries() bool {
 	return reflect.ValueOf(tmuxQueryRunner).Pointer() == reflect.ValueOf(defaultTmuxQueryRunner).Pointer()
 }
 
-func (s *Service) invalidateTargetCache(sock, sid, wid string) {
-	s.targetCacheMu.Lock()
-	s.targetInvAt = time.Time{}
-	s.targetCacheMu.Unlock()
-}
+type tmuxAccess int
+
+const (
+	tmuxLayout tmuxAccess = iota
+	tmuxExactPane
+	tmuxWholeWindow
+)
 
 func defaultTmuxQueryRunner(ctx context.Context, tmuxBin, socket string, args ...string) ([]byte, error) {
 	var argv []string
@@ -182,52 +190,89 @@ func (s *Service) ResolvePaneStream(ctx context.Context, loc mux.Location, paneI
 	if paneID == "" {
 		return PaneStreamConfig{}, fmt.Errorf("%w: pane_id is required", ErrInvalidInput)
 	}
-	return s.verifiedTmuxTarget(ctx, loc, paneID, false)
+	return s.verifiedTmuxTarget(ctx, loc, paneID, tmuxExactPane)
 }
 
-func (s *Service) verifiedTmuxTarget(ctx context.Context, loc mux.Location, paneID string, allowCache bool) (PaneStreamConfig, error) {
+func (s *Service) verifiedTmuxTarget(ctx context.Context, loc mux.Location, paneID string, access tmuxAccess) (PaneStreamConfig, error) {
 	_, m, err := s.configAndMux()
 	if err != nil {
 		return PaneStreamConfig{}, err
 	}
-	return s.verifiedTmuxTargetWithMux(ctx, m, loc, paneID, allowCache)
+	return verifiedTmuxTargetWithMux(ctx, m, loc, paneID, access, access != tmuxLayout)
 }
 
-func (s *Service) verifiedTmuxTargetWithMux(ctx context.Context, m mux.Multiplexer, loc mux.Location, paneID string, allowCache bool) (PaneStreamConfig, error) {
+func verifiedTmuxTargetWithMux(ctx context.Context, m mux.Multiplexer, loc mux.Location, paneID string, access tmuxAccess, stream bool) (PaneStreamConfig, error) {
 	if err := ctx.Err(); err != nil {
 		return PaneStreamConfig{}, err
 	}
-	_, native, _ := mux.UnwrapValue(loc.Instance)
-	if strings.HasPrefix(loc.Instance, "tern:") || strings.HasPrefix(native, "tern:") {
+	if isTernTerminalLocation(loc) {
 		return PaneStreamConfig{}, errTernTerminal
 	}
-	if !isTmuxTargetLocation(loc) {
-		return PaneStreamConfig{}, fmt.Errorf("%w: a live tmux Target is required", ErrInvalidInput)
+	if isRexTarget(loc) || !isTmuxTargetLocation(loc) {
+		return PaneStreamConfig{}, fmt.Errorf("%w: a live tmux Location is required", ErrInvalidInput)
 	}
 	pid := strings.TrimPrefix(paneID, "tmux::")
 	if paneID != "" && !isCanonicalTmuxPaneID(pid) {
 		return PaneStreamConfig{}, fmt.Errorf("%w: invalid tmux pane_id %q", ErrInvalidInput, paneID)
 	}
-	sock, err := s.resolveTmuxSocket(m, loc, allowCache)
+	// A shell can attach to AX without changing any tmux IDs. Always read
+	// the current inventory, even on repeated geometry actions.
+	inspector, ok := m.(mux.Inspector)
+	if !ok || !m.Active() {
+		return PaneStreamConfig{}, fmt.Errorf("%w: no active tmux inventory", ErrInvalidInput)
+	}
+	inv, err := inspector.Inventory()
 	if err != nil {
-		return PaneStreamConfig{}, err
+		return PaneStreamConfig{}, fmt.Errorf("verify tmux inventory: %w", err)
+	}
+	sock, ok := inv.TmuxSocket(loc)
+	if !ok {
+		return PaneStreamConfig{}, fmt.Errorf("%w: Location does not belong to the live tmux instance", ErrInvalidInput)
+	}
+	if access != tmuxLayout {
+		scope := ""
+		if access == tmuxExactPane {
+			scope = pid
+		}
+		if err := checkNativeControl(&inv, loc, scope); err != nil {
+			return PaneStreamConfig{}, err
+		}
 	}
 	tmuxBin, err := tmuxLookPath("tmux")
 	if err != nil {
 		return PaneStreamConfig{}, fmt.Errorf("tmux not found in PATH: %w", err)
 	}
-	canonSession, canonWindow, canonPane, _, err := verifyPaneInTarget(ctx, tmuxBin, sock, loc.SessionID, loc.WindowID, pid)
+	canonSession, canonWindow, canonPane, panes, err := verifyPaneInTarget(ctx, tmuxBin, sock, loc.SessionID, loc.WindowID, pid)
 	if err != nil {
-		s.invalidateTargetCache(sock, loc.SessionID, loc.WindowID)
 		return PaneStreamConfig{}, err
 	}
-	return PaneStreamConfig{
-		TmuxBin:   tmuxBin,
-		Socket:    sock,
-		SessionID: canonSession,
-		WindowID:  canonWindow,
-		PaneID:    canonPane,
-	}, nil
+	target := PaneStreamConfig{
+		TmuxBin: tmuxBin, Socket: sock, SessionID: canonSession, WindowID: canonWindow, PaneID: canonPane,
+	}
+	if stream {
+		target.instance = strings.TrimPrefix(loc.Instance, "tmux::")
+		target.window = access == tmuxWholeWindow
+		target.panes = make(map[string]tmuxStreamPane)
+	}
+	if access != tmuxLayout {
+		for _, id := range panes {
+			if access == tmuxExactPane && id != pid {
+				continue
+			}
+			i := slices.IndexFunc(inv.Panes, func(p mux.Pane) bool {
+				return sameTargetLocation(loc, p.Location) && stripCompositePrefix(p.ID) == id
+			})
+			if i < 0 {
+				return PaneStreamConfig{}, fmt.Errorf("%w: pane inventory changed", ErrNotFound)
+			}
+			if stream {
+				p := inv.Panes[i]
+				target.panes[id] = tmuxStreamPane{p.TmuxRootPID(), p.TTY}
+				target.roots = append(target.roots, p.TmuxRootPID())
+			}
+		}
+	}
+	return target, nil
 }
 
 func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowID, paneID string) (string, string, string, []string, error) {
@@ -237,7 +282,7 @@ func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowI
 	}
 	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-panes", "-t", target, "-F", "#{session_id}\t#{window_id}\t#{pane_id}")
 	if err != nil {
-		return "", "", "", nil, fmt.Errorf("%w: Target %s unavailable", ErrNotFound, windowID)
+		return "", "", "", nil, fmt.Errorf("%w: Location %s unavailable", ErrNotFound, windowID)
 	}
 	foundWindow := false
 	foundPane := false
@@ -262,19 +307,92 @@ func verifyPaneInTarget(ctx context.Context, tmuxBin, socket, sessionID, windowI
 		}
 	}
 	if !foundWindow {
-		return "", "", "", nil, fmt.Errorf("%w: Target %s does not belong to Location %s", ErrNotFound, windowID, sessionID)
+		return "", "", "", nil, fmt.Errorf("%w: child Location %s does not belong to parent Location %s", ErrNotFound, windowID, sessionID)
 	}
 	if paneID == "" {
 		return sessionID, windowID, "", panes, nil
 	}
 	if !foundPane {
-		return "", "", "", nil, fmt.Errorf("%w: pane %s does not belong to Target %s/%s", ErrNotFound, paneID, sessionID, windowID)
+		return "", "", "", nil, fmt.Errorf("%w: pane %s does not belong to Location %s/%s", ErrNotFound, paneID, sessionID, windowID)
 	}
 	return sessionID, windowID, paneID, panes, nil
 }
 
-// SessionTargetLayout resolves a Session to its enclosing live Mux Target
-// Location layout (showing every split pane in that Target), or synthesizes a
+// Only a workspace read may promote a launch handle. Keep this out of
+// CanonicalSessionKey: inspection and every action must address the native ID.
+func workspaceSession(rows []SessionView, id string) (*SessionView, error) {
+	row, err := matchSession(rows, id, func(sv SessionView) string { return sv.Key })
+	if !errors.Is(err, ErrNotFound) {
+		return row, err
+	}
+	host, launch, peer, splitErr := splitPeerKey(id)
+	if !peer {
+		launch = id
+	}
+	if splitErr != nil || uuid.Validate(launch) != nil {
+		return nil, err
+	}
+	return matchExactSession(rows, id, func(sv SessionView) string {
+		if sv.Host != host || !sv.Managed || sv.ManagedRunID == "" || sv.State != state.Live ||
+			sv.ObservedOnly || sv.Subagent || sv.ManagedLaunchID != launch {
+			return ""
+		}
+		return id
+	})
+}
+
+func singlePaneTargetLayout(loc TargetLocation, label, muxName string, relay, managed, live bool, width int, paneID, kind, cmd, title string, sess *SessionView, siblings []TargetSibling) TargetLayout {
+	return TargetLayout{
+		Location: loc, Label: label, Mux: muxName, Relay: relay, Managed: managed, Live: live,
+		WindowWidth: width, WindowHeight: 40, ActivePaneID: paneID,
+		Panes: []TargetPane{{
+			PaneID: paneID, Width: width, Height: 40, Active: true,
+			Cmd: cmd, Cwd: sess.Dir, Title: title, Kind: kind,
+			SessionID: sess.Key, Harness: sess.Harness, Session: sess,
+		}},
+		Siblings: siblings,
+	}
+}
+
+func tmuxDirectionFlag(dir string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(dir)) {
+	case "left":
+		return "-L", true
+	case "right":
+		return "-R", true
+	case "up":
+		return "-U", true
+	case "down":
+		return "-D", true
+	default:
+		return "", false
+	}
+}
+
+func clampResizeAmount(amt int) int {
+	if amt <= 0 {
+		return 4
+	}
+	return min(amt, 50)
+}
+
+func cycleIndex(i, n int, reverse bool) int {
+	if reverse {
+		return (i + n - 1) % n
+	}
+	return (i + 1) % n
+}
+
+func tmuxCommandErr(action string, out []byte, err error) error {
+	msg := strings.TrimSpace(string(out))
+	if isTmuxMissingTarget(msg) {
+		return fmt.Errorf("%w: tmux %s (%s)", ErrNotFound, action, msg)
+	}
+	return fmt.Errorf("tmux %s: %w (%s)", action, err, msg)
+}
+
+// SessionTargetLayout resolves a Session to its enclosing live Mux
+// Location layout (showing every split pane in that Location), or synthesizes a
 // clean single-pane TargetLayout when the Session is currently dormant.
 func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLayout, error) {
 	if err := ctx.Err(); err != nil {
@@ -289,7 +407,7 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 		return TargetLayout{}, err
 	}
 
-	matched, matchErr := matchSession(snap.Sessions, id, func(sv SessionView) string { return sv.Key })
+	matched, matchErr := workspaceSession(snap.Sessions, id)
 	if matchErr != nil && !errors.Is(matchErr, ErrNotFound) {
 		return TargetLayout{}, matchErr
 	}
@@ -322,7 +440,7 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 				return TargetLayout{}, err
 			}
 			id = s.CanonicalSessionKey(id)
-			matched, matchErr = matchSession(snap.Sessions, id, func(sv SessionView) string { return sv.Key })
+			matched, matchErr = workspaceSession(snap.Sessions, id)
 			if native && relay {
 				if s.relay.get(host) != owner {
 					return TargetLayout{}, fmt.Errorf("%w: peer connection changed for %s", ErrNotFound, host)
@@ -348,7 +466,10 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 		}
 	}
 
-	if matched != nil && matched.LocationKey != "" {
+	// A Session terminal follows the supervisor, not one arbitrary viewer.
+	// Only explicit Location requests should project that Location's splits.
+	managed := matched != nil && (matched.Managed || matched.ManagedRunID != "") && matched.State == state.Live
+	if !managed && matched != nil && matched.LocationKey != "" {
 		for _, lv := range snap.Locations {
 			if lv.Key == matched.LocationKey && lv.Live && lv.Host == matched.Host {
 				preferred := cmp.Or(stripCompositePrefix(matched.PaneID), matched.Key)
@@ -359,7 +480,7 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 			}
 		}
 	}
-	if matched == nil || matched.Host == "" {
+	if !managed && (matched == nil || matched.Host == "") {
 		lookupID := id
 		if matched != nil {
 			lookupID = matched.Key
@@ -367,6 +488,9 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 		p, err := discoverSessionPane(m, s.indexFn(cfg), cfg.HarnessNames(), lookupID)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return TargetLayout{}, err
+		}
+		if isManagedClient(p) {
+			return TargetLayout{}, ErrManagedChanged
 		}
 		if p.Location.IsTarget() {
 			return s.buildTargetLayout(ctx, cfg, snap, p.Location, stripCompositePrefix(p.ID))
@@ -376,7 +500,7 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 		return TargetLayout{}, matchErr
 	}
 
-	// Dormant or remote unlocated session: present as a clean single-pane Target surface.
+	// A Session surface has no native address or mux controls of its own.
 	label := cmp.Or(matched.Name, matched.Title, matched.Key)
 	paneKind := "agent"
 	if matched.Harness == "shell" {
@@ -384,65 +508,48 @@ func (s *Service) SessionTargetLayout(ctx context.Context, id string) (TargetLay
 	}
 	isLive := matched.State == state.Live
 	paneID := "dormant:" + matched.Key
-	if isLive && matched.Host != "" {
+	if managed {
+		paneID = "managed:" + matched.Key
+	} else if isLive && matched.Host != "" {
 		paneID = "remote:" + matched.Key
 	}
 	// A peer without a reported Location does not use the gateway's mux.
 	backend := snap.Mux
-	if matched.Host != "" {
+	if managed || matched.Host != "" {
 		backend = matched.Mux
+	} else if !isLive && rexSessionOwner(snap, matched.Key) {
+		// Retained history identifies the backend, never a live address.
+		backend = "rex"
 	}
-	return TargetLayout{
-		Label:        label,
-		Mux:          backend,
-		Relay:        matched.Host != "" && s.isRelayHost(cfg, matched.Host),
-		Live:         isLive,
-		Controllable: false,
-		WindowWidth:  120,
-		WindowHeight: 40,
-		ActivePaneID: paneID,
-		Panes: []TargetPane{{
-			PaneID:    paneID,
-			Left:      0,
-			Top:       0,
-			Width:     120,
-			Height:    40,
-			Active:    true,
-			Cmd:       matched.Harness,
-			Cwd:       matched.Dir,
-			Title:     label,
-			Kind:      paneKind,
-			SessionID: matched.Key,
-			Harness:   matched.Harness,
-			Session:   matched,
-		}},
-	}, nil
+	return singlePaneTargetLayout(TargetLocation{}, label, backend, matched.Host != "" && s.isRelayHost(cfg, matched.Host), managed, isLive, 120, paneID, paneKind, matched.Harness, label, matched, nil), nil
 }
 
-// TargetLayout returns the spatial pane layout for a concrete Mux Target Location.
+// TargetLayout returns the spatial pane layout for a concrete Mux Location.
 func (s *Service) TargetLayout(ctx context.Context, loc mux.Location) (TargetLayout, error) {
 	if err := ctx.Err(); err != nil {
 		return TargetLayout{}, err
 	}
 	if !loc.IsTarget() {
-		return TargetLayout{}, fmt.Errorf("%w: target location requires session_id and window_id", ErrInvalidInput)
+		return TargetLayout{}, fmt.Errorf("%w: Location requires session_id and window_id", ErrInvalidInput)
 	}
 	cfg, _, err := s.configAndMux()
 	if err != nil {
 		return TargetLayout{}, err
 	}
+	// Rex block IDs survive a foreground process change. A cached snapshot
+	// cannot tell which Session (or shell) now owns a tile.
+	if isRexTarget(loc) {
+		snap, err := s.Snapshot(ctx, ListOptions{IncludeArchived: true})
+		if err != nil {
+			return TargetLayout{}, err
+		}
+		return s.buildTargetLayout(ctx, cfg, snap, loc, "")
+	}
 	snap, err := s.cachedSnapshot(ctx)
 	if err != nil {
 		return TargetLayout{}, err
 	}
-	foundLoc := false
-	for _, lv := range snap.Locations {
-		if sameTargetLocation(locationFromView(lv), loc) {
-			foundLoc = true
-			break
-		}
-	}
-	if !foundLoc {
+	if !slices.ContainsFunc(snap.Locations, func(lv LocationView) bool { return sameTargetLocation(locationFromView(lv), loc) }) {
 		if fresh, fErr := s.Snapshot(ctx, ListOptions{IncludeArchived: true}); fErr == nil {
 			snap = fresh
 		}
@@ -453,13 +560,12 @@ func (s *Service) TargetLayout(ctx context.Context, loc mux.Location) (TargetLay
 func (s *Service) buildTargetLayoutForTmux(ctx context.Context, cfg config.Config, snap Snapshot, loc mux.Location, target PaneStreamConfig, preferPaneID string) (TargetLayout, error) {
 	rawPanes, err := queryTmuxWindowPanes(ctx, target.TmuxBin, target.Socket, target.SessionID+":"+target.WindowID)
 	if err != nil {
-		s.invalidateTargetCache(target.Socket, target.SessionID, target.WindowID)
 		return TargetLayout{}, err
 	}
-	return s.finishTmuxTargetLayout(cfg, snap, loc, target, rawPanes, preferPaneID)
+	return s.finishTmuxTargetLayout(cfg, snap, loc, rawPanes, preferPaneID)
 }
 
-func (s *Service) finishTmuxTargetLayout(cfg config.Config, snap Snapshot, loc mux.Location, target PaneStreamConfig, rawPanes []rawTmuxPane, preferPaneID string) (TargetLayout, error) {
+func (s *Service) finishTmuxTargetLayout(cfg config.Config, snap Snapshot, loc mux.Location, rawPanes []rawTmuxPane, preferPaneID string) (TargetLayout, error) {
 	normLoc := loc
 	for _, lv := range snap.Locations {
 		cand := locationFromView(lv)
@@ -469,15 +575,38 @@ func (s *Service) finishTmuxTargetLayout(cfg config.Config, snap Snapshot, loc m
 		}
 	}
 	siblings := collectTargetSiblings(snap.Locations, normLoc)
-	label := normLoc.DisplayPath()
-	if label == "" {
-		label = cmp.Or(normLoc.Window, normLoc.WindowID, "target")
-	}
+	label := cmp.Or(normLoc.DisplayPath(), normLoc.Window, normLoc.WindowID, "location")
 	if len(rawPanes) == 0 {
-		s.invalidateTargetCache(target.Socket, target.SessionID, target.WindowID)
-		return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
+		return TargetLayout{}, fmt.Errorf("%w: Location %q is closed", ErrNotFound, label)
 	}
-	return assembleTmuxTargetLayout(cfg, snap, normLoc, label, siblings, rawPanes, preferPaneID), nil
+	return assembleTmuxTargetLayout(cfg, snap.withTargetViewers(normLoc), normLoc, label, siblings, rawPanes, preferPaneID), nil
+}
+
+// A Session has one row in the index but can occupy multiple native panes.
+// Supply additional verified viewer placements only to the layout builder,
+// never to the Session list or to actions as separate identities.
+func (snap Snapshot) withTargetViewers(loc mux.Location) Snapshot {
+	sessions := snap.Sessions
+	snap.Sessions = slices.Clip(sessions)
+	for _, p := range snap.managedPanes {
+		if !sameTargetLocation(p.Location, loc) && !(isRexTarget(loc) && p.Location.ParentKey() == loc.ParentKey()) {
+			continue
+		}
+		for i := range sessions {
+			sv := &sessions[i]
+			if sv.Host != "" || sv.Key != p.SessionID || !sv.Managed || sv.State != state.Live {
+				continue
+			}
+			key := p.Location.Key()
+			if sv.PaneID != p.ID || sv.LocationKey != key {
+				tile := *sv
+				tile.LocationKey, tile.LocationPath, tile.PaneID = key, p.Location.DisplayPath(), p.ID
+				snap.Sessions = append(snap.Sessions, tile)
+			}
+			break
+		}
+	}
+	return snap
 }
 
 func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap Snapshot, loc mux.Location, preferPaneID string) (TargetLayout, error) {
@@ -496,31 +625,24 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		}
 	}
 
-	siblings := collectTargetSiblings(snap.Locations, normLoc)
-	label := normLoc.DisplayPath()
-	if label == "" {
-		label = cmp.Or(normLoc.Window, normLoc.WindowID, "target")
-	}
-
 	if !remote && isTmuxTargetLocation(normLoc) {
-		target, err := s.verifiedTmuxTarget(ctx, normLoc, preferPaneID, false)
+		target, err := s.verifiedTmuxTarget(ctx, normLoc, preferPaneID, tmuxLayout)
 		if err != nil {
 			return TargetLayout{}, err
 		}
-		rawPanes, err := queryTmuxWindowPanes(ctx, target.TmuxBin, target.Socket, target.SessionID+":"+target.WindowID)
-		if err != nil {
-			s.invalidateTargetCache(target.Socket, target.SessionID, target.WindowID)
-			return TargetLayout{}, err
-		}
-		if len(rawPanes) == 0 {
-			s.invalidateTargetCache(target.Socket, target.SessionID, target.WindowID)
-			return TargetLayout{}, fmt.Errorf("%w: target %q is closed", ErrNotFound, label)
-		}
-		return assembleTmuxTargetLayout(cfg, snap, normLoc, label, siblings, rawPanes, preferPaneID), nil
+		return s.buildTargetLayoutForTmux(ctx, cfg, snap, normLoc, target, preferPaneID)
 	}
+	if !remote {
+		snap = snap.withTargetViewers(normLoc)
+	}
+	if !remote && isRexTarget(normLoc) {
+		layout, _, err := readRexTarget(ctx, cfg, snap, normLoc, preferPaneID)
+		return layout, err
+	}
+	siblings := collectTargetSiblings(snap.Locations, normLoc)
+	label := cmp.Or(normLoc.DisplayPath(), normLoc.Window, normLoc.WindowID, "location")
 
-	// Non-tmux multiplexers do not expose real split-pane geometry. Never
-	// fabricate synthetic multi-pane tiles or claim live status unless observed.
+	// Other backends and peer reports do not expose split geometry.
 	locLive := false
 	for _, lv := range snap.Locations {
 		if sameTargetLocation(locationFromView(lv), normLoc) {
@@ -531,7 +653,8 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 	var chosen *SessionView
 	for i := range snap.Sessions {
 		sv := snap.Sessions[i]
-		if sv.LocationKey != normLoc.Key() || (remote && preferPaneID != "" && sv.Key != preferPaneID) {
+		inTarget := sv.LocationKey == normLoc.Key() || remote && sv.Managed && slices.Contains(sv.LocationKeys, normLoc.Key())
+		if !inTarget || remote && preferPaneID != "" && sv.Key != preferPaneID {
 			continue
 		}
 		pid := cmp.Or(stripCompositePrefix(sv.PaneID), sv.Key)
@@ -547,9 +670,12 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 			}
 		}
 	}
-	if backend == "tern" {
+	if backend == "tern" || remote && backend == "rex" {
 		if chosen == nil && locLive {
-			return TargetLayout{}, fmt.Errorf("%w: this Tern tab has no live AX Session; focus it in Tern from Locations", ErrInvalidInput)
+			if backend == "rex" {
+				return TargetLayout{}, fmt.Errorf("%w: this remote Rex window has no live AgentSwitch Session", ErrInvalidInput)
+			}
+			return TargetLayout{}, fmt.Errorf("%w: this Tern tab has no live AgentSwitch Session; focus it in Tern from Locations", ErrInvalidInput)
 		}
 		// The conversation switcher can open only tabs with a Session. Shell
 		// tabs remain focusable and valid launch destinations in Locations.
@@ -568,40 +694,19 @@ func (s *Service) buildTargetLayout(ctx context.Context, cfg config.Config, snap
 		siblings = open
 	}
 	if chosen == nil {
-		return TargetLayout{}, fmt.Errorf("%w: target %q is not live", ErrNotFound, label)
+		return TargetLayout{}, fmt.Errorf("%w: Location %q is not live", ErrNotFound, label)
 	}
 	pid := cmp.Or(stripCompositePrefix(chosen.PaneID), chosen.Key)
 	kind := "agent"
 	if chosen.NonAgent || chosen.Harness == "shell" {
 		kind = "shell"
 	}
-	return TargetLayout{
-		Location:     toTargetLocation(normLoc),
-		Label:        label,
-		Mux:          backend,
-		Relay:        remote && s.isRelayHost(cfg, chosen.Host),
-		Live:         locLive && chosen.State == "live",
-		Controllable: false,
-		WindowWidth:  100,
-		WindowHeight: 40,
-		ActivePaneID: pid,
-		Panes: []TargetPane{{
-			PaneID:    pid,
-			Left:      0,
-			Top:       0,
-			Width:     100,
-			Height:    40,
-			Active:    true,
-			Cmd:       cmp.Or(chosen.Cmd, chosen.Harness),
-			Cwd:       chosen.Dir,
-			Title:     cmp.Or(chosen.Name, chosen.Title, chosen.Cmd, chosen.Key),
-			Kind:      kind,
-			SessionID: chosen.Key,
-			Harness:   chosen.Harness,
-			Session:   chosen,
-		}},
-		Siblings: siblings,
-	}, nil
+	return singlePaneTargetLayout(
+		toTargetLocation(normLoc), label, backend, remote && s.isRelayHost(cfg, chosen.Host),
+		chosen.Managed && chosen.State == state.Live, locLive && chosen.State == "live", 100,
+		pid, kind, cmp.Or(chosen.Cmd, chosen.Harness), cmp.Or(chosen.Name, chosen.Title, chosen.Cmd, chosen.Key),
+		chosen, siblings,
+	), nil
 }
 
 func isTmuxTargetLocation(loc mux.Location) bool {
@@ -658,11 +763,7 @@ func isTmuxMissingTarget(stderr string) bool {
 func queryTmuxWindowPanes(ctx context.Context, tmuxBin, socket, windowID string) ([]rawTmuxPane, error) {
 	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, "-u", "list-panes", "-t", windowID, "-F", tmuxWindowPanesFormat)
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if isTmuxMissingTarget(msg) {
-			return nil, fmt.Errorf("%w: tmux list-panes %s (%s)", ErrNotFound, windowID, msg)
-		}
-		return nil, fmt.Errorf("tmux list-panes %s: %w (%s)", windowID, err, msg)
+		return nil, tmuxCommandErr("list-panes "+windowID, out, err)
 	}
 	return parseTmuxWindowPanes(string(out)), nil
 }
@@ -673,11 +774,7 @@ func runTmuxActionAndListPanes(ctx context.Context, tmuxBin, socket, windowTarge
 	args = append(args, ";", "list-panes", "-t", windowTarget, "-F", tmuxWindowPanesFormat)
 	out, err := tmuxQueryRunner(ctx, tmuxBin, socket, args...)
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if isTmuxMissingTarget(msg) {
-			return nil, fmt.Errorf("%w: tmux %s (%s)", ErrNotFound, actionArgs[0], msg)
-		}
-		return nil, fmt.Errorf("tmux %s: %w (%s)", actionArgs[0], err, msg)
+		return nil, tmuxCommandErr(actionArgs[0], out, err)
 	}
 	return parseTmuxWindowPanes(string(out)), nil
 }
@@ -759,7 +856,15 @@ func assembleTmuxTargetLayout(cfg config.Config, snap Snapshot, loc mux.Location
 	byPane := make(map[string]SessionView, len(snap.Sessions))
 	byID := make(map[string]SessionView, len(snap.Sessions))
 	for _, sv := range snap.Sessions {
-		if sv.NonAgent || sv.Host != "" || sv.LocationKey != "" && sv.LocationKey != loc.Key() {
+		if sv.NonAgent || sv.Host != "" {
+			continue
+		}
+		if sv.Managed {
+			// Even in a different Target, a stale tag cannot stand in for
+			// a verified physical viewer.
+			byID[sv.ID] = sv
+		}
+		if sv.LocationKey != "" && sv.LocationKey != loc.Key() {
 			continue
 		}
 		byID[sv.ID] = sv
@@ -797,6 +902,9 @@ func assembleTmuxTargetLayout(cfg config.Config, snap Snapshot, loc mux.Location
 			Kind:   "shell",
 		}
 
+		if rp.Tag != "" && byID[rp.Tag].Managed {
+			rp.Tag = ""
+		}
 		var sv SessionView
 		found := false
 		if s, ok := byPane[rp.PaneID]; ok {
@@ -883,6 +991,25 @@ func (s *Service) cachedSnapshot(ctx context.Context) (Snapshot, error) {
 	return s.Snapshot(ctx, ListOptions{IncludeArchived: true})
 }
 
+// TargetActionRequiredScopes is shared by HTTP, WebSocket and local dispatch.
+func TargetActionRequiredScopes(opts TargetActionOptions) ([]string, bool) {
+	switch opts.Action {
+	case "focus_pane", "resize_pane", "zoom_pane", "swap_pane", "next_layout", "next_target", "prev_target":
+		return []string{ScopeSessionInteract}, true
+	case "close_pane":
+		return []string{ScopeSessionInteract, ScopeSessionLifecycle}, true
+	case "split_h", "split_v", "new_target":
+		h := strings.TrimSpace(opts.Harness)
+		resume := opts.Action != "new_target" && opts.Location.ToMux() == (mux.Location{}) && opts.SessionID != ""
+		if resume || (h != "" && !strings.EqualFold(h, "shell")) {
+			return []string{ScopeSessionInteract, ScopeSessionLifecycle, ScopeLocationWrite}, true
+		}
+		return []string{ScopeSessionInteract, ScopeLocationWrite}, true
+	default:
+		return nil, false
+	}
+}
+
 // TargetAction applies a universal multiplexer action (split, focus, resize,
 // zoom, close, swap, layout cycle, new/next/prev target) directly on the
 // underlying Layer 2 multiplexer and returns the refreshed TargetLayout.
@@ -890,9 +1017,23 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 	if err := ctx.Err(); err != nil {
 		return TargetLayout{}, err
 	}
+	if caps, ok := CapabilitiesFromContext(ctx); ok {
+		scopes, valid := TargetActionRequiredScopes(opts)
+		if !valid {
+			return TargetLayout{}, fmt.Errorf("%w: unknown Location action", ErrInvalidInput)
+		}
+		for _, scope := range scopes {
+			if !caps.Has(scope) {
+				return TargetLayout{}, fmt.Errorf("%w: Location action %q requires %s scope", ErrForbidden, opts.Action, scope)
+			}
+		}
+	}
 	if opts.SessionID != "" {
 		if err := localKey(opts.SessionID); err != nil {
 			return TargetLayout{}, err
+		}
+		if _, managed := broker.Lookup(opts.SessionID); managed {
+			return TargetLayout{}, managedFocusError(opts.SessionID)
 		}
 	}
 	cfg, m, err := s.configAndMux()
@@ -902,302 +1043,153 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 
 	loc := opts.Location.ToMux()
 	paneID := opts.PaneID
+	if isRexTarget(loc) || strings.HasPrefix(strings.TrimPrefix(paneID, "rex::"), "block:") {
+		return s.rexTargetAction(ctx, cfg, m, opts)
+	}
 
 	// If the user triggers a split on a dormant session, resume it into tmux
 	// first so the Target Location becomes real and live.
 	if loc == (mux.Location{}) && opts.SessionID != "" && (opts.Action == "split_h" || opts.Action == "split_v") {
-		if !slices.Contains(mux.ActiveMembers(m, cfg), "tmux") {
-			return TargetLayout{}, ErrNoMux
-		}
-		if err := s.Resume(ctx, ResumeOptions{ID: opts.SessionID, NoFocus: true, tmuxViewer: true}); err != nil {
-			return TargetLayout{}, err
-		}
-		sess, sessions, err := s.resolveLocalSession(cfg, opts.SessionID)
+		loc, paneID, err = s.resumeDormantTargetForSplit(ctx, cfg, m, opts.SessionID)
 		if err != nil {
 			return TargetLayout{}, err
 		}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), sess.ID)
-			if err != nil {
-				return TargetLayout{}, err
-			}
-			if p.Location.IsTarget() {
-				loc = p.Location
-				paneID = stripCompositePrefix(p.ID)
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return TargetLayout{}, ctx.Err()
-			case <-time.After(80 * time.Millisecond):
-			}
-		}
 	}
 
-	allowSocketCache := opts.Action == "resize_pane" || opts.Action == "focus_pane" || opts.Action == "zoom_pane" || opts.Action == "swap_pane" || opts.Action == "next_layout" || opts.Action == "next_target" || opts.Action == "prev_target"
-	target, err := s.verifiedTmuxTargetWithMux(ctx, m, loc, paneID, allowSocketCache)
+	access := tmuxWholeWindow
+	if opts.Action == "focus_pane" && opts.Direction == "" && paneID != "" {
+		access = tmuxExactPane
+	}
+	target, err := verifiedTmuxTargetWithMux(ctx, m, loc, paneID, access, false)
 	if err != nil {
 		return TargetLayout{}, err
 	}
-	tmuxBin, sock := target.TmuxBin, target.Socket
-	sid, wid := target.SessionID, target.WindowID
-	paneID = target.PaneID
-	targetPane := cmp.Or(paneID, wid)
-	preferPane := paneID
-	windowTarget := sid + ":" + wid
-	var batchedPanes []rawTmuxPane
-	var hasBatchedPanes bool
-	execGeometryAction := func(actionArgs []string, label string) error {
-		if canBatchTmuxQueries() {
-			raw, bErr := runTmuxActionAndListPanes(ctx, tmuxBin, sock, windowTarget, actionArgs)
-			if bErr != nil {
-				s.invalidateTargetCache(sock, sid, wid)
-				return bErr
-			}
-			batchedPanes = raw
-			hasBatchedPanes = true
-			return nil
-		}
-		if out, runErr := tmuxQueryRunner(ctx, tmuxBin, sock, actionArgs...); runErr != nil {
-			s.invalidateTargetCache(sock, sid, wid)
-			return fmt.Errorf("tmux %s: %w (%s)", label, runErr, strings.TrimSpace(string(out)))
-		}
-		return nil
-	}
 
-	var trackRoute bool
 	switch opts.Action {
 	case "split_h", "split_v":
-		flag := "-h"
-		if opts.Action == "split_v" {
-			flag = "-v"
-		}
-		args := []string{"split-window", flag, "-P", "-F", "#{pane_id}", "-t", targetPane}
-		dir := config.ExpandHome(strings.TrimSpace(opts.Dir))
-		if !config.DirExists(dir) {
-			dir = ""
-		}
-		cwd := cmp.Or(dir, "#{pane_current_path}")
-		newSessionTag := ""
-		if hName := strings.TrimSpace(opts.Harness); hName != "" && !strings.EqualFold(hName, "shell") {
-			h, ok := lookupHarness(cfg.Harnesses, hName)
-			if !ok {
-				return TargetLayout{}, fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
-			}
-			newSessionTag = uuid.NewString()
-			launchDir := cmp.Or(dir, ".")
-			launch, cmdErr := buildLaunchCommand(cfg, h, harness.LaunchPlanOptions{
-				Dir: launchDir, NewID: newSessionTag, Model: opts.Model, Yolo: opts.Yolo,
-			}, true)
-			if cmdErr != nil {
-				return TargetLayout{}, cmdErr
-			}
-			if err := adopt.RecordLaunchHandle(newSessionTag, h); err != nil {
-				return TargetLayout{}, err
-			}
-			trackRoute = launch.trackRoute
-			if launch.dir != launchDir {
-				cwd = launch.dir
-			}
-			args = append(args, "-c", cwd, launch.command)
-		} else {
-			args = append(args, "-c", cwd)
-		}
-		out, runErr := tmuxQueryRunner(ctx, tmuxBin, sock, args...)
-		if runErr != nil {
-			s.invalidateTargetCache(sock, sid, wid)
-			return TargetLayout{}, fmt.Errorf("tmux split-window: %w (%s)", runErr, strings.TrimSpace(string(out)))
-		}
-		s.invalidateTargetCache(sock, sid, wid)
-		createdPane := strings.TrimSpace(string(out))
-		if createdPane != "" {
-			preferPane = createdPane
-			if newSessionTag != "" {
-				_, _ = tmuxQueryRunner(ctx, tmuxBin, sock, "set-option", "-p", "-t", createdPane, "@ax_session", newSessionTag)
-			}
-		}
-		if trackRoute {
-			if _, err := waitForRoutedLaunch(ctx, m, newSessionTag, createdPane); err != nil {
-				return TargetLayout{}, err
-			}
-		}
-
-	case "focus_pane":
-		var args []string
-		switch strings.ToLower(strings.TrimSpace(opts.Direction)) {
-		case "left":
-			args = []string{"select-pane", "-t", targetPane, "-L"}
-		case "right":
-			args = []string{"select-pane", "-t", targetPane, "-R"}
-		case "up":
-			args = []string{"select-pane", "-t", targetPane, "-U"}
-		case "down":
-			args = []string{"select-pane", "-t", targetPane, "-D"}
-		default:
-			if paneID == "" {
-				return TargetLayout{}, fmt.Errorf("%w: pane_id or direction is required", ErrInvalidInput)
-			}
-			args = []string{"select-pane", "-t", paneID}
-		}
-		if runErr := execGeometryAction(args, "select-pane"); runErr != nil {
-			return TargetLayout{}, runErr
-		}
-		if opts.Direction != "" {
-			preferPane = ""
-		}
-
-	case "resize_pane":
-		dirFlag := ""
-		switch strings.ToLower(strings.TrimSpace(opts.Direction)) {
-		case "left":
-			dirFlag = "-L"
-		case "right":
-			dirFlag = "-R"
-		case "up":
-			dirFlag = "-U"
-		case "down":
-			dirFlag = "-D"
-		default:
-			return TargetLayout{}, fmt.Errorf("%w: resize direction must be left, right, up, or down", ErrInvalidInput)
-		}
-		amt := opts.Amount
-		if amt <= 0 {
-			amt = 4
-		}
-		if amt > 50 {
-			amt = 50
-		}
-		if runErr := execGeometryAction([]string{"resize-pane", "-t", targetPane, dirFlag, strconv.Itoa(amt)}, "resize-pane"); runErr != nil {
-			return TargetLayout{}, runErr
-		}
-
-	case "zoom_pane":
-		if runErr := execGeometryAction([]string{"resize-pane", "-Z", "-t", targetPane}, "zoom"); runErr != nil {
-			return TargetLayout{}, runErr
-		}
-
-	case "swap_pane":
-		flag := "-D"
-		if strings.ToLower(strings.TrimSpace(opts.Direction)) == "up" {
-			flag = "-U"
-		}
-		if runErr := execGeometryAction([]string{"swap-pane", "-t", targetPane, flag}, "swap-pane"); runErr != nil {
-			return TargetLayout{}, runErr
-		}
-		preferPane = ""
-
-	case "next_layout":
-		if runErr := execGeometryAction([]string{"next-layout", "-t", wid}, "next-layout"); runErr != nil {
-			return TargetLayout{}, runErr
-		}
-		preferPane = ""
-
+		return s.execTmuxSplitAction(ctx, cfg, m, loc, target, opts)
+	case "focus_pane", "resize_pane", "zoom_pane", "swap_pane", "next_layout":
+		return s.execTmuxGeometryAction(ctx, cfg, loc, target, opts)
 	case "close_pane":
-		if paneID == "" {
-			return TargetLayout{}, fmt.Errorf("%w: pane_id is required to close a pane", ErrInvalidInput)
-		}
-		if out, runErr := tmuxQueryRunner(ctx, tmuxBin, sock, "kill-pane", "-t", paneID); runErr != nil {
-			s.invalidateTargetCache(sock, sid, wid)
-			return TargetLayout{}, fmt.Errorf("tmux kill-pane: %w (%s)", runErr, strings.TrimSpace(string(out)))
-		}
-		s.invalidateTargetCache(sock, sid, wid)
-		s.NotifyRefresh()
-		snap, sErr := s.cachedSnapshot(ctx)
-		if sErr != nil {
-			return TargetLayout{}, sErr
-		}
-		layout, err := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
+		return s.execTmuxClosePane(ctx, cfg, loc, target)
+	case "new_target":
+		return s.execTmuxNewTarget(ctx, cfg, loc, target, opts)
+	case "next_target", "prev_target":
+		return s.execTmuxCycleTarget(ctx, cfg, loc, target, opts.Action == "prev_target")
+	default:
+		return TargetLayout{}, fmt.Errorf("%w: unknown Location action %q", ErrInvalidInput, opts.Action)
+	}
+}
+
+func (s *Service) resumeDormantTargetForSplit(ctx context.Context, cfg config.Config, m mux.Multiplexer, sessionID string) (mux.Location, string, error) {
+	if !slices.Contains(mux.ActiveMembers(m, cfg), "tmux") {
+		return mux.Location{}, "", ErrNoMux
+	}
+	snap, err := s.Snapshot(ctx, ListOptions{IncludeArchived: true})
+	if err != nil {
+		return mux.Location{}, "", err
+	}
+	if slices.ContainsFunc(snap.Sessions, func(sv SessionView) bool {
+		return sv.Key == sessionID && (sv.Managed || sv.ManagedRunID != "")
+	}) {
+		return mux.Location{}, "", managedFocusError(sessionID)
+	}
+	if rexSessionOwner(snap, sessionID) {
+		return mux.Location{}, "", fmt.Errorf("%w: select a live Rex Location before splitting", ErrInvalidInput)
+	}
+	if err := s.Resume(ctx, ResumeOptions{ID: sessionID, NoFocus: true, tmuxViewer: true}); err != nil {
+		return mux.Location{}, "", err
+	}
+	sess, sessions, err := s.resolveLocalSession(cfg, sessionID)
+	if err != nil {
+		return mux.Location{}, "", err
+	}
+	var loc mux.Location
+	var paneID string
+	timedOut, err := pollUntil(ctx, 3*time.Second, 80*time.Millisecond, func(context.Context) (bool, error) {
+		p, err := discoverSessionPane(m, sessions, cfg.HarnessNames(), sess.ID)
 		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return TargetLayout{Location: toTargetLocation(loc), Mux: "tmux", Closed: true}, nil
-			}
+			return false, err
+		}
+		if p.Location.IsTarget() {
+			loc, paneID = p.Location, stripCompositePrefix(p.ID)
+			return true, nil
+		}
+		return false, nil
+	})
+	if timedOut {
+		if ctx.Err() != nil {
+			return mux.Location{}, "", ctx.Err()
+		}
+		return mux.Location{}, "", nil
+	}
+	return loc, paneID, err
+}
+
+func (s *Service) execTmuxSplitAction(ctx context.Context, cfg config.Config, m mux.Multiplexer, loc mux.Location, target PaneStreamConfig, opts TargetActionOptions) (TargetLayout, error) {
+	flag := "-h"
+	if opts.Action == "split_v" {
+		flag = "-v"
+	}
+	targetPane := cmp.Or(target.PaneID, target.WindowID)
+	args := []string{"split-window", flag, "-P", "-F", "#{pane_id}", "-t", targetPane}
+	dir := config.ExpandHome(strings.TrimSpace(opts.Dir))
+	if !config.DirExists(dir) {
+		dir = ""
+	}
+	cwd := cmp.Or(dir, "#{pane_current_path}")
+	newSessionTag := ""
+	launchKey := ""
+	var trackRoute bool
+	if hName := strings.TrimSpace(opts.Harness); hName != "" && !strings.EqualFold(hName, "shell") {
+		h, ok := lookupHarness(cfg.Harnesses, hName)
+		if !ok {
+			return TargetLayout{}, fmt.Errorf("%w: unknown harness %q", ErrInvalidInput, hName)
+		}
+		newSessionTag = uuid.NewString()
+		launchDir := cmp.Or(dir, ".")
+		launch, cmdErr := buildLaunchCommand(ctx, cfg, h, harness.LaunchPlanOptions{
+			Dir: launchDir, NewID: newSessionTag, Model: opts.Model, Yolo: opts.Yolo,
+		}, true)
+		if cmdErr != nil {
+			return TargetLayout{}, cmdErr
+		}
+		if err := adopt.RecordLaunchHandle(newSessionTag, h); err != nil {
 			return TargetLayout{}, err
 		}
-		return layout, nil
-
-	case "new_target":
-		args := []string{"new-window", "-d", "-P", "-F", "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}", "-t", sid}
-		if dir := config.ExpandHome(strings.TrimSpace(opts.Dir)); dir != "" && config.DirExists(dir) {
-			args = append(args, "-c", dir)
+		trackRoute = launch.trackRoute
+		launchKey = launch.key
+		if launch.dir != launchDir {
+			cwd = launch.dir
 		}
-		out, runErr := tmuxQueryRunner(ctx, tmuxBin, sock, args...)
-		if runErr != nil {
-			s.invalidateTargetCache(sock, sid, wid)
-			return TargetLayout{}, fmt.Errorf("tmux new-window: %w (%s)", runErr, strings.TrimSpace(string(out)))
-		}
-		s.invalidateTargetCache(sock, sid, wid)
-		parts := strings.SplitN(strings.TrimSpace(string(out)), "\t", 5)
-		if len(parts) < 4 {
-			return TargetLayout{}, fmt.Errorf("unexpected tmux new-window output: %q", string(out))
-		}
-		newLoc := mux.Location{
-			Instance:  loc.Instance,
-			SessionID: parts[0],
-			Session:   parts[1],
-			WindowID:  parts[2],
-			Window:    parts[3],
-		}
-		if len(parts) == 5 {
-			preferPane = parts[4]
-		}
-		loc = newLoc
-		target.SessionID = newLoc.SessionID
-		target.WindowID = newLoc.WindowID
-		target.PaneID = preferPane
-
-	case "next_target", "prev_target":
-		snap, sErr := s.cachedSnapshot(ctx)
-		if sErr != nil {
-			return TargetLayout{}, sErr
-		}
-		sibs := queryLiveTmuxSiblings(ctx, tmuxBin, sock, loc, snap.Locations)
-		if len(sibs) == 0 {
-			sibs = collectTargetSiblings(snap.Locations, loc)
-		}
-		if len(sibs) <= 1 {
-			layout, lErr := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
-			if lErr == nil && len(sibs) > 0 {
-				layout.Siblings = sibs
-			}
-			return layout, lErr
-		}
-		curIdx := 0
-		for i, sb := range sibs {
-			if sb.Active {
-				curIdx = i
-				break
-			}
-		}
-		delta := 1
-		if opts.Action == "prev_target" {
-			delta = -1
-		}
-		nextIdx := (curIdx + delta + len(sibs)) % len(sibs)
-		next := sibs[nextIdx]
-		nextLoc := next.Location.ToMux()
-		nextTarget := target
-		nextTarget.SessionID = nextLoc.SessionID
-		nextTarget.WindowID = nextLoc.WindowID
-		nextTarget.PaneID = ""
-		layout, lErr := s.buildTargetLayoutForTmux(ctx, cfg, snap, nextLoc, nextTarget, "")
-		if lErr == nil {
-			for i := range sibs {
-				sibs[i].Active = i == nextIdx
-			}
-			layout.Siblings = sibs
-		}
-		return layout, lErr
-
-	default:
-		return TargetLayout{}, fmt.Errorf("%w: unknown target action %q", ErrInvalidInput, opts.Action)
+		args = append(args, "-c", cwd, launch.command)
+	} else {
+		args = append(args, "-c", cwd)
 	}
 
-	geometryOnly := opts.Action == "resize_pane" || opts.Action == "focus_pane" || opts.Action == "zoom_pane" || opts.Action == "swap_pane" || opts.Action == "next_layout"
-	if !geometryOnly {
-		s.NotifyRefresh()
+	out, runErr := tmuxQueryRunner(ctx, target.TmuxBin, target.Socket, args...)
+	if runErr != nil {
+		return TargetLayout{}, fmt.Errorf("tmux split-window: %w (%s)", runErr, strings.TrimSpace(string(out)))
 	}
-	var snap Snapshot
+
+	preferPane := target.PaneID
+	createdPane := strings.TrimSpace(string(out))
+	if createdPane != "" {
+		preferPane = createdPane
+		if newSessionTag != "" {
+			_, _ = tmuxQueryRunner(ctx, target.TmuxBin, target.Socket, "set-option", "-p", "-t", createdPane, "@ax_session", newSessionTag)
+		}
+	}
+	if trackRoute {
+		if _, _, err := waitForRoutedLaunchOwner(ctx, m, newSessionTag, createdPane, launchKey, false); err != nil {
+			return TargetLayout{}, err
+		}
+	}
+	s.NotifyRefresh()
+	var (
+		snap Snapshot
+		err  error
+	)
 	if trackRoute {
 		// The cached layout can still contain the transient native pane.
 		snap, err = s.Snapshot(ctx, ListOptions{IncludeArchived: true})
@@ -1207,16 +1199,179 @@ func (s *Service) TargetAction(ctx context.Context, opts TargetActionOptions) (T
 	if err != nil {
 		return TargetLayout{}, err
 	}
-	if hasBatchedPanes {
-		return s.finishTmuxTargetLayout(cfg, snap, loc, target, batchedPanes, preferPane)
+	return s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, preferPane)
+}
+
+func buildTmuxGeometryAction(opts TargetActionOptions, target PaneStreamConfig) (args []string, label string, preferPane string, err error) {
+	paneID := target.PaneID
+	targetPane := cmp.Or(paneID, target.WindowID)
+	preferPane = paneID
+
+	switch opts.Action {
+	case "focus_pane":
+		if dirFlag, ok := tmuxDirectionFlag(opts.Direction); ok {
+			return []string{"select-pane", "-t", targetPane, dirFlag}, "select-pane", "", nil
+		}
+		if paneID == "" {
+			return nil, "", "", fmt.Errorf("%w: pane_id or direction is required", ErrInvalidInput)
+		}
+		if opts.Direction != "" {
+			preferPane = ""
+		}
+		return []string{"select-pane", "-t", paneID}, "select-pane", preferPane, nil
+
+	case "resize_pane":
+		dirFlag, ok := tmuxDirectionFlag(opts.Direction)
+		if !ok {
+			return nil, "", "", fmt.Errorf("%w: resize direction must be left, right, up, or down", ErrInvalidInput)
+		}
+		return []string{"resize-pane", "-t", targetPane, dirFlag, strconv.Itoa(clampResizeAmount(opts.Amount))}, "resize-pane", preferPane, nil
+
+	case "zoom_pane":
+		return []string{"resize-pane", "-Z", "-t", targetPane}, "zoom", preferPane, nil
+
+	case "swap_pane":
+		flag := "-D"
+		if strings.ToLower(strings.TrimSpace(opts.Direction)) == "up" {
+			flag = "-U"
+		}
+		return []string{"swap-pane", "-t", targetPane, flag}, "swap-pane", "", nil
+
+	case "next_layout":
+		return []string{"next-layout", "-t", target.WindowID}, "next-layout", "", nil
+
+	default:
+		return nil, "", "", fmt.Errorf("%w: unknown Location action %q", ErrInvalidInput, opts.Action)
 	}
-	layout, err := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, preferPane)
-	if err == nil && opts.Action == "new_target" {
-		if liveSibs := queryLiveTmuxSiblings(ctx, tmuxBin, sock, loc, snap.Locations); len(liveSibs) > 0 {
+}
+
+func (s *Service) execTmuxGeometryAction(ctx context.Context, cfg config.Config, loc mux.Location, target PaneStreamConfig, opts TargetActionOptions) (TargetLayout, error) {
+	actionArgs, label, preferPane, err := buildTmuxGeometryAction(opts, target)
+	if err != nil {
+		return TargetLayout{}, err
+	}
+	windowTarget := target.SessionID + ":" + target.WindowID
+	var (
+		batchedPanes    []rawTmuxPane
+		hasBatchedPanes bool
+	)
+	if canBatchTmuxQueries() {
+		raw, bErr := runTmuxActionAndListPanes(ctx, target.TmuxBin, target.Socket, windowTarget, actionArgs)
+		if bErr != nil {
+			return TargetLayout{}, bErr
+		}
+		batchedPanes = raw
+		hasBatchedPanes = true
+	} else if out, runErr := tmuxQueryRunner(ctx, target.TmuxBin, target.Socket, actionArgs...); runErr != nil {
+		return TargetLayout{}, fmt.Errorf("tmux %s: %w (%s)", label, runErr, strings.TrimSpace(string(out)))
+	}
+
+	snap, err := s.cachedSnapshot(ctx)
+	if err != nil {
+		return TargetLayout{}, err
+	}
+	if hasBatchedPanes {
+		return s.finishTmuxTargetLayout(cfg, snap, loc, batchedPanes, preferPane)
+	}
+	return s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, preferPane)
+}
+
+func (s *Service) execTmuxClosePane(ctx context.Context, cfg config.Config, loc mux.Location, target PaneStreamConfig) (TargetLayout, error) {
+	if target.PaneID == "" {
+		return TargetLayout{}, fmt.Errorf("%w: pane_id is required to close a pane", ErrInvalidInput)
+	}
+	if out, runErr := tmuxQueryRunner(ctx, target.TmuxBin, target.Socket, "kill-pane", "-t", target.PaneID); runErr != nil {
+		return TargetLayout{}, fmt.Errorf("tmux kill-pane: %w (%s)", runErr, strings.TrimSpace(string(out)))
+	}
+	s.NotifyRefresh()
+	snap, err := s.cachedSnapshot(ctx)
+	if err != nil {
+		return TargetLayout{}, err
+	}
+	layout, err := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return TargetLayout{Location: toTargetLocation(loc), Mux: "tmux", Closed: true}, nil
+		}
+		return TargetLayout{}, err
+	}
+	return layout, nil
+}
+
+func (s *Service) execTmuxNewTarget(ctx context.Context, cfg config.Config, loc mux.Location, target PaneStreamConfig, opts TargetActionOptions) (TargetLayout, error) {
+	args := []string{"new-window", "-d", "-P", "-F", "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}", "-t", target.SessionID}
+	if dir := config.ExpandHome(strings.TrimSpace(opts.Dir)); dir != "" && config.DirExists(dir) {
+		args = append(args, "-c", dir)
+	}
+	out, runErr := tmuxQueryRunner(ctx, target.TmuxBin, target.Socket, args...)
+	if runErr != nil {
+		return TargetLayout{}, fmt.Errorf("tmux new-window: %w (%s)", runErr, strings.TrimSpace(string(out)))
+	}
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "\t", 5)
+	if len(parts) < 4 {
+		return TargetLayout{}, fmt.Errorf("unexpected tmux new-window output: %q", string(out))
+	}
+	newLoc := mux.Location{
+		Instance:  loc.Instance,
+		SessionID: parts[0],
+		Session:   parts[1],
+		WindowID:  parts[2],
+		Window:    parts[3],
+	}
+	preferPane := target.PaneID
+	if len(parts) == 5 {
+		preferPane = parts[4]
+	}
+	newTarget := target
+	newTarget.SessionID = newLoc.SessionID
+	newTarget.WindowID = newLoc.WindowID
+	newTarget.PaneID = preferPane
+
+	s.NotifyRefresh()
+	snap, err := s.cachedSnapshot(ctx)
+	if err != nil {
+		return TargetLayout{}, err
+	}
+	layout, err := s.buildTargetLayoutForTmux(ctx, cfg, snap, newLoc, newTarget, preferPane)
+	if err == nil {
+		if liveSibs := queryLiveTmuxSiblings(ctx, target.TmuxBin, target.Socket, newLoc, snap.Locations); len(liveSibs) > 0 {
 			layout.Siblings = liveSibs
 		}
 	}
 	return layout, err
+}
+
+func (s *Service) execTmuxCycleTarget(ctx context.Context, cfg config.Config, loc mux.Location, target PaneStreamConfig, prev bool) (TargetLayout, error) {
+	snap, err := s.cachedSnapshot(ctx)
+	if err != nil {
+		return TargetLayout{}, err
+	}
+	sibs := queryLiveTmuxSiblings(ctx, target.TmuxBin, target.Socket, loc, snap.Locations)
+	if len(sibs) == 0 {
+		sibs = collectTargetSiblings(snap.Locations, loc)
+	}
+	if len(sibs) <= 1 {
+		layout, lErr := s.buildTargetLayoutForTmux(ctx, cfg, snap, loc, target, "")
+		if lErr == nil && len(sibs) > 0 {
+			layout.Siblings = sibs
+		}
+		return layout, lErr
+	}
+	curIdx := max(0, slices.IndexFunc(sibs, func(sb TargetSibling) bool { return sb.Active }))
+	nextIdx := cycleIndex(curIdx, len(sibs), prev)
+	nextLoc := sibs[nextIdx].Location.ToMux()
+	nextTarget := target
+	nextTarget.SessionID = nextLoc.SessionID
+	nextTarget.WindowID = nextLoc.WindowID
+	nextTarget.PaneID = ""
+	layout, lErr := s.buildTargetLayoutForTmux(ctx, cfg, snap, nextLoc, nextTarget, "")
+	if lErr == nil {
+		for i := range sibs {
+			sibs[i].Active = i == nextIdx
+		}
+		layout.Siblings = sibs
+	}
+	return layout, lErr
 }
 
 func atoiSafe(s string) int {
@@ -1225,9 +1380,6 @@ func atoiSafe(s string) int {
 }
 
 func isShellCmd(cmd string) bool {
-	switch strings.ToLower(strings.TrimSpace(filepath.Base(cmd))) {
-	case "", "sh", "bash", "zsh", "fish", "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe", "nu", "xonsh":
-		return true
-	}
-	return false
+	cmd = strings.TrimSpace(cmd)
+	return cmd == "" || mux.IsInteractiveShell(filepath.Base(cmd))
 }

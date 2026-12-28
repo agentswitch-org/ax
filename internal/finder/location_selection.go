@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 )
 
 func (l *locationSidebar) hasSelection() bool {
@@ -20,6 +21,8 @@ func (l *locationSidebar) clearSelection() {
 // are never themselves marked or expanded into child Targets.
 func (r locationRow) anchorKey() string {
 	switch {
+	case r.filterKey != "":
+		return r.filterKey
 	case r.sectionHeader != "":
 		return r.groupKey
 	case r.liveOnly:
@@ -81,117 +84,138 @@ func (l *locationSidebar) canForgetUnused() bool {
 	return l.scope != "" && !l.remoteHost() && !l.hideClosed && !l.unavailable && l.query == "" && l.selected == (locationRow{}) && !l.hasSelection()
 }
 
-// A nil selection means the explicit All Locations cleanup. Use the full
-// history, not the filtered Session list or just the most recent memberships.
-func (l *locationSidebar) forgetKeys(records map[string]mux.LocationRecord, marked map[string]bool) map[string]bool {
-	remove := map[string]bool{}
-	keepParents := map[string]bool{}
-	for key, r := range records {
-		if r.SessionID == "" {
-			continue
-		}
-		_, live := l.live[key]
-		parent := r.Location
-		parent.WindowID = ""
-		if marked != nil {
-			// As with single-row forget, a closed parent includes its Targets.
-			if marked[key] || marked[parent.Key()] {
-				if live {
-					return nil
-				}
-				remove[key] = true
-			}
-		} else if live || len(r.Agents) != 0 || len(r.Latest) != 0 {
-			keepParents[parent.Key()] = true
-		} else {
-			remove[key] = true
-		}
-	}
-	for key := range keepParents {
-		delete(remove, key)
-	}
-	return remove
+// Dismissals are local to this picker. Keep the inventory intact for owner
+// checks, including when a peer or unavailable mux can only be hidden.
+type dismissedLocation struct {
+	scope, host, key string
 }
 
-func (p *picker) forgetLocations() {
+func (l *locationSidebar) selectedLocations() []locationRow {
+	if !l.hasSelection() {
+		if len(l.visible) == 0 || l.selected.SessionID == "" {
+			return nil
+		}
+		return []locationRow{l.selected}
+	}
+	marked := l.selection()
+	found := 0
+	var rows []locationRow
+	for _, r := range l.rows {
+		if r.SessionID == "" || !marked[r.Key()] {
+			continue
+		}
+		found++
+		parent := r.Location
+		parent.WindowID = ""
+		if r.IsTarget() && marked[parent.Key()] {
+			continue // closing the parent already closes this Target
+		}
+		rows = append(rows, r)
+	}
+	if found != len(marked) {
+		return nil
+	}
+	return rows
+}
+
+func (p *picker) removeLocations(hideOnly bool) {
 	l := &p.locations
-	if l.unavailable || l.scope == "" || l.hideClosed {
-		p.notice = "Show closed Locations with a working mux connection to forget them"
+	rows := l.selectedLocations()
+	cleanup := !hideOnly && l.canForgetUnused()
+	if len(rows) == 0 && !cleanup {
+		if l.hasSelection() {
+			p.notice = "Locations changed; clear the selection and try again"
+		}
 		return
 	}
-	var marked map[string]bool
-	includesParent := false
-	if l.hasSelection() {
-		marked = l.selection()
-		found := 0
-		for _, r := range l.visible {
-			if marked[r.Key()] {
-				if r.remote() || !r.closed {
-					p.notice = "Selection includes a live Location; nothing forgotten"
-					return
-				}
-				includesParent = includesParent || !r.IsTarget()
-				found++
+	var local []mux.Location
+	var hidden []dismissedLocation
+	for _, r := range rows {
+		if !r.remote() {
+			local = append(local, r.Location)
+			continue
+		}
+		for k, rec := range l.remoteRecords {
+			if r.host == rec.Host && r.includes(rec.Location) {
+				hidden = append(hidden, dismissedLocation{l.scope, rec.Host, k})
 			}
 		}
-		if found == 0 || found != len(marked) {
-			p.notice = "Locations changed; clear the selection and try again"
-			return
+	}
+	plan := service.PlanLocationRemoval(p.Inventory, l.records, local, cleanup)
+	n := 0
+	for key := range plan.Keys() {
+		hidden = append(hidden, dismissedLocation{l.scope, "", key})
+		n++
+	}
+	if cleanup && n == 0 {
+		p.notice = "No unused closed Locations for this Client"
+		return
+	}
+	hideOnly = hideOnly || l.unavailable || !cleanup && len(local) == 0
+	live := plan.LiveCount()
+	var msg string
+	switch {
+	case cleanup:
+		msg = fmt.Sprintf("Forget %d unused closed Location%s for this Client?", n, plural(n))
+	case hideOnly:
+		msg = "Hide selected Locations in this picker? Terminals stay open."
+	case live != 0:
+		msg = fmt.Sprintf("Close %d live Location%s including terminals and forget selected history?", live, plural(live))
+		if len(rows) == 1 {
+			msg = "Close " + rows[0].path() + " and its terminals?"
+			if !rows[0].IsTarget() {
+				msg = "Close all terminals and forget history under " + rows[0].path() + "?"
+			}
 		}
-	} else if !l.canForgetUnused() {
-		return
-	}
-
-	scope, before := l.scope, l.records
-	remove := l.forgetKeys(before, marked)
-	n := len(remove)
-	if n == 0 {
-		p.notice = "No unused closed Locations in this mux"
-		return
-	}
-	msg := fmt.Sprintf("Forget %d closed Location%s from history?", n, plural(n))
-	if marked == nil {
-		msg = fmt.Sprintf("Forget %d unused closed Location%s in this mux?", n, plural(n))
-	} else if includesParent {
-		msg = fmt.Sprintf("Forget %d closed Location%s (including child Targets)?", n, plural(n))
+	case len(rows) == 1 && !l.hasSelection():
+		msg = "Forget " + rows[0].path() + " from location history?"
+	default:
+		msg = fmt.Sprintf("Forget %d closed Location%s from history?", n, plural(n))
 	}
 	if !p.askConfirm(msg) {
 		return
 	}
-	// The confirmation can stay open while Targets reopen or another AX
-	// records a Session. Recheck the exact set under the history write lock.
-	if !p.refreshLocations() || l.scope != scope {
-		p.notice = "Could not verify Locations; nothing forgotten"
-		return
-	}
-	applied := false
-	records, err := mux.EditLocationHistory(scope, func(records map[string]mux.LocationRecord) bool {
-		if !maps.Equal(remove, l.forgetKeys(records, marked)) {
-			return false
-		}
-		for key := range remove {
-			old, current := before[key], records[key]
-			if old.Location != current.Location || !slices.Equal(old.Agents, current.Agents) || !slices.Equal(old.Latest, current.Latest) {
-				return false
+
+	// Paint before any mux calls or history locks. Reject an older in-flight
+	// refresh even if it finishes while the confirmation is open.
+	index := l.index()
+	if l.visualKey != "" {
+		for i, row := range l.visible[:index] {
+			if row.anchorKey() == l.visualKey {
+				index = i
+				break
 			}
 		}
-		for key := range remove {
-			delete(records, key)
-		}
-		applied = true
-		return true
-	})
-	if err != nil {
-		p.reportError("Forget Locations: ", err)
-		return
 	}
-	if !applied {
-		p.notice = "Locations changed; nothing forgotten. Review and try again"
-		return
-	}
+	p.notice = ""
+	l.revision++
 	l.clearSelection()
-	l.records = records
+	if l.dismissed == nil {
+		l.dismissed = make(map[dismissedLocation]bool)
+	}
+	for _, key := range hidden {
+		l.dismissed[key] = true
+	}
 	l.rebuild()
-	p.chooseLocation(l.selected)
-	p.notice = fmt.Sprintf("Forgot %d closed Location%s", n, plural(n))
+	if len(l.visible) > 0 {
+		p.chooseLocation(l.visible[min(index, len(l.visible)-1)])
+	} else {
+		p.chooseLocation(locationRow{})
+	}
+	p.paintRemoval()
+	if hideOnly {
+		p.notice = "Hidden in this picker; Ctrl-R restores"
+		return
+	}
+	records, err := plan.Apply(p.Config, p.mx)
+	if err != nil {
+		p.reportError("Hidden here; nothing forgotten: ", err)
+	} else {
+		l.records = records
+		l.rebuild()
+		p.recompute()
+	}
+	if live != 0 {
+		p.kickReindex()
+	}
 }

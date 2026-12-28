@@ -78,11 +78,19 @@ type windowsSideBackup struct {
 	ReplacedBy string `json:"replaced_by"`
 }
 
+func defaultReplaceOptions() replacePlatformOptions {
+	return replacePlatformOptions{
+		stagePattern: ".ax-stage-*.exe",
+		chmodStage:   false,
+		swap:         swapExecutableRenameAside,
+	}
+}
+
 func applyPlatform(ctx context.Context, path string, current func() Info, verify func(context.Context, string, string) error, req transfer, data []byte) (string, error) {
 	if versionsRoot, ok := windowsVersionsRoot(path, os.Getenv("LOCALAPPDATA")); ok {
 		return replaceWindowsSideBySide(ctx, path, versionsRoot, current, verify, req, data)
 	}
-	return replaceWindowsInPlace(ctx, path, current, verify, req, data)
+	return replace(ctx, path, current, verify, req, data)
 }
 
 func replaceWindowsSideBySide(ctx context.Context, path, versionsRoot string, current func() Info, verify func(context.Context, string, string) error, req transfer, data []byte) (string, error) {
@@ -101,7 +109,8 @@ func replaceWindowsSideBySide(ctx context.Context, path, versionsRoot string, cu
 	if err := axdir.Lock(lock, false); err != nil {
 		return "", fmt.Errorf("cannot lock installation: %w", err)
 	}
-	if req.From != current() {
+	orig, err := os.Lstat(path)
+	if err != nil || !orig.Mode().IsRegular() || orig.Size() > maxBinary || req.From != current() {
 		return "", errors.New("installation changed before update")
 	}
 	backupMetaPath := filepath.Join(axRoot, "update-previous.json")
@@ -121,6 +130,12 @@ func replaceWindowsSideBySide(ctx context.Context, path, versionsRoot string, cu
 			return "", err
 		}
 		if err := axdir.WriteJSON(holdPathFor(path), req.From.Version); err != nil {
+			return "", err
+		}
+		if !sameExecutableFile(path, orig) {
+			return "", errors.New("executable changed during update")
+		}
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		if err := setWindowsUserPath(filepath.Dir(b.Path), versionsRoot); err != nil {
@@ -144,8 +159,8 @@ func replaceWindowsSideBySide(ctx context.Context, path, versionsRoot string, cu
 	}
 	stageName := stage.Name()
 	defer os.Remove(stageName)
+	defer stage.Close()
 	if err := extractZip(data, stage); err != nil {
-		stage.Close()
 		return "", err
 	}
 	if err := errors.Join(stage.Sync(), stage.Close()); err != nil {
@@ -177,107 +192,15 @@ func replaceWindowsSideBySide(ctx context.Context, path, versionsRoot string, cu
 	}); err != nil {
 		return "", err
 	}
-	if err := setWindowsUserPath(verDir, versionsRoot); err != nil {
-		return "", err
-	}
-	return req.To, nil
-}
-
-func replaceWindowsInPlace(ctx context.Context, path string, current func() Info, verify func(context.Context, string, string) error, req transfer, data []byte) (string, error) {
-	if !req.From.supported() || req.From != current() {
-		return "", errors.New("installation changed or is not self-managed; check the version again")
-	}
-	lock, err := os.OpenFile(path+".update-lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return "", err
-	}
-	defer lock.Close()
-	if err := axdir.Lock(lock, false); err != nil {
-		return "", fmt.Errorf("cannot lock installation: %w", err)
-	}
-	orig, err := os.Lstat(path)
-	if err != nil || !orig.Mode().IsRegular() || orig.Size() > maxBinary || req.From != current() {
-		return "", errors.New("installation changed before update")
-	}
-	prev := path + ".previous"
-	stage, err := os.CreateTemp(filepath.Dir(path), ".ax-stage-*.exe")
-	if err != nil {
-		return "", err
-	}
-	stageName := stage.Name()
-	defer os.Remove(stageName)
-	if req.Rollback {
-		var b backup
-		fi, err := os.Lstat(prev)
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxBinary || axdir.ReadJSON(prev+".json", &b) != nil || !stable(b.Version) || b.ReplacedBy != req.From.Version {
-			stage.Close()
-			return "", errors.New("no matching previous installation")
-		}
-		prevData, err := os.ReadFile(prev)
-		if err != nil || hash(prevData) != b.Digest {
-			stage.Close()
-			return "", errors.New("previous binary checksum mismatch")
-		}
-		req.To = b.Version
-		if _, err := stage.Write(prevData); err != nil {
-			stage.Close()
-			return "", err
-		}
-	} else {
-		if !stable(req.To) || semver.Compare(req.To, req.From.Version) <= 0 || req.Size <= 0 || req.Size > maxArchive {
-			stage.Close()
-			return "", errors.New("not a newer stable release or invalid archive size")
-		}
-		if len(data) != req.Size || hash(data) != req.Digest {
-			stage.Close()
-			return "", errors.New("incomplete archive or transfer checksum mismatch")
-		}
-		if err := extractZip(data, stage); err != nil {
-			stage.Close()
-			return "", err
-		}
-	}
-	if err := errors.Join(stage.Sync(), stage.Close()); err != nil {
-		return "", err
-	}
-	if err := verify(ctx, stageName, req.To); err != nil {
-		return "", err
-	}
-	if err := verify(ctx, path, req.From.Version); err != nil {
-		return "", fmt.Errorf("cannot confirm current installation: %w", err)
+	if !sameExecutableFile(path, orig) {
+		return "", errors.New("executable changed during update")
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if !req.Rollback {
-		old, err := os.ReadFile(path)
-		if err != nil {
-			return "", err
-		}
-		if err := axdir.WriteFileAtomic(prev, old, 0o600); err != nil {
-			return "", err
-		}
-		if err := axdir.WriteJSON(prev+".json", backup{req.From.Version, hash(old), req.To}); err != nil {
-			return "", err
-		}
-	} else if err := axdir.WriteJSON(holdPathFor(path), req.From.Version); err != nil {
+	if err := setWindowsUserPath(verDir, versionsRoot); err != nil {
 		return "", err
 	}
-	// Windows cannot overwrite a running executable directly, but allows
-	// renaming it aside within the same directory before placing the new one.
-	displaced := path + ".old"
-	_ = os.Remove(displaced)
-	if _, err := os.Lstat(displaced); err == nil {
-		displaced = fmt.Sprintf("%s.old.%d", path, os.Getpid())
-	}
-	if err := os.Rename(path, displaced); err != nil {
-		return "", err
-	}
-	if err := os.Rename(stageName, path); err != nil {
-		_ = os.Rename(displaced, path)
-		return "", err
-	}
-	_ = os.Remove(displaced)
 	return req.To, nil
 }
 

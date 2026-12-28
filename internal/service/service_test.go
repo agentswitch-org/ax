@@ -23,6 +23,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/state"
 )
 
@@ -501,7 +502,7 @@ func TestServiceLaunchPlacesExactChildTargetAndQuotesArgs(t *testing.T) {
 		t.Fatalf("Launch: %v", err)
 	}
 	if len(fm.placed) != 1 || fm.placed[0].WindowID != "@7" || fm.placed[0].SessionID != "$1" {
-		t.Fatalf("Launch did not place into exact child Target @7: placed=%+v opened=%v", fm.placed, fm.opened)
+		t.Fatalf("Launch did not place into exact child Location @7: placed=%+v opened=%v", fm.placed, fm.opened)
 	}
 	if res.Location == nil || res.Location.WindowID != "@7" {
 		t.Fatalf("Launch result location = %+v, want @7", res.Location)
@@ -509,13 +510,21 @@ func TestServiceLaunchPlacesExactChildTargetAndQuotesArgs(t *testing.T) {
 
 	// Verify buildLaunchCommand passes --model and quotes extra args safely.
 	cfg := config.Default()
-	launch, err := buildLaunchCommand(cfg, config.Harness{Name: "custom", Launch: "tool --dir {dir} {args}"}, harness.LaunchPlanOptions{
+	launch, err := buildLaunchCommand(t.Context(), cfg, config.Harness{Name: "custom", Launch: "tool --dir {dir} {args}"}, harness.LaunchPlanOptions{
 		Dir: dir, NewID: "nid", Model: "gpt-5", Args: []string{"$(whoami)", "a b"},
 	}, false)
 	if err != nil {
 		t.Fatalf("buildLaunchCommand: %v", err)
 	}
 	cmd := launch.command
+	if strings.Contains(cmd, "__ax_run") {
+		commands, err := shell.Commands(cmd)
+		if err != nil || len(commands) == 0 {
+			t.Fatalf("invalid managed invocation: %v", err)
+		}
+		argv := commands[len(commands)-1]
+		cmd = argv[len(argv)-1]
+	}
 	if !strings.Contains(cmd, "--model") || !strings.Contains(cmd, "'$(whoami)'") || !strings.Contains(cmd, "'a b'") {
 		t.Fatalf("unsafe or missing model/quoting in launch command: %s", cmd)
 	}
@@ -690,13 +699,86 @@ func TestMoveSessionRequiresUnownedWriter(t *testing.T) {
 	}
 }
 
+func TestServiceGroupPlacement(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Mux = "tmux"
+	row := session.Session{Details: session.Details{
+		ID: "11111111-2222-4333-8444-555555555555", Harness: "claude", Dir: dir,
+		Labels: []string{"team=review", "project=widgets", "off=disabled"},
+	}}
+	for _, tc := range []struct {
+		key, target, resume, launch string
+	}{
+		{"", "", "", ""},
+		{"off", "", "", ""},
+		{"team", "", "review", ""},
+		{"missing", "", "", ""},
+		{"project", "", "widgets", filepath.Base(dir)},
+		{"project", "manual", "manual", "manual"},
+	} {
+		cfg.MuxGroup = tc.key
+		m := &forkTestMux{}
+		svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return cfg, nil },
+			IndexSessions: func(config.Config) []session.Session { return []session.Session{row} }})
+		if err := svc.Resume(t.Context(), ResumeOptions{ID: row.ID, Target: tc.target, NoFocus: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Launch(t.Context(), LaunchOptions{Harness: "claude", Dir: dir, Target: tc.target}); err != nil {
+			t.Fatal(err)
+		}
+		if len(m.opened) != 2 || m.opened[0].target != tc.resume || m.opened[1].target != tc.launch || m.opened[0].focus || m.opened[1].focus {
+			t.Fatalf("placement %+v: %+v", tc, m.opened)
+		}
+	}
+}
+
+func TestRecentResumeRequiresConfirmedOwner(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const id = "11111111-2222-4333-8444-555555555555"
+	row := session.Session{Details: session.Details{ID: id, Dir: t.TempDir(), Harness: "claude"}}
+	m := &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:fixture", Complete: true, Windows: map[string]mux.LocationRecord{}}}
+	svc := New(Options{Mux: m, LoadConfig: func() (config.Config, error) { return config.Default(), nil },
+		IndexSessions: func(config.Config) []session.Session { return []session.Session{row} }})
+	resume := func(background bool) error {
+		return svc.Resume(t.Context(), ResumeOptions{ID: id, NoFocus: background})
+	}
+	if err := resume(false); err != nil || len(m.opened) != 1 {
+		t.Fatalf("initial open: %v, %v", m.opened, err)
+	}
+	owner := mux.Pane{ID: "%1", Locator: "work:1.0", Cmd: "claude", SessionID: id, Tag: id, SessionVerified: true, Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
+	tag, shell, dead, rejected, switched, unverified, other := owner, owner, owner, owner, owner, owner, owner
+	tag.SessionID, tag.SessionVerified = "", false
+	shell.Cmd, dead.Dead = "zsh", true
+	rejected.Cmd, rejected.SessionVerified = "cat", false
+	switched.SessionID = "22222222-2222-4333-8444-555555555555"
+	unverified.SessionVerified = false
+	other.ID, other.Locator = "%2", "work:2.0"
+	for _, panes := range [][]mux.Pane{nil, {tag}, {shell}, {dead}, {rejected}, {switched}, {unverified}, {owner, other}} {
+		m.inv.Panes = panes
+		if err := resume(false); err == nil || len(m.opened) != 1 || len(m.focused) != 0 {
+			t.Fatalf("unconfirmed %v: err=%v opened=%v focused=%v", panes, err, m.opened, m.focused)
+		}
+		if err := resume(true); err != nil || len(m.opened) != 1 || len(m.focused) != 0 {
+			t.Fatalf("background duplicate: err=%v opened=%v focused=%v", err, m.opened, m.focused)
+		}
+	}
+	m.inv.Panes = []mux.Pane{switched, other}
+	if err := resume(false); err != nil || len(m.opened) != 1 || !slices.Equal(m.focused, []string{other.ID}) {
+		t.Fatalf("fresh owner: err=%v opened=%v focused=%v", err, m.opened, m.focused)
+	}
+}
+
 func TestConcurrentWebMessagesResumeOnce(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	transcript := filepath.Join(t.TempDir(), "fixture.jsonl")
 	const id = "10000000-0000-4000-8000-000000000001"
 	p := mux.Pane{ID: "%1", Locator: "work:1.0", Agent: "pi", Cmd: "pi", Tag: id, SessionID: id, SessionVerified: true, Location: mux.Location{SessionID: "$1", WindowID: "@1"}}
 	fm := &fakeMux{active: true, inv: mux.Inventory{Scope: t.TempDir(), Windows: map[string]mux.LocationRecord{}}}
-	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { return config.Default(), nil }, IndexSessions: func(config.Config) []session.Session {
+	cfg := config.Default()
+	cfg.Mux, cfg.Muxes = "herdr", nil
+	svc := New(Options{Mux: fm, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session {
 		return []session.Session{{Details: session.Details{ID: id, Harness: "pi"}, File: transcript}}
 	}})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

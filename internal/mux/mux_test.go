@@ -137,7 +137,7 @@ func clearMuxHost(t *testing.T) {
 	t.Helper()
 	t.Setenv("TERN_CONFIG_DIR", t.TempDir())
 	t.Setenv("TERN_EXE", "")
-	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "TERM_PROGRAM", "TERN_PANE", "TERN_PANE_SOCKET", "TERN_DAEMON_SOCKET", "TERN_WINDOW_KEY"} {
+	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID", "TERM_PROGRAM", "TERN_PANE", "TERN_PANE_SOCKET", "TERN_DAEMON_SOCKET", "TERN_WINDOW_KEY", "REX_BLOCK", "REX_SERVER", "AX_REX_ORIGIN"} {
 		t.Setenv(key, "")
 	}
 }
@@ -182,6 +182,25 @@ func TestDetectedNameFollowsHost(t *testing.T) {
 	t.Setenv("HERDR_ACTIVE_PANE_ID", "w1:p1")
 	if runtime.GOOS != "windows" && DetectedName() != "herdr" {
 		t.Fatal("Herdr popup did not override inherited mux environment")
+	}
+}
+
+func TestRexDetectionNeedsNativeBlockAndNeverBootstrapsTmux(t *testing.T) {
+	clearMuxHost(t)
+	t.Setenv("TERM_PROGRAM", "rex")
+	t.Setenv("REX_BLOCK", "block:label")
+	if detectedName("darwin") != "" {
+		t.Fatal("accepted a label as the native caller")
+	}
+	t.Setenv("REX_BLOCK", "block:12345678-1234-4321-9876-000000000001")
+	t.Setenv("REX_SERVER", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
+	if detectedName("darwin") != "rex" || effectiveName("tmux", "darwin") != "tmux" {
+		t.Fatal("caller detection or explicit override failed")
+	}
+	cfg := config.Config{Mux: "rex"}
+	m := EnsureForLaunch(NewForConfig(cfg), cfg)
+	if m.Active() || BackendName(m, cfg) != "rex" {
+		t.Fatal("inactive Rex fell back to another mux")
 	}
 }
 
@@ -434,7 +453,7 @@ func TestTmuxGroupedFailureKillsOwnedInitialWindow(t *testing.T) {
 	t.Setenv("TMUX_FAKE_FAIL_NEW_WINDOW", "")
 	t.Setenv("TMUX_FAKE_HAS_SESSION", "1")
 	t.Setenv("TMUX_FAKE_FAIL_MOVE", "1")
-	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tfixture\t@5\tfixture\t0\t0\t@5\tsid\tclaude\t/project\t100\t0\t/dev/tty-test\tclaude\n")
+	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tfixture\t@5\tfixture\t0\t0\t@5\tsid\tclaude\t/project\t100\t0\t/dev/tty-test\tclaude --resume sid\n")
 	if err := os.WriteFile(log, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -534,6 +553,10 @@ list-clients)
 	fi
 	exit 0
 	;;
+list-windows)
+	printf '%b' "$TMUX_FAKE_WINDOWS"
+	exit 0
+	;;
 list-panes)
 	if [ -n "$TMUX_FAKE_PANES" ]; then
 		printf '%b' "$TMUX_FAKE_PANES"
@@ -581,11 +604,35 @@ func TestTmuxSendRefusesShellForegroundPane(t *testing.T) {
 	}
 }
 
+// Give the fixture an exact foreground argv independent of its tmux tag.
+func installCodexForeground(t *testing.T, id string) {
+	t.Helper()
+	dir := t.TempDir()
+	session := filepath.Join(dir, "session")
+	if err := os.WriteFile(session, []byte(id), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\necho '100 100 100 codex'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_CODEX_SESSION", session)
+	old := processArgvFn
+	t.Cleanup(func() { processArgvFn = old })
+	processArgvFn = func(pid int) []string {
+		if pid != 100 {
+			return nil
+		}
+		return []string{"codex", "resume", readFile(t, session)}
+	}
+}
+
 func TestTmuxSendUsesBracketedPasteForSingleLinePrompts(t *testing.T) {
 	installFakeTmux(t)
 	logPath := filepath.Join(t.TempDir(), "tmux.log")
 	t.Setenv("TMUX_FAKE_LOG", logPath)
 	id := "019ff8ea-876e-7941-8aa3-1316b0cd0018"
+	installCodexForeground(t, id)
 	t.Setenv("TMUX_FAKE_PANES", "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\t"+id+"\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n")
 
 	if err := (tmux{}).Send(id, "single line prompt without newline", true); err != nil {
@@ -671,7 +718,7 @@ func TestNoneRejectsWindowOperations(t *testing.T) {
 		"open":        (none{}).Open("/proj", "title", "cmd", "id", "", true),
 		"open target": (none{}).Open("/proj", "title", "cmd", "id", "ax:proj", true),
 	} {
-		if err == nil || !strings.Contains(err.Error(), "no multiplexer backend") {
+		if err == nil || !strings.Contains(err.Error(), "no active Client") {
 			t.Errorf("%s reported success without a multiplexer: %v", name, err)
 		}
 	}
@@ -760,6 +807,7 @@ func TestTmuxSendAbortsWhenPaneRespawnsToShellMidSend(t *testing.T) {
 			stateFile := filepath.Join(dir, "panes.txt")
 			logFile := filepath.Join(dir, "tmux.log")
 			id := "019ff8ea-876e-7941-8aa3-1316b0cd0099"
+			installCodexForeground(t, id)
 			initialPane := "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\t" + id + "\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n"
 			shellPane := "100:1\t$0\tzsh\t%96\tRoomba\t2\t1\t@9\t\tzsh\t/project\t200\t0\t/dev/tty-test\t-zsh\n"
 			if err := os.WriteFile(stateFile, []byte(initialPane), 0o600); err != nil {
@@ -814,6 +862,9 @@ esac
 				t.Fatal(readErr)
 			}
 			logged := string(raw)
+			if !strings.Contains(logged, "set-buffer") {
+				t.Fatalf("never reached the foreground change:\n%s", logged)
+			}
 			if mutateOn == "set-buffer" && strings.Contains(logged, "paste-buffer") {
 				t.Fatalf("paste-buffer ran after pane respawned to shell:\n%s", logged)
 			}
@@ -841,6 +892,7 @@ func TestTmuxSendVerifiedRejectsSessionSwitchAndGuardsPwsh(t *testing.T) {
 	dir := t.TempDir()
 	stateFile := filepath.Join(dir, "panes.txt")
 	logFile := filepath.Join(dir, "tmux.log")
+	installCodexForeground(t, "sess-a")
 	paneA := "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\tsess-a\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n"
 	paneB := "100:1\t$0\tcodex\t%96\tRoomba\t2\t1\t@9\tsess-b\tcodex\t/project\t100\t0\t/dev/tty-test\tcodex\n"
 	if err := os.WriteFile(stateFile, []byte(paneA), 0o600); err != nil {
@@ -858,6 +910,7 @@ list-panes)
 	;;
 set-buffer)
 	printf '%s' "$PANE_B" > "$FAKE_STATE"
+	printf '%s' sess-b > "$FAKE_CODEX_SESSION"
 	exit 0
 	;;
 *)
@@ -880,7 +933,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "paste-buffer") || strings.Contains(string(raw), "Enter") {
+	if !strings.Contains(string(raw), "set-buffer") || strings.Contains(string(raw), "paste-buffer") || strings.Contains(string(raw), "Enter") {
 		t.Fatalf("unexpected delivery after session switch:\n%s", string(raw))
 	}
 

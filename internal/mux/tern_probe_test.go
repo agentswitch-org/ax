@@ -101,6 +101,30 @@ func isolatedTern(t *testing.T) string {
 	return root
 }
 
+func TestCensusTernPartialWindows(t *testing.T) {
+	isolatedTern(t)
+	processArgvFn = func(int) []string { return []string{"omp"} }
+	t.Setenv("FIXTURE_WINDOWS", `{"kind":"window","window":"gone"},{"kind":"window","window":"2"}`)
+	p := &probedTern{}
+	windows, err := p.windows(t.Context())
+	if err != nil || len(windows) != 2 {
+		t.Fatalf("windows: %+v, %v", windows, err)
+	}
+	for range 2 {
+		inv, err := ternWindowsInventory(t.Context(), windows, nil)
+		if err != nil || inv.Complete || len(inv.Panes) != 1 || inv.Panes[0].PID != 412 || inv.Panes[0].Harness(config.Default().HarnessNames()) != "omp" {
+			t.Fatalf("healthy window lost: %+v %v", inv, err)
+		}
+		if _, err := ternWindowsInventory(t.Context(), windows, map[uint64]bool{3: true}); err == nil {
+			t.Fatal("partial window inventory accepted as journal proof")
+		}
+		slices.Reverse(windows)
+	}
+	if _, err := ternWindowsInventory(t.Context(), windows[:1], nil); err == nil {
+		t.Fatal("failed probe treated as empty")
+	}
+}
+
 func TestTernProbeLaunchd(t *testing.T) {
 	root := isolatedTern(t)
 	if New("tern").Active() || ternCaller() {

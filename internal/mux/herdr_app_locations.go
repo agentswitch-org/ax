@@ -51,21 +51,7 @@ func (d desktop) FocusLocation(dst Location) (string, error) {
 	return "", nil
 }
 
-func (d desktop) StagePane(dst Location, command string) error {
-	s, err := d.snapshot()
-	if err != nil {
-		return err
-	}
-	var paneID string
-	for _, p := range s.Panes {
-		if p.Location.Key() == dst.Key() && p.ID != "" {
-			paneID = p.ID
-			break
-		}
-	}
-	if paneID == "" {
-		return d.NewPane(dst, command)
-	}
+func desktopSplitPane(paneID, command string) error {
 	args := desktopArgs{"pane": paneID, "direction": "right"}
 	if command != "" {
 		args["argv"] = shell.CommandArgv(command)
@@ -73,25 +59,31 @@ func (d desktop) StagePane(dst Location, command string) error {
 	return desktopAction("pane.split", args, nil)
 }
 
+func (d desktop) StagePane(dst Location, command string) error {
+	s, err := d.snapshot()
+	if err != nil {
+		return err
+	}
+	for _, p := range s.Panes {
+		if p.Location.Key() == dst.Key() && p.ID != "" {
+			return desktopSplitPane(p.ID, command)
+		}
+	}
+	return d.NewPane(dst, command)
+}
+
 func (d desktop) NewPane(dst Location, command string) error {
 	if _, err := d.selectLocation(dst); err != nil {
 		return err
 	}
-	var state struct {
-		Space, Tab string
-		Pane       string `json:"focused_pane"`
-	}
-	if err := desktopApp(&state, "status"); err != nil {
+	state, err := desktopFocused()
+	if err != nil {
 		return err
 	}
 	if state.Space != dst.SessionID || state.Tab != dst.WindowID || state.Pane == "" {
 		return errors.New("Herdr Desktop selected tab changed")
 	}
-	args := desktopArgs{"pane": state.Pane, "direction": "right"}
-	if command != "" {
-		args["argv"] = shell.CommandArgv(command)
-	}
-	return desktopAction("pane.split", args, nil)
+	return desktopSplitPane(state.Pane, command)
 }
 
 func (d desktop) createLocation(parent Location, name string) (Location, error) {
@@ -99,6 +91,10 @@ func (d desktop) createLocation(parent Location, name string) (Location, error) 
 	if err != nil {
 		return Location{}, err
 	}
+	return s.createLocation(parent, name)
+}
+
+func (s desktopSnapshot) createLocation(parent Location, name string) (Location, error) {
 	args := desktopArgs{"name": name, "focus": false}
 	method := "space.new"
 	if parent.SessionID != "" {
@@ -210,7 +206,7 @@ func (d desktop) OpenWithEndpoint(dir, title, cmd, id, target, endpoint string, 
 
 func (d desktop) MoveWindow(id, target string) error {
 	if strings.TrimSpace(target) == "" {
-		return errors.New("missing Herdr Desktop target space")
+		return errors.New("missing Herdr Desktop destination space")
 	}
 	s, err := d.snapshot()
 	if err != nil {
@@ -325,17 +321,30 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	if err != nil {
 		return Location{}, err
 	}
-	lock, err := os.OpenFile(locationHistoryPath(s.Scope)+".placement.lock", os.O_CREATE|os.O_RDWR, 0600)
+	var out Location
+	err = axdir.WithLock(locationHistoryPath(s.Scope)+".placement.lock", func() error {
+		var err error
+		out, err = d.placeLocked(dst, a, focus, mode)
+		return err
+	})
+	return out, err
+}
+
+func (d desktop) placeLocked(dst Location, a AgentPlacement, focus bool, mode desktopPlacement) (Location, error) {
+	s, err := d.snapshot()
 	if err != nil {
 		return Location{}, err
 	}
-	defer lock.Close()
-	if err = axdir.Lock(lock, true); err != nil {
-		return Location{}, err
-	}
-	s, err = d.snapshot()
-	if err != nil {
-		return Location{}, err
+	if a.CreateOnly {
+		if s.instance != dst.Instance {
+			return Location{}, errClosedChanged
+		}
+		if err := checkNewChild(s.Windows, dst, a.Title); err != nil {
+			return Location{}, err
+		}
+		if a.Command == "" {
+			return s.createLocation(dst, a.Title)
+		}
 	}
 	if mode == restoreDesktop {
 		dst, err = s.restoreTarget(dst)
@@ -363,21 +372,37 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	endpointChanged := wantEP != "" && isRemote && !sessionEndpointMatchesHosts(hosts, a.Agent, wantEP, a.Dir)
 	id := a.Pane
 	harnessNames := cfg.HarnessNames()
+	checkCodexMismatch := func(p Pane) (bool, error) {
+		if isRemote || p.SessionVerified || a.VerifyScreen == nil || !isCodexPaneForConfig(p, harnessNames, cfg.Harnesses) {
+			return false, nil
+		}
+		text, sErr := d.ReadScreen(p.ID)
+		if sErr != nil {
+			return false, fmt.Errorf("cannot verify Herdr Desktop terminal %s screen: %w", p.ID, sErr)
+		}
+		return !a.VerifyScreen(text, p.Cwd), nil
+	}
+	finishExistingLive := func(p Pane) (Location, error) {
+		if !p.Location.IsTarget() {
+			return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Location", p.ID)
+		}
+		var err error
+		if focus {
+			err = d.Focus(p.ID)
+		} else if mode == restoreDesktop {
+			err = ErrAlreadyLive
+		}
+		return p.Location, err
+	}
 	if a.NoRelocate {
 		if p, ok := liveSessionPaneForEndpointHosts(s.Inventory, a.Agent, wantEP, endpointChanged, hosts); ok {
-			codexMismatch := false
-			if !isRemote && !p.SessionVerified && a.VerifyScreen != nil && isCodexPaneForConfig(p, harnessNames, cfg.Harnesses) {
-				text, sErr := d.ReadScreen(p.ID)
-				if sErr != nil {
-					return Location{}, fmt.Errorf("cannot verify Herdr Desktop terminal %s screen: %w", p.ID, sErr)
-				}
-				if !a.VerifyScreen(text, p.Cwd) {
-					codexMismatch = true
-				}
+			codexMismatch, err := checkCodexMismatch(p)
+			if err != nil {
+				return Location{}, err
 			}
 			if !codexMismatch {
 				if !p.Location.IsTarget() {
-					return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
+					return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Location", p.ID)
 				}
 				return p.Location, ErrAlreadyLive
 			}
@@ -388,15 +413,7 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 	} else if isRemote {
 		if p, ok := liveSessionPaneForEndpointHosts(s.Inventory, a.Agent, wantEP, endpointChanged, hosts); ok {
 			if mode != moveDesktop {
-				if !p.Location.IsTarget() {
-					return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
-				}
-				if focus {
-					err = d.Focus(p.ID)
-				} else if mode == restoreDesktop {
-					err = ErrAlreadyLive
-				}
-				return p.Location, err
+				return finishExistingLive(p)
 			}
 			if id != "" && id != p.ID {
 				return Location{}, errors.New("Herdr Desktop agent terminal changed")
@@ -404,33 +421,17 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 			id = p.ID
 		} else if id != "" {
 			return Location{}, errors.New("cannot verify the Herdr Desktop agent process")
-		} else {
-			if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
-				return Location{}, err
-			}
+		} else if err := desktopCheckUnverified(s.Inventory, a, wantEP, endpointChanged, cfg.Harnesses, hosts); err != nil {
+			return Location{}, err
 		}
 	} else if p, ok := SessionPane(s.Panes, a.Agent); ok {
-		codexMismatch := false
-		if !p.SessionVerified && a.VerifyScreen != nil && isCodexPaneForConfig(p, harnessNames, cfg.Harnesses) {
-			text, sErr := d.ReadScreen(p.ID)
-			if sErr != nil {
-				return Location{}, fmt.Errorf("cannot verify Herdr Desktop terminal %s screen: %w", p.ID, sErr)
-			}
-			if !a.VerifyScreen(text, p.Cwd) {
-				codexMismatch = true
-			}
+		codexMismatch, err := checkCodexMismatch(p)
+		if err != nil {
+			return Location{}, err
 		}
 		if !codexMismatch {
 			if mode != moveDesktop {
-				if !p.Location.IsTarget() {
-					return Location{}, fmt.Errorf("Herdr Desktop terminal %s has no confirmed Target", p.ID)
-				}
-				if focus {
-					err = d.Focus(p.ID)
-				} else if mode == restoreDesktop {
-					err = ErrAlreadyLive
-				}
-				return p.Location, err
+				return finishExistingLive(p)
 			}
 			if id != "" && id != p.ID {
 				return Location{}, errors.New("Herdr Desktop agent terminal changed")
@@ -601,31 +602,7 @@ func (d desktop) place(dst Location, a AgentPlacement, focus bool, mode desktopP
 }
 
 func desktopCheckUnverified(inv Inventory, a AgentPlacement, wantEP string, endpointChanged bool, harnesses []config.Harness, hosts []config.Host) error {
-	if a.Agent == "" {
-		return nil
-	}
-	if endpointChanged {
-		for _, p := range inv.Panes {
-			if p.Tag == a.Agent && p.Endpoint == wantEP && !p.Shell() {
-				return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
-			}
-		}
-	} else {
-		if inv.unverifiedTags[a.Agent] {
-			return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
-		}
-		if strings.Contains(a.Agent, "/") {
-			for _, p := range inv.Panes {
-				if p.Tag == a.Agent && sessionEndpointIsLegacyRelativeHosts(hosts, a.Agent, p.Endpoint) && isStartingRestoreWrapper(p, a.Agent) {
-					return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
-				}
-			}
-		}
-	}
-	if inv.unverifiedPi && !strings.Contains(a.Agent, "/") && (a.Harness == "" || isPiHarnessName(a.Harness, harnesses)) {
-		return fmt.Errorf("could not verify live Pi session for %q", a.Agent)
-	}
-	return nil
+	return checkUnverifiedRestoreSession(inv, a.Agent, a.Harness, wantEP, endpointChanged, harnesses, hosts, isStartingRestoreWrapper)
 }
 
 func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (string, error) {
@@ -645,12 +622,9 @@ func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (str
 	if err != nil {
 		return "", err
 	}
-	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil || wd == "" {
-			return "", fmt.Errorf("resolve working directory for remote Herdr Desktop launch %q: %w", a.Agent, wdErr)
-		}
-		a.Dir = wd
+	a.Dir, err = resolveRemoteLaunchDir(cfg, a.Agent, a.Endpoint, a.Dir, "remote Herdr Desktop launch")
+	if err != nil {
+		return "", err
 	}
 	argv := shell.CommandArgv(a.Command)
 	if !cfg.MuxCloseOnExit {
@@ -666,7 +640,7 @@ func (s desktopSnapshot) launch(a AgentPlacement, labels map[string]string) (str
 	}
 	var t desktopTerminal
 	if err := desktopCore("terminal.run", args, &t); err != nil {
-		return "", fmt.Errorf("Herdr Desktop launch unconfirmed. Check the Target before retrying: %w", err)
+		return "", fmt.Errorf("Herdr Desktop launch unconfirmed. Check the Location before retrying: %w", err)
 	}
 	if !desktopAddress(t.Address) {
 		return "", errors.New("Herdr Core did not start a live local terminal")
@@ -758,20 +732,24 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 		entry := live.Snapshot()[agent]
 		return PaneMatchesRegisteredEntryWithArgv(curPane, fgArgv, entry, a.Harness, names, cfg.Harnesses)
 	}
+	verifyDesktopAgent := func(snap desktopSnapshot, fgPID int) bool {
+		if agent == "" {
+			return true
+		}
+		if strings.Contains(agent, "/") {
+			p, identified := liveSessionPaneForEndpointHosts(snap.Inventory, agent, wantEP, endpointChanged, hosts)
+			return identified && p.ID == id
+		}
+		return verifyDesktopLocal(snap, fgPID)
+	}
 	if a.NativePID != 0 && t.Foreground.PID != a.NativePID {
 		return errors.New("Herdr Desktop agent process changed")
 	}
-	if agent != "" {
-		if strings.Contains(agent, "/") {
-			if a.Endpoint != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != a.Endpoint {
-				return errors.New("Herdr Desktop agent terminal endpoint changed")
-			}
-			if p, identified := liveSessionPaneForEndpointHosts(s.Inventory, agent, wantEP, endpointChanged, hosts); !identified || p.ID != id {
-				return errors.New("cannot verify the Herdr Desktop agent process")
-			}
-		} else if !verifyDesktopLocal(s, t.Foreground.PID) {
-			return errors.New("cannot verify the Herdr Desktop agent process")
-		}
+	if agent != "" && strings.Contains(agent, "/") && a.Endpoint != "" && t.Labels[desktopEndpoint] != "" && t.Labels[desktopEndpoint] != a.Endpoint {
+		return errors.New("Herdr Desktop agent terminal endpoint changed")
+	}
+	if !verifyDesktopAgent(s, t.Foreground.PID) {
+		return errors.New("cannot verify the Herdr Desktop agent process")
 	}
 	pid := strconv.Itoa(t.Foreground.PID)
 	if agent != "" && (t.Labels[desktopAgent] != agent || t.Labels[desktopPID] != pid) {
@@ -794,17 +772,8 @@ func (d desktop) relocate(s desktopSnapshot, id string, src, dst Location, a Age
 			return d.recoverMove(id, src, fmt.Errorf("parking terminal: %w", err))
 		}
 		pt, stillExists := parked.terminals[id]
-		if !stillExists || pt.Foreground == nil || pt.Foreground.PID != t.Foreground.PID {
+		if !stillExists || pt.Foreground == nil || pt.Foreground.PID != t.Foreground.PID || !verifyDesktopAgent(parked, pt.Foreground.PID) {
 			return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
-		}
-		if agent != "" {
-			if strings.Contains(agent, "/") {
-				if p, identified := liveSessionPaneForEndpointHosts(parked.Inventory, agent, wantEP, endpointChanged, hosts); !identified || p.ID != id {
-					return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
-				}
-			} else if !verifyDesktopLocal(parked, pt.Foreground.PID) {
-				return d.recoverMove(id, src, errors.New("Herdr Desktop agent process changed during move"))
-			}
 		}
 	}
 	if agent != "" {

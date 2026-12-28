@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -15,6 +16,7 @@ func (r paneRect) contains(x, y int) bool {
 }
 
 type paneGeometry struct {
+	editor, editorDiv                       paneRect
 	toolbar, header, list, divider, preview paneRect
 	promptY                                 int
 	sideBySide                              bool
@@ -37,7 +39,41 @@ func (p *picker) geometry() paneGeometry {
 	if p.mode != mNormal {
 		helpRows++
 	}
-	if p.layoutMode() == "side-by-side" && w >= 81 && h >= 8 {
+
+	var edRect, edDivRect paneRect
+	bodyY := 1
+	if p.axql.open && h > 1 && w > 0 {
+		mainH := max(h-1, 0)
+		minTableH := 2 + 2 + helpRows // toolbar + header + >=2 list rows + hint bar
+		edH := max(h/3, 6)
+		if p.axql.terminal != nil && p.axql.terminal.name == "nano" {
+			// Pico needs room for its prompts and shortcut rows.
+			edH = max(edH, 10)
+		}
+		edDivH := 1
+		if mainH-edDivH-minTableH < edH {
+			edDivH = 0
+		}
+		maxEdH := max(0, mainH-edDivH-minTableH)
+		if maxEdH == 0 {
+			maxEdH = max(0, mainH-(2+1+helpRows))
+		}
+		if maxEdH == 0 && mainH >= 2 {
+			edH = 1
+		} else {
+			edH = min(edH, maxEdH)
+		}
+		if edH > 0 {
+			edRect = paneRect{left, 1, w, edH}
+			if edDivH > 0 {
+				edDivRect = paneRect{left, 1 + edH, w, 1}
+			}
+			bodyY = 1 + edH + edDivH
+		}
+	}
+
+	remH := max(h-bodyY, 0)
+	if p.layoutMode() == "side-by-side" && w >= 81 && remH >= 4+helpRows && h >= 8 {
 		percent := p.sidePreviewPercent
 		if percent == 0 {
 			percent = 45
@@ -45,22 +81,37 @@ func (p *picker) geometry() paneGeometry {
 		pw := clamp((w-1)*clamp(percent, 1, 99)/100, 32, w-1-40)
 		lw := w - 1 - pw
 		return paneGeometry{
-			toolbar: paneRect{left, 1, lw, 1}, header: paneRect{left, 2, lw, 1}, list: paneRect{left, 3, lw, max(h-3-helpRows, 0)},
-			divider: paneRect{left + lw, 1, 1, h - 1 - helpRows}, preview: paneRect{left + lw + 1, 1, pw, h - 1 - helpRows},
+			editor: edRect, editorDiv: edDivRect,
+			toolbar: paneRect{left, bodyY, lw, 1}, header: paneRect{left, bodyY + 1, lw, 1}, list: paneRect{left, bodyY + 2, lw, max(remH-2-helpRows, 0)},
+			divider: paneRect{left + lw, bodyY, 1, max(remH-helpRows, 0)}, preview: paneRect{left + lw + 1, bodyY, pw, max(remH-helpRows, 0)},
 			promptY: h - helpRows, sideBySide: true,
 		}
 	}
-	available := max(h-4-helpRows, 0)
+
+	contentRem := max(remH-2-helpRows, 0)
+	if edRect.h > 0 && contentRem < 5 {
+		return paneGeometry{
+			editor: edRect, editorDiv: edDivRect,
+			toolbar: paneRect{left, bodyY, w, 1}, header: paneRect{left, bodyY + 1, w, 1}, list: paneRect{left, bodyY + 2, w, contentRem},
+			promptY: bodyY + 2 + contentRem,
+		}
+	}
+	available := max(contentRem-1, 0)
 	percent := p.stackedPreviewPercent
 	if percent == 0 {
 		percent = 55
 	}
-	ph := clamp(available*clamp(percent, 1, 99)/100, min(3, available), max(available-3, min(3, available)))
+	minSide := min(3, available)
+	if edRect.h > 0 && available < 6 {
+		minSide = min(2, available/2)
+	}
+	ph := clamp(available*clamp(percent, 1, 99)/100, minSide, max(available-minSide, minSide))
 	lh := max(available-ph, 0)
 	return paneGeometry{
-		toolbar: paneRect{left, 1, w, 1}, header: paneRect{left, 2, w, 1}, list: paneRect{left, 3, w, lh},
-		divider: paneRect{left, lh + 3 + helpRows, w, 1}, preview: paneRect{left, lh + 4 + helpRows, w, ph},
-		promptY: lh + 3,
+		editor: edRect, editorDiv: edDivRect,
+		toolbar: paneRect{left, bodyY, w, 1}, header: paneRect{left, bodyY + 1, w, 1}, list: paneRect{left, bodyY + 2, w, lh},
+		divider: paneRect{left, bodyY + 2 + lh + helpRows, w, 1}, preview: paneRect{left, bodyY + 3 + lh + helpRows, w, ph},
+		promptY: bodyY + 2 + lh,
 	}
 }
 
@@ -74,6 +125,11 @@ func (p *picker) resizeDivider(x, y int) {
 		ph := clamp(p.sc.rows-y-1, 3, available-3)
 		p.stackedPreviewPercent = clamp((ph*100+available-1)/available, 1, 99)
 	}
+	if p.axqlResultsActive() {
+		p.fixGridScroll(p.activeGrid(), p.gridListHeight())
+		p.syncAXQLPreview()
+		return
+	}
 	p.fixScroll()
 	p.placePreview()
 }
@@ -86,7 +142,15 @@ func (p *picker) toggleLayout() {
 		p.layout = "side-by-side"
 	}
 	p.listLeft, p.previewLeft = 0, 0
+	if rs := p.axql.activeResult(); rs != nil {
+		rs.tableLeft = 0
+	}
 	p.saveCurrentPrefs()
+	if p.axqlResultsActive() {
+		p.fixGridScroll(p.activeGrid(), p.gridListHeight())
+		p.syncAXQLPreview()
+		return
+	}
 	p.fixScroll()
 	p.placePreview()
 }
@@ -141,7 +205,8 @@ func (p *picker) singleMuxLabel() string {
 }
 
 func (p *picker) navbarParts() (string, string) {
-	width := p.sc.cols
+	tabs, _ := p.modeHeader(-1)
+	width := max(0, p.sc.cols-view.Width(tabs))
 	suffix := originBadge(locationRow{Location: p.locations.origin}, width/3)
 	if suffix != "" {
 		suffix = "  " + suffix
@@ -151,7 +216,7 @@ func (p *picker) navbarParts() (string, string) {
 	}
 	bodyWidth := width - view.Width(suffix)
 	body := view.Navbar(p.modeName(), p.summary, p.statusSegment(), bodyWidth)
-	return view.Pad(body, bodyWidth), suffix
+	return view.Fit(tabs+view.Pad(body, bodyWidth), p.sc.cols), suffix
 }
 
 func (p *picker) navbar() string {
@@ -160,9 +225,21 @@ func (p *picker) navbar() string {
 }
 
 func (p *picker) previewFooter(rect paneRect) []string {
+	if p.axqlResultsActive() {
+		return p.axqlPreviewFooter(rect)
+	}
 	status := p.footerLine()
 	s, ok := p.cur()
-	if !ok || s.Model == "" || rect.w <= 2 || rect.h <= 1 {
+	if !ok {
+		return []string{status}
+	}
+	history := p.clientFooter(s, rect.w, rect.h-2)
+	rect.h -= len(history)
+	return append(history, p.statusFooter(rect, status, s)...)
+}
+
+func (p *picker) statusFooter(rect paneRect, status string, s session.Session) []string {
+	if s.Model == "" || rect.w <= 2 || rect.h <= 1 {
 		return []string{status}
 	}
 	label := strings.Join(strings.Fields(view.StripANSI(view.SessionModelLabel(s))), " ")
@@ -185,20 +262,35 @@ func (p *picker) previewFooter(rect paneRect) []string {
 }
 
 func (p *picker) frameLines() []string {
-	help := p.helpLines()
 	g := p.geometry()
+	if p.axqlResultsActive() && p.previewFocused {
+		p.syncAXQLDetail()
+	}
+	help := p.helpLines()
 	w, h := p.sc.cols, p.sc.rows
-	p.fixScrollFor(max(g.list.h, 1))
-	footer := p.previewFooter(g.preview)
-	contentHeight := max(g.preview.h-len(footer), 0)
-	p.placePreviewFor(contentHeight)
-	p.listLeft, p.previewLeft = max(p.listLeft, 0), max(p.previewLeft, 0)
-	if p.listLeft > 0 {
-		p.listLeft = min(p.listLeft, p.listMaxLeftFor(g.list.w))
+	grid := p.activeGrid()
+	gridFocused := !p.previewFocused && !p.locations.focused && !p.axql.focused
+	banner := grid.bannerLines(g.list.w, g.list.h)
+	dataH := max(g.list.h-len(banner), 0)
+	p.fixGridScroll(grid, max(dataH, 1))
+	if ag, ok := grid.(axqlGrid); ok && ag.rs != nil {
+		ag.rs.revealCell(ag.fp, g.list.w)
 	}
-	if p.previewLeft > 0 {
-		p.previewLeft = min(p.previewLeft, p.previewMaxLeftFor(g.preview.w, contentHeight))
+	left := clamp(grid.left(), 0, grid.maxLeft(g.list.w))
+	grid.setLeft(left)
+
+	var footer []string
+	contentHeight := 0
+	if g.preview.h > 0 {
+		footer = p.previewFooter(g.preview)
+		contentHeight = max(g.preview.h-len(footer), 0)
+		p.placePreviewFor(contentHeight)
+		p.previewLeft = max(p.previewLeft, 0)
+		if p.previewLeft > 0 {
+			p.previewLeft = min(p.previewLeft, p.previewMaxLeftFor(g.preview.w, contentHeight))
+		}
 	}
+
 	lines := make([]string, max(h, 0))
 	put := func(y int, s string) {
 		if y >= 0 && y < len(lines) {
@@ -206,29 +298,44 @@ func (p *picker) frameLines() []string {
 		}
 	}
 	put(0, p.navbar())
-	put(g.toolbar.y, p.sessionsToolbarLine(g.toolbar.w))
-	selected := p.selCol
-	if p.previewFocused || p.locations.focused {
-		selected = -1
+	if g.editor.h > 0 {
+		for i, ln := range p.renderAXQLEditorPane(g.editor.w, g.editor.h) {
+			put(g.editor.y+i, ln)
+		}
+		if g.editorDiv.h > 0 {
+			edColor := "90"
+			if p.axql.focused {
+				edColor = "36"
+			}
+			put(g.editorDiv.y, view.ANSI(edColor, strings.Repeat("─", max(g.editorDiv.w, 0))))
+		}
 	}
-	put(g.header.y, view.CellWindow("  "+view.Columns(p.Config, selected, p.sortCol, p.sortDesc), p.listLeft, g.header.w))
-	empty := p.emptyStateLines()
-	emptyY := max(0, (g.list.h-len(empty))/2)
-	for r := 0; r < g.list.h; r++ {
-		mi := p.top + r
+
+	put(g.toolbar.y, grid.toolbarLine(g.toolbar.w))
+	put(g.header.y, grid.headerLine(g.header.w, gridFocused))
+	for i, ln := range banner {
+		put(g.list.y+i, ln)
+	}
+	empty := grid.emptyLines()
+	notice := grid.noticeText()
+	emptyY := max(0, (dataH-len(empty))/2)
+	rowCount := grid.rowCount()
+	top := grid.top()
+	for r := 0; r < dataH; r++ {
+		mi := top + r
 		line := ""
 		switch {
-		case mi < len(p.matches):
-			line = p.rowLine(mi, g.list.w)
-		case r == 0 && p.notice != "":
-			line = view.Fit("  "+p.notice, g.list.w)
+		case mi < rowCount:
+			line = grid.rowLine(mi, g.list.w, gridFocused)
+		case r == 0 && notice != "":
+			line = view.Fit("  "+notice, g.list.w)
 		case r >= emptyY && r-emptyY < len(empty):
 			line = view.Fit(empty[r-emptyY], g.list.w)
 			line = strings.Repeat(" ", max(0, (g.list.w-view.Width(line))/2)) + line
 		}
-		put(g.list.y+r, line)
+		put(g.list.y+len(banner)+r, line)
 	}
-	if p.gesture.target == "column" {
+	if !p.axqlResultsActive() && p.gesture.target == "column" {
 		x := 2 - p.listLeft
 		for i := 0; i <= p.gesture.index; i++ {
 			x += view.ColumnWidth(p.Config, i) + 1
@@ -240,29 +347,38 @@ func (p *picker) frameLines() []string {
 			}
 		}
 	}
-	color := "90"
-	if p.previewFocused || p.gesture.target == "divider" {
-		color = "36"
-	}
-	if !g.sideBySide {
-		put(g.divider.y, view.ANSI(color, strings.Repeat("─", max(w-g.header.x, 0))))
-	}
-	separator := view.ANSI(color, "│")
-	for r := range g.preview.h {
-		line, y, idx := "", g.preview.y+r, p.previewTop+r
-		if r >= contentHeight {
-			line = view.Fit(footer[r-contentHeight], g.preview.w)
-		} else if idx >= 0 && idx < len(p.preview) {
-			text := p.preview[idx]
-			if idx == 1 && p.isPreviewLoading() && strings.HasPrefix(text, "  ") {
-				text = "  " + view.ANSI("36", loadSpinner[p.frame%len(loadSpinner)]) + " " + strings.TrimPrefix(text, "  ")
+	if g.preview.h > 0 {
+		color := "90"
+		if p.previewFocused || p.gesture.target == "divider" {
+			color = "36"
+		}
+		if !g.sideBySide && g.divider.h > 0 {
+			put(g.divider.y, view.ANSI(color, strings.Repeat("─", max(w-g.header.x, 0))))
+		}
+		separator := view.ANSI(color, "│")
+		for r := range g.preview.h {
+			line, y, idx := "", g.preview.y+r, p.previewTop+r
+			if r >= contentHeight {
+				line = view.Fit(footer[r-contentHeight], g.preview.w)
+			} else if idx >= 0 && idx < len(p.preview) {
+				text := p.preview[idx]
+				if idx == 1 && p.isPreviewLoading() && strings.HasPrefix(text, "  ") {
+					text = "  " + view.ANSI("36", loadSpinner[p.frame%len(loadSpinner)]) + " " + strings.TrimPrefix(text, "  ")
+				}
+				if p.axqlResultsActive() && p.previewFocused {
+					line = " " + p.axqlDetailLine(idx, text, max(g.preview.w-1, 0))
+				} else {
+					line = " " + view.CellWindow(text, p.previewLeft, max(g.preview.w-1, 0))
+				}
 			}
-			line = " " + view.CellWindow(text, p.previewLeft, max(g.preview.w-1, 0))
+			if p.axql.open && !p.axqlResultsActive() {
+				line = ""
+			}
+			if g.sideBySide {
+				line = view.Pad(lines[y], g.list.w) + separator + line
+			}
+			put(y, line)
 		}
-		if g.sideBySide {
-			line = view.Pad(lines[y], g.list.w) + separator + line
-		}
-		put(y, line)
 	}
 	for i, line := range help {
 		put(g.promptY+i, view.Fit(line, w-g.header.x))

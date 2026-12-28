@@ -46,6 +46,9 @@ jobs:
 
       - run: go vet ./...
 
+      - name: Web and SDK tests
+        run: make check-web
+
       - name: check existing CI on exact commit
         id: ci
         shell: bash

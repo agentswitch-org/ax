@@ -6,12 +6,60 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
 )
+
+func TestOMPGuardedRelaunch(t *testing.T) {
+	root := isolate(t)
+	t.Setenv("PATH", root)
+	h := harnessByName(config.Default().Harnesses)["omp"]
+	s := session.Session{Details: session.Details{Harness: "omp", ID: "20000000-0000-4000-8000-000000000001", Dir: root}, File: filepath.Join(root, "saved file.jsonl"), Managed: true}
+	route := axdir.StatePath("omp-tui", "route.ts")
+	argv := []string{"omp", "--session-id", s.ID, "--extension", route, "--auto-approve", "--approval-mode", "yolo", "--approval-mode=yolo", "--thinking", "high", "--model=vendor/model", "--system-prompt", "--auto-approve", "--offline"}
+	extra, ok := ompRestartArgs(h, s, argv)
+	want := []string{"--thinking", "high", "--model=vendor/model", "--system-prompt", "--auto-approve", "--offline"}
+	if !ok || !slices.Equal(extra, want) {
+		t.Fatalf("lost unrelated options: %q", extra)
+	}
+	for _, guarded := range []string{"--approval-mode=always-ask", "--approval-mode always-ask-cached"} {
+		h.GuardedPermissions = guarded
+		p, _, err := permissionPlanWithExtra(h, s, "off", extra)
+		if err != nil || !slices.Equal(p.Argv, append(append([]string{"omp", "--resume", s.File}, want...), strings.Fields(guarded)...)) {
+			t.Fatalf("guarded %q: %q %v", guarded, p.Argv, err)
+		}
+	}
+	for _, bad := range [][]string{
+		{"omp", "--resume", "other", "--extension", route},
+		{"omp", "--session-id", "other", "--extension", route},
+		{"omp", "--session-id", s.ID, "--extension", "other"},
+		append(slices.Clone(argv), "--resume=other"),
+		append(slices.Clone(argv), "--profile", "other"),
+		append(slices.Clone(argv), "--", "original prompt"),
+		append(slices.Clone(argv), "original prompt"),
+	} {
+		if _, ok := ompRestartArgs(h, s, bad); ok {
+			t.Fatalf("accepted unsafe replay %q", bad)
+		}
+	}
+	s.Managed = false
+	h.Args = "--auto-approve --thinking high"
+	h.GuardedPermissions = "--approval-mode=always-ask"
+	p, _, err := permissionPlan(h, s, "off")
+	if err != nil || !slices.Equal(p.Argv, []string{"omp", "--resume", s.File, "--thinking", "high", "--approval-mode=always-ask"}) {
+		t.Fatalf("saved Session: %q %v", p.Argv, err)
+	}
+	for _, bad := range []string{"", "--auto-approve", "--approval-mode yolo", "--approval-mode write --auto-approve"} {
+		h.GuardedPermissions = bad
+		if _, _, err := permissionPlan(h, s, "off"); err == nil {
+			t.Fatalf("unsafe guarded config accepted: %q", bad)
+		}
+	}
+}
 
 func TestPermissionPlans(t *testing.T) {
 	hs := harnessByName(config.Default().Harnesses)
@@ -144,7 +192,7 @@ func TestSetSessionPermissionsRefusesServerExecWithoutMux(t *testing.T) {
 		Details: session.Details{ID: "dormant-1", Harness: "claude", Dir: dir},
 		Format:  "claude",
 	}
-	err := SetSessionPermissions(cfg, mux.New("none"), s, "on")
+	err := SetSessionPermissions(t.Context(), cfg, mux.New("none"), s, "on")
 	if err == nil || !strings.Contains(err.Error(), "server mode") {
 		t.Fatalf("SetSessionPermissions without window mux = %v, want server-mode refusal error", err)
 	}

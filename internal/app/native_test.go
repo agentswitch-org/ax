@@ -6,19 +6,25 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf16"
 
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
 func TestNativeSessionEnvironmentDoesNotInheritParentIdentity(t *testing.T) {
 	t.Setenv("AX_SESSION_ID", "stale-parent")
+	t.Setenv("OSC7577_TOKEN", "viewer-only")
 	for _, id := range []string{"", "resumed-session"} {
 		env := nativeEnvironment(id, nativeCommand{})
+		if slices.Contains(env, "OSC7577_TOKEN=viewer-only") {
+			t.Fatal("native harness inherited the terminal resume credential")
+		}
 		if slices.Contains(env, "AX_SESSION_ID=stale-parent") {
 			t.Fatal("inherited the parent session ID")
 		}
@@ -39,6 +45,15 @@ func TestNativeResumePreservesArgumentsAndStore(t *testing.T) {
 		t.Run(h.Name, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "account with spaces")
 			transcript := filepath.Join(root, "sessions", "2026", "12", "08", "rollout-chat.jsonl")
+			wantBin := h.ResumeArgv[0]
+			if h.Format == "omp" && runtime.GOOS != "windows" {
+				bin := t.TempDir()
+				wantBin = filepath.Join(bin, "omp")
+				if err := os.WriteFile(wantBin, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
 			if h.Name == "codex" {
 				h.Glob = config.StringList{filepath.Join(root, "sessions", "*", "*", "*", "rollout-*.jsonl")}
 			}
@@ -52,7 +67,7 @@ func TestNativeResumePreservesArgumentsAndStore(t *testing.T) {
 			if h.Name == "pi" || h.Name == "omp" || h.Name == "claude" {
 				want = s.File
 			}
-			wantArgv := []string{h.ResumeArgv[0], h.ResumeArgv[1], want}
+			wantArgv := []string{wantBin, h.ResumeArgv[1], want}
 			if h.Format == "codex" {
 				wantArgv = append(wantArgv, "-c", "check_for_update_on_startup=false")
 			}
@@ -138,6 +153,17 @@ func TestPickerExcludesRecipeExecutions(t *testing.T) {
 	}
 }
 
+func plannedArgv(t *testing.T, p nativeCommand, interactive bool) []string {
+	t.Helper()
+	if p.Managed() != (interactive && broker.Available()) {
+		t.Fatalf("unexpected supervision for %q", p.Argv)
+	}
+	if !p.Managed() {
+		return p.Argv
+	}
+	return append([]string{filepath.Base(p.Argv[6])}, p.Argv[7:]...)
+}
+
 func TestLaunchNativePreservesLiteralArgv(t *testing.T) {
 	writeAppCfg(t, "[[harness]]\nname = 'fixture'\nlaunch_argv = ['fixture-cli', '--session', '{newid}']\n")
 	before, err := os.Getwd()
@@ -152,10 +178,10 @@ func TestLaunchNativePreservesLiteralArgv(t *testing.T) {
 	execNativeFn = func(id string, plan nativeCommand) error { gotID, got = id, plan; return nil }
 	App{}.LaunchNative("fixture", arguments)
 	want := append([]string{"fixture-cli", "--session", gotID}, arguments[1:]...)
-	if gotID == "" || !reflect.DeepEqual(got.Argv, want) || got.Dir != before {
+	if gotID == "" || !reflect.DeepEqual(plannedArgv(t, got, true), want) || got.Dir != before {
 		t.Fatalf("native launch = %q in %q with id %q, want %q in %q", got.Argv, got.Dir, gotID, want, before)
 	}
-	if len(got.Env) != 0 || len(got.UnsetEnv) != 0 {
+	if !got.Managed() && (len(got.Env) != 0 || len(got.UnsetEnv) != 0) {
 		t.Fatal("native launch changed harness environment")
 	}
 }
@@ -207,16 +233,17 @@ func TestLaunchNativeCodexRespectsCLI(t *testing.T) {
 	}
 	old := execNativeFn
 	t.Cleanup(func() { execNativeFn = old })
-	var got []string
-	execNativeFn = func(_ string, p nativeCommand) error { got = p.Argv; return nil }
+	var got nativeCommand
+	execNativeFn = func(_ string, p nativeCommand) error { got = p; return nil }
 	for _, args := range [][]string{{"exec", "run this"}, {"--model", "example", "exec", "review these files"}, {"--help"}, {"--version"}, {"-c", "check_for_update_on_startup=true"}, {"--config=check_for_update_on_startup=true"}} {
 		App{}.LaunchNative("codex", args)
-		if !slices.Equal(got, append([]string{"codex"}, args...)) {
-			t.Fatalf("args %q became %q", args, got)
+		interactive := args[0] == "-c" || strings.HasPrefix(args[0], "--config=")
+		if !slices.Equal(plannedArgv(t, got, interactive), append([]string{"codex"}, args...)) {
+			t.Fatalf("args %q became %q", args, got.Argv)
 		}
 	}
 	App{}.LaunchNative("codex", nil)
-	if !slices.Equal(got, []string{"codex", "-c", "check_for_update_on_startup=false"}) {
+	if !slices.Equal(plannedArgv(t, got, true), []string{"codex", "-c", "check_for_update_on_startup=false"}) {
 		t.Fatal(got)
 	}
 }
@@ -232,7 +259,20 @@ func TestNewSessionPreservesLiteralArgv(t *testing.T) {
 	if err := a.newLocalSession("codex", true, args, sessionDestination{}); err != nil {
 		t.Fatal(err)
 	}
-	if want := append([]string{"codex", "-c", "check_for_update_on_startup=false"}, args...); !slices.Equal(got.Argv, want) {
+	if want := append([]string{"codex", "-c", "check_for_update_on_startup=false"}, args...); !slices.Equal(plannedArgv(t, got, true), want) {
 		t.Fatalf("argv %q, want %q", got.Argv, want)
+	}
+}
+
+func TestNativeWindowCommandForwardsTernOptOuts(t *testing.T) {
+	isolate(t)
+	t.Setenv("AX_TERN_NATIVE_CHAT", "0")
+	t.Setenv("TERN_TSP", "0")
+	cmd, err := nativeWindowCommand([]string{"ax", "__ax_run", "k", "s", "codex", "codex"}, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cmd, "AX_TERN_NATIVE_CHAT='0'") || !strings.Contains(cmd, "TERN_TSP='0'") {
+		t.Fatalf("nativeWindowCommand dropped Tern opt-outs: %s", cmd)
 	}
 }

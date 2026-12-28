@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"cmp"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -22,10 +24,8 @@ func ParseLiveScreenStatus(harnessName, screen string) session.LiveStatus {
 	if strings.TrimSpace(screen) == "" {
 		return session.LiveStatus{}
 	}
-	if a := Lookup(harnessName); a != nil {
-		if p, ok := a.(LiveStatusParser); ok {
-			return p.ParseScreenStatus(screen)
-		}
+	if p, ok := Lookup(harnessName).(LiveStatusParser); ok {
+		return p.ParseScreenStatus(screen)
 	}
 	return parseGenericScreenStatus(screen)
 }
@@ -39,45 +39,25 @@ func MergeLiveStatus(transcript, screen session.LiveStatus, liveState, activity,
 		out.Queued = append([]string(nil), screen.Queued...)
 	}
 	if out.Summary == "" && screen.Summary != "" {
-		out.Summary = screen.Summary
-		if out.Source == "" {
-			out.Source = screen.Source
-		}
+		out.Summary, out.Source = screen.Summary, cmp.Or(out.Source, screen.Source)
 	}
 	if out.Phase == "" && screen.Phase != "" {
-		out.Phase = screen.Phase
-		if out.Source == "" {
-			out.Source = screen.Source
-		}
+		out.Phase, out.Source = screen.Phase, cmp.Or(out.Source, screen.Source)
 	}
-	if waiting == "auth" {
-		out.Phase = "waiting_auth"
-		if out.Summary == "" {
-			out.Summary = "Waiting for authentication"
-		}
-	} else if waiting == "input" {
-		out.Phase = "waiting_input"
-		if out.Summary == "" {
-			out.Summary = "Waiting for your input"
-		}
-	} else if activity == "working" {
-		if out.Phase == "" {
-			out.Phase = "working"
-		}
-		if out.Summary == "" {
-			out.Summary = "Working…"
-		}
-		if out.Source == "" {
-			out.Source = "runtime"
-		}
-	} else if activity != "working" && screen.Phase == "" {
+	switch {
+	case waiting == "auth":
+		out.Phase, out.Summary = "waiting_auth", cmp.Or(out.Summary, "Waiting for authentication")
+	case waiting == "input":
+		out.Phase, out.Summary = "waiting_input", cmp.Or(out.Summary, "Waiting for your input")
+	case activity == "working":
+		out.Phase = cmp.Or(out.Phase, "working")
+		out.Summary = cmp.Or(out.Summary, "Working…")
+		out.Source = cmp.Or(out.Source, "runtime")
+	case screen.Phase == "":
 		if len(out.Queued) == 0 {
 			return session.LiveStatus{}
 		}
-		return session.LiveStatus{
-			Queued: out.Queued,
-			Source: "screen",
-		}
+		return session.LiveStatus{Queued: out.Queued, Source: "screen"}
 	}
 	if out.Source == "" && !out.Empty() {
 		out.Source = "screen"
@@ -85,43 +65,18 @@ func MergeLiveStatus(transcript, screen session.LiveStatus, liveState, activity,
 	return out
 }
 
-func stripANSI(s string) string {
-	return ansiEscapeRe.ReplaceAllString(s, "")
-}
-
 func isBorderOrBlank(line string) bool {
 	t := strings.TrimSpace(line)
-	if t == "" {
-		return true
-	}
-	for _, r := range t {
-		switch r {
-		case ' ', '\t', '─', '━', '═', '┄', '┅', '┈', '┉', '┌', '┐', '└', '┘', '╭', '╮', '╰', '╯', '├', '┤', '┬', '┴', '┼', '│', '┃', '-', '_', '=':
-		default:
-			return false
-		}
-	}
-	return true
+	return t == "" || strings.Trim(t, " \t─━═┄┅┈┉┌┐└┘╭╮╰╯├┤┬┴┼│┃-_=") == ""
 }
 
 func isPromptLine(t string) bool {
-	return strings.HasPrefix(t, "›") ||
-		strings.HasPrefix(t, "❯") ||
-		strings.HasPrefix(t, "> ") ||
-		t == ">" ||
-		strings.HasPrefix(t, "┃ >") ||
-		strings.HasPrefix(t, "│ >")
+	return t == ">" || slices.ContainsFunc([]string{"›", "❯", "> ", "┃ >", "│ >"}, func(p string) bool { return strings.HasPrefix(t, p) })
 }
 
 func isFooterChromeLine(t string) bool {
 	low := strings.ToLower(t)
-	if strings.Contains(low, "context left") || strings.Contains(low, "for shortcuts") || strings.Contains(low, "shift+tab") {
-		return true
-	}
-	if strings.Contains(low, "press up to edit queued") || strings.Contains(low, "tab to queue") {
-		return true
-	}
-	return false
+	return slices.ContainsFunc([]string{"context left", "for shortcuts", "shift+tab", "press up to edit queued", "tab to queue"}, func(s string) bool { return strings.Contains(low, s) })
 }
 
 func trimSpinnerPrefix(t string) (string, bool) {
@@ -130,52 +85,46 @@ func trimSpinnerPrefix(t string) (string, bool) {
 		return t, false
 	}
 	r0 := runes[0]
-	isSpin := (r0 >= '⠋' && r0 <= '⣿') || r0 == '•' || r0 == '●' || r0 == '✳' || r0 == '✢' || r0 == '✶' || r0 == '✻' || r0 == '✽' || r0 == '◐' || r0 == '◓' || r0 == '◑' || r0 == '◒' || r0 == '⟳'
-	if !isSpin {
+	if !((r0 >= '⠋' && r0 <= '⣿') || strings.ContainsRune("•●✳✢✶✻✽◐◓◑◒⟳", r0)) {
 		return t, false
 	}
 	rest := strings.TrimSpace(string(runes[1:]))
-	if rest == "" {
-		return "", false
-	}
-	return rest, true
+	return rest, rest != ""
 }
 
-func cleanStatusLine(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = statusSuffixRe.ReplaceAllString(s, "")
-	s = statusTimeRe.ReplaceAllString(s, "")
-	s = strings.TrimSpace(strings.TrimRight(s, "·• "))
-	if len([]rune(s)) > 96 {
-		r := []rune(s)
-		s = strings.TrimSpace(string(r[:95])) + "…"
+func clipRunes(s string, maxLen int) string {
+	if r := []rune(s); len(r) > maxLen {
+		return strings.TrimSpace(string(r[:maxLen-1])) + "…"
 	}
 	return s
 }
 
+func cleanStatusLine(raw string) string {
+	s := statusTimeRe.ReplaceAllString(statusSuffixRe.ReplaceAllString(strings.TrimSpace(raw), ""), "")
+	return clipRunes(strings.TrimSpace(strings.TrimRight(s, "·• ")), 96)
+}
+
 func extractQueuedText(t string) (string, bool) {
 	for _, pref := range []string{"↳ ", "↳", "Queued:", "Queued message:", "Follow-up:", "Steering:", "Pending:"} {
-		if strings.HasPrefix(t, pref) {
-			rest := strings.TrimSpace(strings.TrimPrefix(t, pref))
-			// Some harnesses prefix the queue's keyboard hint just like a message.
-			switch strings.ToLower(rest) {
-			case "option+up to edit all queued messages", "alt+up to edit all queued messages":
-				return "", false
-			}
-			if rest != "" && !isFooterChromeLine(rest) {
-				if len([]rune(rest)) > 140 {
-					r := []rune(rest)
-					rest = strings.TrimSpace(string(r[:139])) + "…"
-				}
-				return rest, true
-			}
+		rest, ok := strings.CutPrefix(t, pref)
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		// Some harnesses prefix the queue's keyboard hint just like a message.
+		switch strings.ToLower(rest) {
+		case "option+up to edit all queued messages", "alt+up to edit all queued messages":
+			return "", false
+		}
+		if rest != "" && !isFooterChromeLine(rest) {
+			return clipRunes(rest, 140), true
 		}
 	}
 	return "", false
 }
 
 func parseGenericScreenStatus(screen string) session.LiveStatus {
-	clean := stripANSI(strings.ReplaceAll(screen, "\r\n", "\n"))
+	clean := ansiEscapeRe.ReplaceAllString(strings.ReplaceAll(screen, "\r\n", "\n"), "")
 	rawLines := strings.Split(clean, "\n")
 	end := len(rawLines)
 	for end > 0 && isBorderOrBlank(rawLines[end-1]) {
@@ -184,13 +133,11 @@ func parseGenericScreenStatus(screen string) session.LiveStatus {
 	if end == 0 {
 		return session.LiveStatus{}
 	}
-	start := max(0, end-20)
-	window := rawLines[start:end]
+	window := rawLines[max(0, end-20):end]
 
 	promptIdx := len(window)
 	for i := len(window) - 1; i >= 0; i-- {
-		t := strings.TrimSpace(window[i])
-		if isPromptLine(t) {
+		if isPromptLine(strings.TrimSpace(window[i])) {
 			promptIdx = i
 			break
 		}
@@ -205,8 +152,7 @@ func parseGenericScreenStatus(screen string) session.LiveStatus {
 
 	var queued []string
 	seenQueued := map[string]bool{}
-	var statusText string
-	phase := ""
+	var statusText, phase string
 
 	for _, ln := range scan {
 		t := strings.TrimSpace(ln)
@@ -224,23 +170,18 @@ func parseGenericScreenStatus(screen string) session.LiveStatus {
 		hasInterruptHint := strings.Contains(low, "esc to interrupt") || strings.Contains(low, "ctrl+c to interrupt") || strings.Contains(low, "ctrl-c to cancel")
 		if rest, spun := trimSpinnerPrefix(t); spun {
 			if hasInterruptHint || looksLikeLiveActivity(rest) {
-				cleaned := cleanStatusLine(rest)
-				if cleaned != "" {
-					statusText = cleaned
+				if cleaned := cleanStatusLine(rest); cleaned != "" {
+					statusText, phase = cleaned, "working"
 					if strings.HasPrefix(strings.ToLower(cleaned), "think") {
 						phase = "thinking"
-					} else {
-						phase = "working"
 					}
 				}
 			}
 			continue
 		}
 		if hasInterruptHint {
-			cleaned := cleanStatusLine(t)
-			if cleaned != "" {
-				statusText = cleaned
-				phase = "working"
+			if cleaned := cleanStatusLine(t); cleaned != "" {
+				statusText, phase = cleaned, "working"
 			}
 		}
 	}
@@ -248,12 +189,7 @@ func parseGenericScreenStatus(screen string) session.LiveStatus {
 	if statusText == "" && len(queued) == 0 {
 		return session.LiveStatus{}
 	}
-	return session.LiveStatus{
-		Phase:   phase,
-		Summary: statusText,
-		Queued:  queued,
-		Source:  "screen",
-	}
+	return session.LiveStatus{Phase: phase, Summary: statusText, Queued: queued, Source: "screen"}
 }
 
 func looksLikeLiveActivity(s string) bool {
@@ -261,18 +197,14 @@ func looksLikeLiveActivity(s string) bool {
 	if low == "" {
 		return false
 	}
-	first := ""
-	for i, r := range low {
-		if !unicode.IsLetter(r) {
-			first = low[:i]
-			break
-		}
-		if i == len(low)-1 {
-			first = low
-		}
+	first := low
+	if idx := strings.IndexFunc(low, func(r rune) bool { return !unicode.IsLetter(r) }); idx >= 0 {
+		first = low[:idx]
 	}
 	switch first {
-	case "working", "thinking", "reasoning", "exploring", "reading", "editing", "writing", "running", "searching", "checking", "building", "testing", "compacting", "planning", "analyzing", "reviewing", "fetching", "applying", "waiting", "generating", "updating", "installing", "cloning", "inspecting", "verifying":
+	case "working", "thinking", "reasoning", "exploring", "reading", "editing", "writing", "running",
+		"searching", "checking", "building", "testing", "compacting", "planning", "analyzing", "reviewing",
+		"fetching", "applying", "waiting", "generating", "updating", "installing", "cloning", "inspecting", "verifying":
 		return true
 	}
 	return strings.HasSuffix(low, "...") || strings.HasSuffix(low, "…")

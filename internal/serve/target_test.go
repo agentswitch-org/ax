@@ -38,7 +38,7 @@ func TestSendHexKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sendHexKeys: %v", err)
 	}
-	want := []string{"send-keys -H -t %12 61 03 0d"}
+	want := []string{"if-shell -F -t %12 '#{==:#{synchronize-panes},0}' 'send-keys -H -t %12 61 03 0d'"}
 	if !slices.Equal(cmds, want) {
 		t.Fatalf("sendHexKeys = %v, want %v", cmds, want)
 	}

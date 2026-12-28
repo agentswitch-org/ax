@@ -1,7 +1,6 @@
 package muxkeys
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,61 +37,22 @@ func (c Chord) Valid() bool { return c.Key != "" }
 var canonicalFKey = regexp.MustCompile(`^f([1-9]|1[0-9]|2[0-4])$`)
 var tmuxFKey = regexp.MustCompile(`^[Ff]([1-9]|1[0-9]|2[0-4])$`)
 
+var canonicalNamedKeys = map[string]bool{
+	"minus": true, "plus": true, "comma": true, "space": true, "backspace": true,
+	"esc": true, "enter": true, "tab": true, "left": true, "right": true,
+	"up": true, "down": true, "home": true, "end": true, "delete": true,
+	"insert": true, "pageup": true, "pagedown": true,
+}
+
 var canonicalKeyAliases = map[string]string{
-	"-":         "minus",
-	"minus":     "minus",
-	"+":         "plus",
-	"plus":      "plus",
-	",":         "comma",
-	"comma":     "comma",
-	" ":         "space",
-	"space":     "space",
-	"\\":        "\\",
-	"backslash": "\\",
-	"bspace":    "backspace",
-	"backspace": "backspace",
-	"escape":    "esc",
-	"esc":       "esc",
-	"enter":     "enter",
-	"return":    "enter",
-	"ret":       "enter",
-	"tab":       "tab",
-	"left":      "left",
-	"right":     "right",
-	"up":        "up",
-	"down":      "down",
-	"home":      "home",
-	"end":       "end",
-	"dc":        "delete",
-	"delete":    "delete",
-	"del":       "delete",
-	"ic":        "insert",
-	"insert":    "insert",
-	"ins":       "insert",
-	"ppage":     "pageup",
-	"pgup":      "pageup",
-	"pageup":    "pageup",
-	"page_up":   "pageup",
-	"npage":     "pagedown",
-	"pgdn":      "pagedown",
-	"pagedown":  "pagedown",
-	"page_down": "pagedown",
-	"kp0":       "0",
-	"kp1":       "1",
-	"kp2":       "2",
-	"kp3":       "3",
-	"kp4":       "4",
-	"kp5":       "5",
-	"kp6":       "6",
-	"kp7":       "7",
-	"kp8":       "8",
-	"kp9":       "9",
-	"kpenter":   "enter",
-	"kpplus":    "plus",
-	"kpminus":   "minus",
-	"kpslash":   "/",
-	"kpstar":    "*",
-	"kpperiod":  ".",
+	"-": "minus", "+": "plus", ",": "comma", " ": "space",
+	"backslash": "\\", "bspace": "backspace", "escape": "esc",
+	"return": "enter", "ret": "enter", "dc": "delete", "del": "delete",
+	"ic": "insert", "ins": "insert",
+	"ppage": "pageup", "pgup": "pageup", "page_up": "pageup",
+	"npage": "pagedown", "pgdn": "pagedown", "page_down": "pagedown",
+	"kpenter": "enter", "kpplus": "plus", "kpminus": "minus",
+	"kpslash": "/", "kpstar": "*", "kpperiod": ".",
 }
 
 func normalizeKeyToken(raw string) (key string, impliedShift bool, ok bool) {
@@ -116,13 +76,99 @@ func normalizeKeyToken(raw string) (key string, impliedShift bool, ok bool) {
 		return "", false, false
 	}
 	lower := strings.ToLower(raw)
+	if canonicalNamedKeys[lower] {
+		return lower, false, true
+	}
 	if mapped, found := canonicalKeyAliases[lower]; found {
 		return mapped, false, true
+	}
+	if rest, ok := strings.CutPrefix(lower, "kp"); ok && len(rest) == 1 && rest[0] >= '0' && rest[0] <= '9' {
+		return rest, false, true
 	}
 	if canonicalFKey.MatchString(lower) {
 		return lower, false, true
 	}
 	return "", false, false
+}
+
+func finishChord(c Chord, rawKey string) (Chord, bool) {
+	key, impliedShift, ok := normalizeKeyToken(rawKey)
+	if !ok {
+		return Chord{}, false
+	}
+	if impliedShift {
+		c.Shift = true
+	}
+	c.Key = key
+	return c, true
+}
+
+func splitDelimitedTokens(s string, sep byte) []string {
+	sepStr := string(sep)
+	if s == sepStr {
+		return []string{sepStr}
+	}
+	if double := sepStr + sepStr; strings.HasSuffix(s, double) {
+		return append(strings.Split(strings.TrimSuffix(s, double), sepStr), sepStr)
+	}
+	return strings.Split(s, sepStr)
+}
+
+func parseChordTokens(tokens []string, mods map[string]byte) (Chord, bool) {
+	if len(tokens) == 0 {
+		return Chord{}, false
+	}
+	var c Chord
+	for _, mod := range tokens[:len(tokens)-1] {
+		switch mods[strings.ToLower(mod)] {
+		case 'C':
+			c.Ctrl = true
+		case 'A':
+			c.Alt = true
+		case 'S':
+			c.Shift = true
+		case 'M':
+			c.Super = true
+		default:
+			return Chord{}, false
+		}
+	}
+	return finishChord(c, tokens[len(tokens)-1])
+}
+
+var (
+	herdrMods = map[string]byte{
+		"ctrl": 'C', "control": 'C', "alt": 'A', "meta": 'A', "opt": 'A', "option": 'A',
+		"shift": 'S', "super": 'M', "cmd": 'M', "command": 'M', "meta_super": 'M',
+	}
+	desktopMods = map[string]byte{
+		"ctrl": 'C', "control": 'C', "alt": 'A', "opt": 'A', "option": 'A',
+		"shift": 'S', "cmd": 'M', "command": 'M', "super": 'M', "meta": 'M',
+	}
+	zellijMods = map[string]byte{"ctrl": 'C', "alt": 'A', "shift": 'S', "super": 'M'}
+
+	titleKeyNames = map[string]string{
+		"minus": "-", "plus": "+", "comma": ",", "space": "Space",
+		"enter": "Enter", "tab": "Tab", "left": "Left", "right": "Right",
+		"up": "Up", "down": "Down", "home": "Home", "end": "End",
+		"pageup": "PageUp", "pagedown": "PageDown",
+	}
+	tmuxKeyNames    = map[string]string{"backspace": "BSpace", "esc": "Escape", "delete": "DC", "insert": "IC"}
+	zellijKeyNames  = map[string]string{"backspace": "Backspace", "esc": "Esc", "delete": "Delete", "insert": "Insert"}
+	desktopKeyNames = map[string]string{"minus": "-", "plus": "+", "comma": ",", "esc": "escape"}
+)
+
+func formatTitleKey(key string, overrides map[string]string) string {
+	if name, ok := overrides[key]; ok {
+		return name
+	}
+	if name, ok := titleKeyNames[key]; ok {
+		return name
+	}
+	if tmuxFKey.MatchString(key) {
+		return strings.ToUpper(key)
+	}
+	return key
 }
 
 // ParseTmuxChord parses a tmux key name (e.g. "C-s", "M-C-h", "S-A", "BTab",
@@ -146,15 +192,7 @@ func ParseTmuxChord(raw string) (Chord, bool) {
 		}
 		s = s[2:]
 	}
-	key, impliedShift, ok := normalizeKeyToken(s)
-	if !ok {
-		return Chord{}, false
-	}
-	if impliedShift {
-		c.Shift = true
-	}
-	c.Key = key
-	return c, true
+	return finishChord(c, s)
 }
 
 // FormatTmuxChord formats a canonical Chord in tmux key syntax.
@@ -173,65 +211,34 @@ func FormatTmuxChord(c Chord) (string, bool) {
 		b.WriteString("M-")
 	}
 	key := c.Key
-	shiftHandled := false
 	if len(key) == 1 && key[0] >= 'a' && key[0] <= 'z' && c.Shift && !c.Ctrl && !c.Alt {
 		key = strings.ToUpper(key)
-		shiftHandled = true
-	}
-	if c.Shift && !shiftHandled {
+	} else if c.Shift {
 		b.WriteString("S-")
 	}
-	switch key {
-	case "minus":
-		key = "-"
-	case "plus":
-		key = "+"
-	case "comma":
-		key = ","
-	case "space":
-		key = "Space"
-	case "backspace":
-		key = "BSpace"
-	case "esc":
-		key = "Escape"
-	case "enter":
-		key = "Enter"
-	case "tab":
-		key = "Tab"
-	case "left":
-		key = "Left"
-	case "right":
-		key = "Right"
-	case "up":
-		key = "Up"
-	case "down":
-		key = "Down"
-	case "home":
-		key = "Home"
-	case "end":
-		key = "End"
-	case "delete":
-		key = "DC"
-	case "insert":
-		key = "IC"
-	case "pageup":
-		key = "PageUp"
-	case "pagedown":
-		key = "PageDown"
-	default:
-		if tmuxFKey.MatchString(key) {
-			key = strings.ToUpper(key)
-		}
-	}
-	b.WriteString(key)
+	b.WriteString(formatTitleKey(key, tmuxKeyNames))
 	return b.String(), true
 }
 
 // FormatHerdrChord formats a canonical Chord in Herdr TUI syntax (ctrl+alt+shift+key).
 func FormatHerdrChord(c Chord) (string, bool) {
+	// Stock Herdr rejects these named keys even with a modifier or prefix.
+	// Filter the individual gesture before merging it with valid alternatives.
+	switch c.Key {
+	case "pageup", "pagedown", "home", "end", "insert", "delete":
+		return "", false
+	}
+	return formatPlusChord(c)
+}
+
+func formatPlusChord(c Chord) (string, bool) {
 	if !c.Valid() || c.Super {
 		return "", false
 	}
+	return joinChordParts(c, false, "+", c.Key), true
+}
+
+func joinChordParts(c Chord, includeSuper bool, sep, key string) string {
 	var parts []string
 	if c.Ctrl {
 		parts = append(parts, "ctrl")
@@ -242,8 +249,11 @@ func FormatHerdrChord(c Chord) (string, bool) {
 	if c.Shift {
 		parts = append(parts, "shift")
 	}
-	parts = append(parts, c.Key)
-	return strings.Join(parts, "+"), true
+	if includeSuper && c.Super {
+		parts = append(parts, "cmd")
+	}
+	parts = append(parts, key)
+	return strings.Join(parts, sep)
 }
 
 // ParseHerdrChord parses a Herdr TUI shortcut (e.g. "prefix+ctrl+shift+a",
@@ -257,41 +267,10 @@ func ParseHerdrChord(raw string) (prefixed bool, c Chord, ok bool) {
 		prefixed = true
 		s = s[len(s)-len(rest):]
 	}
-	// Handle literal trailing "+" (e.g. "ctrl++" or "+").
-	if s == "+" {
-		return prefixed, Chord{Key: "plus"}, true
-	}
-	var tokens []string
-	if strings.HasSuffix(s, "++") {
-		tokens = append(strings.Split(strings.TrimSuffix(s, "++"), "+"), "+")
-	} else {
-		tokens = strings.Split(s, "+")
-	}
-	if len(tokens) == 0 {
+	c, ok = parseChordTokens(splitDelimitedTokens(s, '+'), herdrMods)
+	if !ok {
 		return false, Chord{}, false
 	}
-	for _, mod := range tokens[:len(tokens)-1] {
-		switch strings.ToLower(mod) {
-		case "ctrl", "control":
-			c.Ctrl = true
-		case "alt", "meta", "opt", "option":
-			c.Alt = true
-		case "shift":
-			c.Shift = true
-		case "super", "cmd", "command", "meta_super":
-			c.Super = true
-		default:
-			return false, Chord{}, false
-		}
-	}
-	key, impliedShift, valid := normalizeKeyToken(tokens[len(tokens)-1])
-	if !valid {
-		return false, Chord{}, false
-	}
-	if impliedShift {
-		c.Shift = true
-	}
-	c.Key = key
 	return prefixed, c, true
 }
 
@@ -300,32 +279,11 @@ func FormatDesktopChord(c Chord) (string, bool) {
 	if !c.Valid() {
 		return "", false
 	}
-	var parts []string
-	if c.Ctrl {
-		parts = append(parts, "ctrl")
-	}
-	if c.Alt {
-		parts = append(parts, "alt")
-	}
-	if c.Shift {
-		parts = append(parts, "shift")
-	}
-	if c.Super {
-		parts = append(parts, "cmd")
-	}
 	key := c.Key
-	switch key {
-	case "minus":
-		key = "-"
-	case "plus":
-		key = "+"
-	case "comma":
-		key = ","
-	case "esc":
-		key = "escape"
+	if mapped, ok := desktopKeyNames[key]; ok {
+		key = mapped
 	}
-	parts = append(parts, key)
-	return strings.Join(parts, "-"), true
+	return joinChordParts(c, true, "-", key), true
 }
 
 // ParseDesktopChord parses a Herdr Desktop key sequence (e.g. "ctrl-s c", "ctrl--", "alt-1").
@@ -336,52 +294,13 @@ func ParseDesktopChord(raw string) ([]Chord, bool) {
 	}
 	out := make([]Chord, 0, len(steps))
 	for _, step := range steps {
-		c, ok := parseDesktopSingle(step)
+		c, ok := parseChordTokens(splitDelimitedTokens(step, '-'), desktopMods)
 		if !ok {
 			return nil, false
 		}
 		out = append(out, c)
 	}
 	return out, true
-}
-
-func parseDesktopSingle(step string) (Chord, bool) {
-	if step == "-" {
-		return Chord{Key: "minus"}, true
-	}
-	var tokens []string
-	if strings.HasSuffix(step, "--") {
-		tokens = append(strings.Split(strings.TrimSuffix(step, "--"), "-"), "-")
-	} else {
-		tokens = strings.Split(step, "-")
-	}
-	if len(tokens) == 0 {
-		return Chord{}, false
-	}
-	var c Chord
-	for _, mod := range tokens[:len(tokens)-1] {
-		switch strings.ToLower(mod) {
-		case "ctrl", "control":
-			c.Ctrl = true
-		case "alt", "opt", "option":
-			c.Alt = true
-		case "shift":
-			c.Shift = true
-		case "cmd", "command", "super", "meta":
-			c.Super = true
-		default:
-			return Chord{}, false
-		}
-	}
-	key, impliedShift, valid := normalizeKeyToken(tokens[len(tokens)-1])
-	if !valid {
-		return Chord{}, false
-	}
-	if impliedShift {
-		c.Shift = true
-	}
-	c.Key = key
-	return c, true
 }
 
 // FormatZellijChord formats a canonical Chord in Zellij KDL key syntax
@@ -401,57 +320,12 @@ func FormatZellijChord(c Chord) (string, bool) {
 		parts = append(parts, "Super")
 	}
 	key := c.Key
-	shiftHandled := false
 	if len(key) == 1 && key[0] >= 'a' && key[0] <= 'z' && c.Shift && !c.Ctrl && !c.Alt && !c.Super {
 		key = strings.ToUpper(key)
-		shiftHandled = true
-	}
-	if c.Shift && !shiftHandled {
+	} else if c.Shift {
 		parts = append(parts, "Shift")
 	}
-	switch key {
-	case "minus":
-		key = "-"
-	case "plus":
-		key = "+"
-	case "comma":
-		key = ","
-	case "space":
-		key = "Space"
-	case "backspace":
-		key = "Backspace"
-	case "esc":
-		key = "Esc"
-	case "enter":
-		key = "Enter"
-	case "tab":
-		key = "Tab"
-	case "left":
-		key = "Left"
-	case "right":
-		key = "Right"
-	case "up":
-		key = "Up"
-	case "down":
-		key = "Down"
-	case "home":
-		key = "Home"
-	case "end":
-		key = "End"
-	case "delete":
-		key = "Delete"
-	case "insert":
-		key = "Insert"
-	case "pageup":
-		key = "PageUp"
-	case "pagedown":
-		key = "PageDown"
-	default:
-		if tmuxFKey.MatchString(key) {
-			key = strings.ToUpper(key)
-		}
-	}
-	parts = append(parts, key)
+	parts = append(parts, formatTitleKey(key, zellijKeyNames))
 	return strings.Join(parts, " "), true
 }
 
@@ -460,34 +334,7 @@ func ParseZellijChord(raw string) (Chord, bool) {
 	if raw == " " {
 		return Chord{Key: "space"}, true
 	}
-	fields := strings.Fields(raw)
-	if len(fields) == 0 {
-		return Chord{}, false
-	}
-	var c Chord
-	for _, mod := range fields[:len(fields)-1] {
-		switch strings.ToLower(mod) {
-		case "ctrl":
-			c.Ctrl = true
-		case "alt":
-			c.Alt = true
-		case "shift":
-			c.Shift = true
-		case "super":
-			c.Super = true
-		default:
-			return Chord{}, false
-		}
-	}
-	key, impliedShift, ok := normalizeKeyToken(fields[len(fields)-1])
-	if !ok {
-		return Chord{}, false
-	}
-	if impliedShift {
-		c.Shift = true
-	}
-	c.Key = key
-	return c, true
+	return parseChordTokens(strings.Fields(raw), zellijMods)
 }
 
 // actionTarget maps a canonical action string (History's Action field) to each
@@ -501,6 +348,7 @@ type actionTarget struct {
 }
 
 var canonicalActions = map[string]actionTarget{
+	"tmux command prompt": {tmux: "command-prompt"},
 	"select-pane -L": {
 		tmux: "select-pane -L", tui: "focus_pane_left", desktop: "pane.go:left", zellij: `MoveFocus "Left"`, repeat: true,
 	},
@@ -593,58 +441,51 @@ var canonicalActions = map[string]actionTarget{
 	},
 }
 
-// Reverse lookup maps for importing from Herdr TUI, Herdr Desktop, and Zellij.
-var herdrToCanonical = map[string]string{
-	"focus_pane_left":    "select-pane -L",
-	"focus_pane_down":    "select-pane -D",
-	"focus_pane_up":      "select-pane -U",
-	"focus_pane_right":   "select-pane -R",
-	"resize_pane_left":   "resize-pane -L",
-	"resize_pane_down":   "resize-pane -D",
-	"resize_pane_up":     "resize-pane -U",
-	"resize_pane_right":  "resize-pane -R",
-	"workspace_picker":   "session tree",
-	"previous_tab":       "previous-window",
-	"next_tab":           "next-window",
-	"new_tab":            "new-window",
-	"new_workspace":      "new-session",
-	"next_workspace":     "switch-client -n",
-	"previous_workspace": "switch-client -p",
-	"split_vertical":     `split-window -h -c "#{pane_current_path}"`,
-	"split_horizontal":   `split-window -v -c "#{pane_current_path}"`,
-	"zoom":               "resize-pane -Z",
-	"last_pane":          "last-pane",
-	"cycle_pane_next":    "select-pane -t :.+",
-	"detach":             "detach-client",
-	"close_pane":         "kill-pane",
-	"close_tab":          "kill-window",
-	"rename_tab":         "rename-window",
-	"rename_workspace":   "rename-session",
-	"copy_mode":          "copy-mode",
+// Reverse lookup maps for importing from Herdr TUI and Herdr Desktop, derived
+// from canonicalActions with explicit tie-breakers for shared native names.
+var (
+	herdrToCanonical   = map[string]string{}
+	desktopToCanonical = map[string]string{}
+)
+
+func init() {
+	for canonical, spec := range canonicalActions {
+		if spec.tui != "" {
+			herdrToCanonical[spec.tui] = canonical
+		}
+		if spec.desktop != "" {
+			desktopToCanonical[spec.desktop] = canonical
+		}
+	}
+	herdrToCanonical["workspace_picker"] = "session tree"
+	herdrToCanonical["split_vertical"] = `split-window -h -c "#{pane_current_path}"`
+	herdrToCanonical["split_horizontal"] = `split-window -v -c "#{pane_current_path}"`
+	desktopToCanonical["pane.split:right"] = "split-window -h"
+	desktopToCanonical["pane.split:down"] = "split-window"
 }
 
-var desktopToCanonical = map[string]string{
-	"pane.go:left":      "select-pane -L",
-	"pane.go:down":      "select-pane -D",
-	"pane.go:up":        "select-pane -U",
-	"pane.go:right":     "select-pane -R",
-	"pane.resize:left":  "resize-pane -L",
-	"pane.resize:down":  "resize-pane -D",
-	"pane.resize:up":    "resize-pane -U",
-	"pane.resize:right": "resize-pane -R",
-	"tab.prev":          "previous-window",
-	"tab.next":          "next-window",
-	"tab.new":           "new-window",
-	"tab.close":         "kill-window",
-	"tab.rename":        "rename-window",
-	"space.new":         "new-session",
-	"space.next":        "switch-client -n",
-	"space.prev":        "switch-client -p",
-	"space.rename":      "rename-session",
-	"pane.split:right":  "split-window -h",
-	"pane.split:down":   "split-window",
-	"pane.zoom":         "resize-pane -Z",
-	"pane.close":        "kill-pane",
+type bindingCollector struct {
+	source   string
+	seen     map[[2]string]bool
+	bindings []Binding
+}
+
+func (c *bindingCollector) add(table, key, action string, repeat bool) {
+	k := [2]string{table, key}
+	if c.seen[k] || action == "" {
+		return
+	}
+	if c.seen == nil {
+		c.seen = map[[2]string]bool{}
+	}
+	c.seen[k] = true
+	c.bindings = append(c.bindings, Binding{
+		Table:     table,
+		Key:       key,
+		Action:    action,
+		Repeat:    repeat,
+		Signature: digest(c.source + ":" + table + ":" + key + ":" + action),
+	})
 }
 
 func selectWindowIndex(action string) (int, bool) {
@@ -662,7 +503,7 @@ func selectWindowIndex(action string) (int, bool) {
 
 // allSupportedMuxes is the default built-in list of multiplexers supported for
 // bidirectional keybinding import/export.
-var allSupportedMuxes = []string{"tmux", "herdr", "herdr-app", "zellij"}
+var allSupportedMuxes = []string{"tmux", "herdr", "herdr-app", "zellij", "tern", "rex"}
 
 func SourceSupported(source string) bool {
 	b, ok := LookupBackend(source)
@@ -702,8 +543,4 @@ func formatPrefixForTarget(target, prefix string) string {
 		}
 	}
 	return prefix
-}
-
-func formatBindingError(source, target string, err error) error {
-	return fmt.Errorf("%s -> %s: %w", source, target, err)
 }

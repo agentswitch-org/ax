@@ -19,6 +19,7 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/convert"
 	"github.com/agentswitch-org/ax/internal/session"
 	_ "modernc.org/sqlite"
 )
@@ -29,9 +30,33 @@ func openSQLite(path, mode string) (*sql.DB, error) {
 		return nil, err
 	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), OmitHost: true}
-	q := url.Values{"mode": {mode}, "_pragma": {"busy_timeout(5000)"}}
-	u.RawQuery = q.Encode()
+	u.RawQuery = url.Values{"mode": {mode}, "_pragma": {"busy_timeout(5000)"}}.Encode()
 	return sql.Open("sqlite", u.String())
+}
+
+func withReadTx(dbPath string, fn func(*sql.Tx) error) error {
+	db, err := openSQLite(dbPath, "ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return fn(tx)
+}
+
+func encodeNativeFile(name string, raw []byte) NativeFile {
+	return NativeFile{Path: name, ContentBase64: base64.StdEncoding.EncodeToString(raw)}
+}
+
+func writeAtomicFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return axdir.WriteFileAtomic(path, data, 0o600)
 }
 
 // captureNative extracts the lossless native artifact(s) for any built-in
@@ -51,15 +76,7 @@ func captureNative(format string, s session.Session) (*NativePayload, error) {
 			run := filepath.Dir(s.File)
 			name = filepath.ToSlash(filepath.Join(filepath.Base(filepath.Dir(run)), filepath.Base(run), name))
 		}
-		return &NativePayload{
-			Format:   format,
-			Version:  1,
-			Encoding: "files",
-			Files: []NativeFile{{
-				Path:          name,
-				ContentBase64: base64.StdEncoding.EncodeToString(raw),
-			}},
-		}, nil
+		return &NativePayload{Format: format, Version: 1, Encoding: "files", Files: []NativeFile{encodeNativeFile(name, raw)}}, nil
 
 	case "grok":
 		if s.File == "" {
@@ -75,23 +92,21 @@ func captureNative(format string, s session.Session) (*NativePayload, error) {
 				}
 				return nil, err
 			}
-			files = append(files, NativeFile{
-				Path:          name,
-				ContentBase64: base64.StdEncoding.EncodeToString(raw),
-			})
+			files = append(files, encodeNativeFile(name, raw))
 		}
-		return &NativePayload{
-			Format:   "grok",
-			Version:  1,
-			Encoding: "files",
-			Files:    files,
-		}, nil
+		return &NativePayload{Format: "grok", Version: 1, Encoding: "files", Files: files}, nil
 
 	case "opencode":
 		if s.Database == "" {
 			return nil, nil
 		}
-		return captureOpenCodeNative(s)
+		var out *NativePayload
+		err := withReadTx(s.Database, func(tx *sql.Tx) error {
+			var e error
+			out, e = captureOpenCodeRows(tx, s)
+			return e
+		})
+		return out, err
 
 	case "antigravity":
 		if s.Database == "" {
@@ -102,21 +117,6 @@ func captureNative(format string, s session.Session) (*NativePayload, error) {
 	default:
 		return nil, nil
 	}
-}
-
-func captureOpenCodeNative(s session.Session) (*NativePayload, error) {
-	db, err := openSQLite(s.Database, "ro")
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	return captureOpenCodeRows(tx, s)
 }
 
 func captureOpenCodeRows(tx *sql.Tx, s session.Session) (*NativePayload, error) {
@@ -134,38 +134,21 @@ func captureOpenCodeRows(tx *sql.Tx, s session.Session) (*NativePayload, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &NativePayload{
-		Format:   "opencode",
-		Version:  1,
-		Encoding: "sqlite",
-		SQLite: &NativeSQLite{
-			Variant: variant,
-			Tables:  tables,
-		},
-	}, nil
+	return &NativePayload{Format: "opencode", Version: 1, Encoding: "sqlite", SQLite: &NativeSQLite{Variant: variant, Tables: tables}}, nil
 }
 
 func captureAntigravityNative(s session.Session) (*NativePayload, error) {
-	db, err := openSQLite(s.Database, "ro")
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	tables, err := dumpSQLiteTables(tx, []struct{ name, where string }{
-		{"conversation_summaries", "conversation_id = ?"},
-	}, s.ID)
-	if err != nil {
+	var tables []NativeTable
+	if err := withReadTx(s.Database, func(tx *sql.Tx) error {
+		var err error
+		tables, err = dumpSQLiteTables(tx, []struct{ name, where string }{{"conversation_summaries", "conversation_id = ?"}}, s.ID)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 
 	root := filepath.Dir(s.Database)
 	var files []NativeFile
-
 	// Capture per-conversation steps DB via SQLite VACUUM INTO for WAL safety.
 	convDB := filepath.Join(root, "conversations", s.ID+".db")
 	if _, err := os.Stat(convDB); err == nil {
@@ -173,36 +156,21 @@ func captureAntigravityNative(s session.Session) (*NativePayload, error) {
 		if err != nil {
 			return nil, err
 		}
-		files = append(files, NativeFile{
-			Path:          "conversation.db",
-			ContentBase64: base64.StdEncoding.EncodeToString(raw),
-		})
+		files = append(files, encodeNativeFile("conversation.db", raw))
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-
 	// Capture brain transcript log if present.
 	for _, name := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
-		p := filepath.Join(root, "brain", s.ID, ".system_generated", "logs", name)
-		if raw, err := os.ReadFile(p); err == nil {
-			files = append(files, NativeFile{
-				Path:          name,
-				ContentBase64: base64.StdEncoding.EncodeToString(raw),
-			})
+		if raw, err := os.ReadFile(filepath.Join(root, "brain", s.ID, ".system_generated", "logs", name)); err == nil {
+			files = append(files, encodeNativeFile(name, raw))
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
 	}
-
 	return &NativePayload{
-		Format:   "antigravity",
-		Version:  1,
-		Encoding: "sqlite+files",
-		Files:    files,
-		SQLite: &NativeSQLite{
-			Variant: "antigravity",
-			Tables:  tables,
-		},
+		Format: "antigravity", Version: 1, Encoding: "sqlite+files", Files: files,
+		SQLite: &NativeSQLite{Variant: "antigravity", Tables: tables},
 	}, nil
 }
 
@@ -240,8 +208,7 @@ func dumpSQLiteTables(db *sql.Tx, specs []struct{ name, where string }, id strin
 			return nil, err
 		}
 		tbl := NativeTable{Name: spec.name, Columns: cols}
-		rowIdx := 0
-		for rows.Next() {
+		for rowIdx := 0; rows.Next(); rowIdx++ {
 			vals := make([]any, len(cols))
 			ptrs := make([]any, len(cols))
 			for i := range vals {
@@ -258,13 +225,11 @@ func dumpSQLiteTables(db *sql.Tx, specs []struct{ name, where string }, id strin
 						tbl.Blobs = map[string]string{}
 					}
 					tbl.Blobs[strconv.Itoa(rowIdx)+":"+strconv.Itoa(i)] = base64.StdEncoding.EncodeToString(b)
-					row[i] = nil
 				} else {
 					row[i] = v
 				}
 			}
 			tbl.Rows = append(tbl.Rows, row)
-			rowIdx++
 		}
 		err = rows.Err()
 		_ = rows.Close()
@@ -285,10 +250,7 @@ func restoreNative(format string, h config.Harness, rec SessionRecord, targetID,
 	if rec.Native == nil {
 		return "", fmt.Errorf("missing native payload for %s", format)
 	}
-	now := time.Now().UTC()
-	if !rec.Summary.Last.IsZero() {
-		now = rec.Summary.Last.UTC()
-	}
+	now := cmp.Or(rec.Summary.Last.UTC(), time.Now().UTC())
 
 	switch format {
 	case "claude", "codex", "pi", "omp":
@@ -315,13 +277,7 @@ func restoreNative(format string, h config.Harness, rec SessionRecord, targetID,
 			return "", err
 		}
 		fullPath := filepath.Join(root, relPath)
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0o700); err != nil {
-			return "", err
-		}
-		if err := axdir.WriteFileAtomic(fullPath, rewritten, 0o600); err != nil {
-			return "", err
-		}
-		return fullPath, nil
+		return fullPath, writeAtomicFile(fullPath, rewritten)
 
 	case "grok":
 		return restoreGrokNative(h, rec, targetID, targetDir)
@@ -335,26 +291,20 @@ func restoreNative(format string, h config.Harness, rec SessionRecord, targetID,
 }
 
 func harnessStoreRoot(format string, h config.Harness) (string, error) {
-	switch format {
-	case "opencode":
-		for _, st := range h.EffectiveStores() {
-			if st.Xlate != "" || st.DB == "" {
-				continue
-			}
-			return filepath.Abs(st.DB)
+	for _, st := range h.EffectiveStores() {
+		if st.Xlate != "" {
+			continue
 		}
-	case "antigravity":
-		for _, st := range h.EffectiveStores() {
-			if st.Xlate != "" || st.DB == "" {
-				continue
+		switch format {
+		case "opencode":
+			if st.DB != "" {
+				return filepath.Abs(st.DB)
 			}
-			return filepath.Abs(filepath.Dir(st.DB))
-		}
-	default:
-		for _, st := range h.EffectiveStores() {
-			if st.Xlate != "" {
-				continue
+		case "antigravity":
+			if st.DB != "" {
+				return filepath.Abs(filepath.Dir(st.DB))
 			}
+		default:
 			if root, ok := config.StoreRoot(format, st); ok && root != "" {
 				return filepath.Abs(root)
 			}
@@ -391,146 +341,122 @@ func nativeRelPath(format, id, dir string, stamp time.Time) (string, error) {
 	}
 }
 
+func rewriteJSONLLines(raw []byte, rewrite func(lineIdx int, trimmed []byte) ([]byte, bool)) ([]byte, error) {
+	var out bytes.Buffer
+	rd := bufio.NewReader(bytes.NewReader(raw))
+	for lineIdx := 0; ; lineIdx++ {
+		line, err := rd.ReadBytes('\n')
+		if len(line) > 0 {
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 && trimmed[0] == '{' {
+				if rewritten, changed := rewrite(lineIdx, trimmed); changed {
+					out.Write(rewritten)
+					if !bytes.HasSuffix(rewritten, []byte("\n")) {
+						out.WriteByte('\n')
+					}
+					goto next
+				}
+			}
+			out.Write(line)
+		}
+	next:
+		if err == io.EOF {
+			return out.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func rewriteJSONObject(trimmed []byte, useNumber bool, mutate func(map[string]any) bool) ([]byte, bool) {
+	var obj map[string]any
+	if useNumber {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if dec.Decode(&obj) != nil {
+			return nil, false
+		}
+	} else if json.Unmarshal(trimmed, &obj) != nil {
+		return nil, false
+	}
+	if !mutate(obj) {
+		return nil, false
+	}
+	b, err := marshalNoEscape(obj)
+	return b, err == nil
+}
+
 func rewriteJSONLNative(format string, raw []byte, oldID, newID, oldDir, newDir string) ([]byte, error) {
 	idChanged := oldID != "" && newID != "" && oldID != newID
 	dirChanged := newDir != "" && oldDir != newDir
 	if !idChanged && !dirChanged {
 		return raw, nil
 	}
-
-	var out bytes.Buffer
-	rd := bufio.NewReader(bytes.NewReader(raw))
-	lineIdx := 0
-	for {
-		line, err := rd.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 && trimmed[0] == '{' {
-				rewritten, changed := rewriteJSONLLine(format, lineIdx, trimmed, oldID, newID, newDir, idChanged, dirChanged)
-				if changed {
-					out.Write(rewritten)
-					if !bytes.HasSuffix(rewritten, []byte("\n")) {
-						out.WriteByte('\n')
-					}
-				} else {
-					out.Write(line)
-				}
-			} else {
-				out.Write(line)
-			}
-			lineIdx++
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	return out.Bytes(), nil
-}
-
-func rewriteJSONLLine(format string, lineIdx int, trimmed []byte, oldID, newID, newDir string, idChanged, dirChanged bool) ([]byte, bool) {
-	switch format {
-	case "claude":
-		if !bytes.Contains(trimmed, []byte(`"sessionId"`)) && !bytes.Contains(trimmed, []byte(`"cwd"`)) {
-			return nil, false
-		}
-		var obj map[string]any
-		if json.Unmarshal(trimmed, &obj) != nil {
-			return nil, false
-		}
-		changed := false
-		if idChanged {
-			if _, ok := obj["sessionId"]; ok {
-				obj["sessionId"] = newID
-				changed = true
-			}
-		}
-		if dirChanged {
-			if _, ok := obj["cwd"]; ok {
-				obj["cwd"] = newDir
-				changed = true
-			}
-		}
-		if !changed {
-			return nil, false
-		}
-		b, err := marshalNoEscape(obj)
-		if err != nil {
-			return nil, false
-		}
-		return b, true
-
-	case "codex":
-		if lineIdx > 2 && !bytes.Contains(trimmed, []byte(`"session_meta"`)) && !(idChanged && bytes.Contains(trimmed, []byte(`"thread_id"`))) {
-			return nil, false
-		}
-		var obj map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(trimmed))
-		decoder.UseNumber()
-		if decoder.Decode(&obj) != nil {
-			return nil, false
-		}
-		payload, ok := obj["payload"].(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		if obj["type"] != "session_meta" {
-			if !idChanged || payload["thread_id"] != oldID {
+	return rewriteJSONLLines(raw, func(lineIdx int, trimmed []byte) ([]byte, bool) {
+		switch format {
+		case "claude":
+			if !bytes.Contains(trimmed, []byte(`"sessionId"`)) && !bytes.Contains(trimmed, []byte(`"cwd"`)) {
 				return nil, false
 			}
-			payload["thread_id"] = newID
-			b, err := marshalNoEscape(obj)
-			return b, err == nil
+			return rewriteJSONObject(trimmed, false, func(obj map[string]any) bool {
+				changed := false
+				if idChanged {
+					if _, ok := obj["sessionId"]; ok {
+						obj["sessionId"], changed = newID, true
+					}
+				}
+				if dirChanged {
+					if _, ok := obj["cwd"]; ok {
+						obj["cwd"], changed = newDir, true
+					}
+				}
+				return changed
+			})
+		case "codex":
+			if lineIdx > 2 && !bytes.Contains(trimmed, []byte(`"session_meta"`)) && !(idChanged && bytes.Contains(trimmed, []byte(`"thread_id"`))) {
+				return nil, false
+			}
+			return rewriteJSONObject(trimmed, true, func(obj map[string]any) bool {
+				payload, ok := obj["payload"].(map[string]any)
+				if !ok {
+					return false
+				}
+				if obj["type"] != "session_meta" {
+					if !idChanged || payload["thread_id"] != oldID {
+						return false
+					}
+					payload["thread_id"] = newID
+					return true
+				}
+				if idChanged {
+					payload["id"] = newID
+				}
+				if dirChanged {
+					payload["cwd"] = newDir
+				}
+				return idChanged || dirChanged
+			})
+		case "pi", "omp":
+			// For OMP, line 0 can be the 256-byte padded title header (leave byte-exact!),
+			// and the v3 session header is line 0 or line 1.
+			if lineIdx > 2 {
+				return nil, false
+			}
+			return rewriteJSONObject(trimmed, false, func(obj map[string]any) bool {
+				if obj["type"] != "session" {
+					return false
+				}
+				if idChanged {
+					obj["id"] = newID
+				}
+				if dirChanged {
+					obj["cwd"] = newDir
+				}
+				return idChanged || dirChanged
+			})
 		}
-		changed := false
-		if idChanged {
-			payload["id"] = newID
-			changed = true
-		}
-		if dirChanged {
-			payload["cwd"] = newDir
-			changed = true
-		}
-		if !changed {
-			return nil, false
-		}
-		b, err := marshalNoEscape(obj)
-		if err != nil {
-			return nil, false
-		}
-		return b, true
-
-	case "pi", "omp":
-		// For OMP, line 0 can be the 256-byte padded title header (leave byte-exact!),
-		// and the v3 session header is line 0 or line 1.
-		if lineIdx > 2 {
-			return nil, false
-		}
-		var obj map[string]any
-		if json.Unmarshal(trimmed, &obj) != nil || obj["type"] != "session" {
-			return nil, false
-		}
-		changed := false
-		if idChanged {
-			obj["id"] = newID
-			changed = true
-		}
-		if dirChanged {
-			obj["cwd"] = newDir
-			changed = true
-		}
-		if !changed {
-			return nil, false
-		}
-		b, err := marshalNoEscape(obj)
-		if err != nil {
-			return nil, false
-		}
-		return b, true
-	}
-	return nil, false
+		return nil, false
+	})
 }
 
 func marshalNoEscape(v any) ([]byte, error) {
@@ -543,22 +469,28 @@ func marshalNoEscape(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func rewriteIndentedJSON(raw []byte, mutate func(map[string]any) bool) []byte {
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) == nil && mutate(obj) {
+		if updated, err := json.MarshalIndent(obj, "", "  "); err == nil {
+			return append(updated, '\n')
+		}
+	}
+	return raw
+}
+
 func restoreGrokNative(h config.Harness, rec SessionRecord, targetID, targetDir string) (string, error) {
 	root, err := harnessStoreRoot("grok", h)
 	if err != nil {
 		return "", err
 	}
-	project := strings.Map(func(r rune) rune {
+	project := strings.Trim(strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			return r
 		}
 		return '-'
-	}, targetDir)
-	project = strings.Trim(project, "-")
-	if project == "" {
-		project = "session"
-	}
-	sessDir := filepath.Join(root, "sessions", project, targetID)
+	}, targetDir), "-")
+	sessDir := filepath.Join(root, "sessions", cmp.Or(project, "session"), targetID)
 	if err := os.MkdirAll(sessDir, 0o700); err != nil {
 		return "", err
 	}
@@ -567,12 +499,11 @@ func restoreGrokNative(h config.Harness, rec SessionRecord, targetID, targetDir 
 	dirChanged := targetDir != "" && targetDir != rec.Origin.Dir
 
 	for _, nf := range rec.Native.Files {
-		name := nf.Path
 		raw, err := base64.StdEncoding.DecodeString(nf.ContentBase64)
 		if err != nil {
 			return "", err
 		}
-		switch name {
+		switch nf.Path {
 		case "summary.json":
 			var summary struct {
 				Info struct {
@@ -584,34 +515,42 @@ func restoreGrokNative(h config.Harness, rec SessionRecord, targetID, targetDir 
 				return "", fmt.Errorf("invalid Grok summary")
 			}
 			if idChanged || dirChanged {
-				var obj map[string]any
-				if json.Unmarshal(raw, &obj) == nil {
-					if info, ok := obj["info"].(map[string]any); ok {
-						if idChanged {
-							info["id"] = targetID
-						}
-						if dirChanged {
-							info["cwd"] = targetDir
-						}
-						if updated, err := json.MarshalIndent(obj, "", "  "); err == nil {
-							raw = append(updated, '\n')
-						}
+				raw = rewriteIndentedJSON(raw, func(obj map[string]any) bool {
+					info, ok := obj["info"].(map[string]any)
+					if !ok {
+						return false
 					}
-				}
+					if idChanged {
+						info["id"] = targetID
+					}
+					if dirChanged {
+						info["cwd"] = targetDir
+					}
+					return true
+				})
 			}
 		case "usage.json":
 			if idChanged {
-				var obj map[string]any
-				if json.Unmarshal(raw, &obj) == nil {
+				raw = rewriteIndentedJSON(raw, func(obj map[string]any) bool {
 					obj["sessionId"] = targetID
-					if updated, err := json.MarshalIndent(obj, "", "  "); err == nil {
-						raw = append(updated, '\n')
-					}
-				}
+					return true
+				})
 			}
 		case "updates.jsonl":
 			if idChanged {
-				raw, err = rewriteGrokUpdatesSessionID(raw, rec.Origin.SessionID, targetID)
+				raw, err = rewriteJSONLLines(raw, func(_ int, trimmed []byte) ([]byte, bool) {
+					return rewriteJSONObject(trimmed, false, func(obj map[string]any) bool {
+						params, ok := obj["params"].(map[string]any)
+						if !ok {
+							return false
+						}
+						if sid, _ := params["sessionId"].(string); sid != "" {
+							params["sessionId"] = targetID
+							return true
+						}
+						return false
+					})
+				})
 				if err != nil {
 					return "", err
 				}
@@ -619,7 +558,7 @@ func restoreGrokNative(h config.Harness, rec SessionRecord, targetID, targetDir 
 		default:
 			continue
 		}
-		if err := axdir.WriteFileAtomic(filepath.Join(sessDir, name), raw, 0o600); err != nil {
+		if err := axdir.WriteFileAtomic(filepath.Join(sessDir, nf.Path), raw, 0o600); err != nil {
 			return "", err
 		}
 	}
@@ -629,40 +568,6 @@ func restoreGrokNative(h config.Harness, rec SessionRecord, targetID, targetDir 
 		}
 	}
 	return filepath.Join(sessDir, "summary.json"), nil
-}
-
-func rewriteGrokUpdatesSessionID(raw []byte, oldID, newID string) ([]byte, error) {
-	var out bytes.Buffer
-	rd := bufio.NewReader(bytes.NewReader(raw))
-	for {
-		line, err := rd.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 && trimmed[0] == '{' {
-				var obj map[string]any
-				if json.Unmarshal(trimmed, &obj) == nil {
-					if params, ok := obj["params"].(map[string]any); ok {
-						if sid, _ := params["sessionId"].(string); sid == oldID || sid != "" {
-							params["sessionId"] = newID
-							if b, mErr := marshalNoEscape(obj); mErr == nil {
-								out.Write(b)
-								goto nextLine
-							}
-						}
-					}
-				}
-			}
-			out.Write(line)
-		}
-	nextLine:
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	return out.Bytes(), nil
 }
 
 func mergeOpenCode(tx *sql.Tx, rec SessionRecord, targetID, targetDir string, overwrite bool) error {
@@ -678,7 +583,7 @@ func mergeOpenCode(tx *sql.Tx, rec SessionRecord, targetID, targetDir string, ov
 			return err
 		}
 	case "opencode-v2":
-		if err := ensureOpenCodeV2Tables(tx); err != nil {
+		if err := convert.EnsureOpenCodeV2Schema(tx); err != nil {
 			return err
 		}
 	default:
@@ -699,15 +604,18 @@ func mergeOpenCode(tx *sql.Tx, rec SessionRecord, targetID, targetDir string, ov
 			return err
 		}
 	}
-	idChanged := rec.Origin.SessionID != "" && targetID != rec.Origin.SessionID
+	// The first table holds the source of these rows. Canonical staging
+	// already used targetID; the archive origin still names the original.
+	var idChanged bool
 	msgIDMap := map[string]string{}
 	partSeq := 0
 
-	for _, tbl := range rec.Native.SQLite.Tables {
+	for _, tbl := range data.Tables {
 		if err := insertSQLiteRows(tx, tbl, func(col string, val any) any {
 			switch tbl.Name {
 			case "session_v2", "session":
 				if col == "id" {
+					idChanged = val != targetID
 					return targetID
 				}
 				if col == "directory" && targetDir != "" {
@@ -749,45 +657,6 @@ func mergeOpenCode(tx *sql.Tx, rec SessionRecord, targetID, targetDir string, ov
 		}
 	}
 	return nil
-}
-
-func ensureOpenCodeV2Tables(tx *sql.Tx) error {
-	_, err := tx.Exec(`
-CREATE TABLE IF NOT EXISTS session_v2 (
-	id TEXT PRIMARY KEY,
-	directory TEXT NOT NULL DEFAULT '',
-	title TEXT NOT NULL DEFAULT '',
-	model TEXT NOT NULL DEFAULT '',
-	cost REAL,
-	tokens_input INTEGER NOT NULL DEFAULT 0,
-	tokens_output INTEGER NOT NULL DEFAULT 0,
-	tokens_cache_read INTEGER NOT NULL DEFAULT 0,
-	tokens_cache_write INTEGER NOT NULL DEFAULT 0,
-	time_created INTEGER NOT NULL DEFAULT 0,
-	time_updated INTEGER NOT NULL DEFAULT 0,
-	time_busy INTEGER NOT NULL DEFAULT 0,
-	time_idle INTEGER NOT NULL DEFAULT 0,
-	parent_id TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS session_message (
-	id TEXT PRIMARY KEY,
-	session_id TEXT NOT NULL,
-	seq INTEGER NOT NULL DEFAULT 0,
-	type TEXT NOT NULL DEFAULT '',
-	time_created INTEGER NOT NULL DEFAULT 0,
-	data TEXT NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS idx_session_message_session_seq ON session_message(session_id, seq);
-CREATE TABLE IF NOT EXISTS session_part (
-	id TEXT PRIMARY KEY,
-	session_id TEXT NOT NULL,
-	message_id TEXT NOT NULL,
-	ordinal INTEGER NOT NULL DEFAULT 0,
-	type TEXT NOT NULL DEFAULT '',
-	data TEXT NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS idx_session_part_msg ON session_part(session_id, message_id, ordinal);`)
-	return err
 }
 
 func ensureOpenCodeV1Tables(tx *sql.Tx) error {
@@ -833,14 +702,10 @@ func restoreAntigravityNative(h config.Harness, rec SessionRecord, targetID, tar
 		if err != nil {
 			return "", err
 		}
-		switch filepath.Base(nf.Path) {
+		switch base := filepath.Base(nf.Path); base {
 		case "conversation.db":
-			convDir := filepath.Join(root, "conversations")
-			if err := os.MkdirAll(convDir, 0o700); err != nil {
-				return "", err
-			}
-			convPath = filepath.Join(convDir, targetID+".db")
-			if err := axdir.WriteFileAtomic(convPath, raw, 0o600); err != nil {
+			convPath = filepath.Join(root, "conversations", targetID+".db")
+			if err := writeAtomicFile(convPath, raw); err != nil {
 				return "", err
 			}
 			cdb, err := openSQLite(convPath, "rw")
@@ -857,16 +722,11 @@ func restoreAntigravityNative(h config.Harness, rec SessionRecord, targetID, tar
 				return "", err
 			}
 		case "transcript_full.jsonl", "transcript.jsonl":
-			logsDir := filepath.Join(root, "brain", targetID, ".system_generated", "logs")
-			if err := os.MkdirAll(logsDir, 0o700); err != nil {
-				return "", err
-			}
-			if err := axdir.WriteFileAtomic(filepath.Join(logsDir, filepath.Base(nf.Path)), raw, 0o600); err != nil {
+			if err := writeAtomicFile(filepath.Join(root, "brain", targetID, ".system_generated", "logs", base), raw); err != nil {
 				return "", err
 			}
 		}
 	}
-
 	return cmp.Or(convPath, filepath.Join(root, "conversation_summaries.db")), nil
 }
 
@@ -918,9 +778,8 @@ func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, va
 		return err
 	}
 	for cRows.Next() {
-		var cid int
+		var cid, notnull, pk int
 		var name, ctype string
-		var notnull, pk int
 		var dflt any
 		if err := cRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
 			_ = cRows.Close()
@@ -928,29 +787,25 @@ func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, va
 		}
 		destCols[name] = true
 	}
+	rowsErr := cRows.Err()
 	_ = cRows.Close()
+	if rowsErr != nil {
+		return rowsErr
+	}
 
 	var keepIdx []int
-	var keepCols []string
-	var placeholders []string
+	var keepCols, placeholders []string
 	for i, col := range tbl.Columns {
-		if !isSafeIdentifier(col) || !destCols[col] {
-			continue
+		if isSafeIdentifier(col) && destCols[col] {
+			keepIdx, keepCols, placeholders = append(keepIdx, i), append(keepCols, col), append(placeholders, "?")
 		}
-		keepIdx = append(keepIdx, i)
-		keepCols = append(keepCols, col)
-		placeholders = append(placeholders, "?")
-	}
-	if err := cRows.Err(); err != nil {
-		return err
 	}
 	if len(keepCols) == 0 {
 		return fmt.Errorf("no compatible columns in %s", tbl.Name)
 	}
 
-	query := fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)",
-		tbl.Name, strings.Join(keepCols, ","), strings.Join(placeholders, ","))
-	stmt, err := tx.Prepare(query)
+	stmt, err := tx.Prepare(fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s)",
+		tbl.Name, strings.Join(keepCols, ","), strings.Join(placeholders, ",")))
 	if err != nil {
 		return err
 	}
@@ -962,18 +817,13 @@ func insertSQLiteRows(tx *sql.Tx, tbl NativeTable, transform func(col string, va
 		}
 		args := make([]any, len(keepIdx))
 		for pos, cIdx := range keepIdx {
-			var v any
-			if cIdx < len(row) {
-				v = row[cIdx]
-			}
-			if tbl.Blobs != nil {
-				if b64, ok := tbl.Blobs[strconv.Itoa(rIdx)+":"+strconv.Itoa(cIdx)]; ok {
-					raw, err := base64.StdEncoding.DecodeString(b64)
-					if err != nil {
-						return err
-					}
-					v = raw
+			v := row[cIdx]
+			if b64, ok := tbl.Blobs[strconv.Itoa(rIdx)+":"+strconv.Itoa(cIdx)]; ok {
+				raw, err := base64.StdEncoding.DecodeString(b64)
+				if err != nil {
+					return err
 				}
+				v = raw
 			}
 			if transform != nil {
 				v = transform(keepCols[pos], v)
@@ -1004,8 +854,7 @@ func deleteOwner(tx *sql.Tx, table, col, id string) error {
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil || n != 1 {
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("expected exactly one existing %s row for %s", table, id)
 	}
 	return nil

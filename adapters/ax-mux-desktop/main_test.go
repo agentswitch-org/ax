@@ -132,7 +132,7 @@ func TestHyprlandInventoryFocusClose(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	invResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
+	invResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
 	if invResp.Error != nil {
 		t.Fatalf("hyprland inventory error: %+v", invResp.Error)
 	}
@@ -140,18 +140,18 @@ func TestHyprlandInventoryFocusClose(t *testing.T) {
 	if m["scope"] != "desktop:hyprland:sig-1" || m["origin_pane"] != "0x55a1" {
 		t.Fatalf("unexpected hyprland metadata: %+v", m)
 	}
-	panes := m["panes"].([]muxPane)
+	panes := m["panes"].([]adapter.MuxPane)
 	if len(panes) != 2 || panes[0].ID != "0x55a1" || panes[0].Location.Session != "code" || panes[0].PID != 1001 {
 		t.Fatalf("unexpected hyprland panes: %+v", panes)
 	}
 
 	focusParams, _ := json.Marshal(map[string]any{"target": "0x55a2"})
-	focusResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams})
+	focusResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams})
 	if focusResp.Error != nil {
 		t.Fatalf("hyprland focus error: %+v", focusResp.Error)
 	}
 	closeParams, _ := json.Marshal(map[string]any{"target": "0x55a2"})
-	closeResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("3"), Method: "mux/close", Params: closeParams})
+	closeResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("3"), Method: "mux/close", Params: closeParams})
 	if closeResp.Error != nil {
 		t.Fatalf("hyprland close error: %+v", closeResp.Error)
 	}
@@ -162,7 +162,7 @@ func TestHyprlandInventoryFocusClose(t *testing.T) {
 
 	// Open with an explicit target must fail explicitly rather than silently ignoring target.
 	targetedOpen, _ := json.Marshal(map[string]any{"command": "claude", "target": "code"})
-	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("4"), Method: "mux/open", Params: targetedOpen}); resp.Error == nil {
+	if resp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("4"), Method: "mux/open", Params: targetedOpen}); resp.Error == nil {
 		t.Fatalf("expected explicit error when desktop open receives unsupported target")
 	}
 }
@@ -183,7 +183,7 @@ func TestSwayInventoryAndFocus(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	invResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
+	invResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
 	if invResp.Error != nil {
 		t.Fatalf("sway inventory error: %+v", invResp.Error)
 	}
@@ -191,13 +191,13 @@ func TestSwayInventoryAndFocus(t *testing.T) {
 	if m["origin_pane"] != "101" {
 		t.Fatalf("expected focused sway window 101 as origin, got %+v", m["origin_pane"])
 	}
-	panes := m["panes"].([]muxPane)
+	panes := m["panes"].([]adapter.MuxPane)
 	if len(panes) != 2 || panes[0].Cmd != "foot" || panes[1].Cmd != "Alacritty" {
 		t.Fatalf("unexpected sway panes: %+v", panes)
 	}
 
 	focusParams, _ := json.Marshal(map[string]any{"target": "102"})
-	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams}); resp.Error != nil {
+	if resp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams}); resp.Error != nil {
 		t.Fatalf("sway focus error: %+v", resp.Error)
 	}
 	if !slices.Contains(fake.calls, "swaymsg [con_id=102] focus") {
@@ -218,7 +218,7 @@ func TestAeroSpaceInventoryAndFocus(t *testing.T) {
 	srv.goos = "darwin"
 	ctx := context.Background()
 
-	invResp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
+	invResp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "mux/inventory"})
 	if invResp.Error != nil {
 		t.Fatalf("aerospace inventory error: %+v", invResp.Error)
 	}
@@ -226,13 +226,13 @@ func TestAeroSpaceInventoryAndFocus(t *testing.T) {
 	if m["origin_pane"] != "77" {
 		t.Fatalf("expected focused aerospace window 77, got %+v", m["origin_pane"])
 	}
-	panes := m["panes"].([]muxPane)
+	panes := m["panes"].([]adapter.MuxPane)
 	if len(panes) != 2 || panes[0].Location.Session != "A" || panes[0].PID != 3001 {
 		t.Fatalf("unexpected aerospace panes: %+v", panes)
 	}
 
 	focusParams, _ := json.Marshal(map[string]any{"target": "88"})
-	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams}); resp.Error != nil {
+	if resp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/focus", Params: focusParams}); resp.Error != nil {
 		t.Fatalf("aerospace focus error: %+v", resp.Error)
 	}
 	if !slices.Contains(fake.calls, "aerospace focus --window-id 88") {
@@ -248,14 +248,14 @@ func TestWindowsTerminalHonestCapabilitiesAndOpen(t *testing.T) {
 	srv.goos = "windows"
 	ctx := context.Background()
 
-	desc := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "adapter/describe"})
+	desc := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "adapter/describe"})
 	caps := desc.Result.(map[string]any)["capabilities"].([]string)
 	if !slices.Equal(caps, []string{"open"}) {
 		t.Fatalf("expected wt to advertise only [open], got %v", caps)
 	}
 
 	openParams, _ := json.Marshal(map[string]any{"dir": `C:\repo`, "title": "claude", "command": "claude"})
-	if resp := srv.handle(ctx, rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/open", Params: openParams}); resp.Error != nil {
+	if resp := srv.handle(ctx, adapter.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("2"), Method: "mux/open", Params: openParams}); resp.Error != nil {
 		t.Fatalf("wt open error: %+v", resp.Error)
 	}
 	if !slices.Contains(fake.calls, `wt -w 0 new-tab -d C:\repo --title claude cmd /C claude`) {

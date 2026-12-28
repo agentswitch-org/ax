@@ -78,7 +78,7 @@ func TestPreviewAntigravityNativeIDBeforeAndAfterIndexing(t *testing.T) {
 		if id == "" {
 			id = "not linked"
 		}
-		if got != "Target: project / tests\nSession: "+id+"\n\nGemini\n>\n" || m.read != "%5" || len(m.focuses) != 0 {
+		if got != "Location: project / tests\nSession: "+id+"\n\nGemini\n>\n" || m.read != "%5" || len(m.focuses) != 0 {
 			t.Fatalf("preview %q; read %q; focused %v", got, m.read, m.focuses)
 		}
 	}

@@ -40,3 +40,6 @@ func processStartToken(pid int) string {
 
 // IsAncestorPID is a no-op on Windows.
 func IsAncestorPID(ancestor, pid int) bool { return false }
+
+// Managed PTYs and native journal observations are Unix-only.
+func CallerAncestors() []int { return nil }

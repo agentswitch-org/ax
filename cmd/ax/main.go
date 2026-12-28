@@ -1,24 +1,30 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/agentswitch-org/ax/internal/adapter"
 	"github.com/agentswitch-org/ax/internal/app"
 	"github.com/agentswitch-org/ax/internal/axlog"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/build"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/dirs"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/muxkeys"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/skill"
+	"github.com/agentswitch-org/ax/internal/ternchat"
 	"github.com/agentswitch-org/ax/internal/update"
 	"golang.org/x/term"
 )
@@ -35,6 +41,8 @@ var appCommands = map[string]func(app.App, []string){
 	"archive":   app.App.Archive,
 	"unarchive": app.App.Unarchive,
 	"tag":       app.App.Tag,
+	"inspect":   app.App.Inspect,
+	"respond":   app.App.Respond,
 	"read":      app.App.Read,
 	"send":      app.App.Send,
 	"move":      app.App.Move,
@@ -52,34 +60,157 @@ var retiredCommands = map[string]bool{
 	"await-close": true, "reap-worker": true, "fence-check": true, "check": true,
 }
 
+// Protocol endpoints must never update AX or fall through to a harness.
+// Only the read-only Tern observer needs native source discovery.
+func managedCommand(args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	switch args[0] {
+	case "__ax_supervise":
+		if len(args) != 1 {
+			return true, fmt.Errorf("invalid supervisor arguments")
+		}
+		return true, broker.Serve(context.Background())
+	case "__ax_feed":
+		if len(args) != 1 {
+			return true, fmt.Errorf("invalid feed arguments")
+		}
+		return true, service.ServeAgentFeed(context.Background(), os.Stdin, os.Stdout)
+	case "__ax_view", "__ax_terminal":
+		if args[0] == "__ax_view" && len(args) == 4 && args[1] != "" && args[2] != "" {
+			return true, broker.AttachPopup(context.Background(), args[1], args[2], args[3], app.ManagedViewer{})
+		}
+		if len(args) != 3 || args[1] == "" || args[2] == "" {
+			return true, fmt.Errorf("expected a Session ID and generation")
+		}
+		if args[0] == "__ax_terminal" {
+			return true, service.ServeManagedTerminal(caller.SSHReceiver(context.Background()), args[1], args[2], os.Stdin, os.Stdout)
+		}
+		return true, ternchat.Attach(context.Background(), args[1], args[2], app.ManagedViewer{})
+	case "read":
+		// Keep the one-hop protocol behind a known verb: older clients
+		// reject the flag instead of invoking a default harness.
+		if len(args) == 2 && args[1] == "--history-page" {
+			return true, service.ServeHistoryPage(context.Background(), os.Stdin, os.Stdout)
+		}
+		if len(args) >= 2 && args[1] == "--watch-tern" {
+			if len(args) != 3 {
+				return true, fmt.Errorf("usage: ax read --watch-tern ID")
+			}
+			return true, service.WatchTernOMP(context.Background(), args[2])
+		}
+		if len(args) >= 2 && args[1] == "--observe-tern" {
+			return true, service.ServeTernObserver(context.Background(), args[2:], os.Stdout)
+		}
+	case "__ax_run":
+		return true, harness.RunManagedWith(context.Background(), args[1:], app.ManagedViewer{}, ternchat.Attach)
+	case "__ax_child":
+		return true, app.ExecManagedChild(args[1:])
+	case "serve":
+		if len(args) >= 2 && (args[1] == "--start-terminal" || args[1] == "--run-control" || args[1] == "--location-action" || args[1] == "--axql" || args[1] == "--upload") {
+			if len(args) != 2 {
+				return true, service.ErrInvalidInput
+			}
+			if cfg, err := config.Load(); err == nil {
+				harness.SetConfiguredAdapters(cfg.Adapters)
+				mux.SetConfiguredAdapters(cfg.Adapters)
+			}
+			ctx := caller.SSHReceiver(context.Background())
+			switch args[1] {
+			case "--start-terminal":
+				svc := service.New(service.Options{LocalOnly: true, AllowHeadless: true})
+				return true, svc.ServeTerminalStart(ctx, os.Stdin, os.Stdout)
+			case "--run-control":
+				svc := service.New(service.Options{LocalOnly: true, SetPermissions: app.SetSessionPermissions})
+				return true, svc.ServeRunControl(ctx, os.Stdin, os.Stdout)
+			case "--location-action":
+				svc := service.New(service.Options{LocalOnly: true})
+				return true, svc.ServeLocationAction(ctx, os.Stdin, os.Stdout)
+			case "--axql":
+				svc := service.New(service.Options{LocalOnly: true})
+				return true, svc.ServeAXQL(ctx, os.Stdin, os.Stdout)
+			case "--upload":
+				svc := service.New(service.Options{LocalOnly: true})
+				return true, svc.ServeAttachmentUpload(ctx, os.Stdin, os.Stdout)
+			}
+		}
+	case "__ax_stage":
+		return true, service.ServeDraftStage(caller.SSHReceiver(context.Background()), os.Stdin, os.Stdout)
+	case "__ax_handoff_dir":
+		if len(args) != 1 {
+			return true, fmt.Errorf("invalid handoff arguments")
+		}
+		dir, err := mux.SplitHandoffDir(true)
+		if err != nil {
+			return true, err
+		}
+		_, err = fmt.Println(dir)
+		return true, err
+	case "__ax_peer_view":
+		if len(args) != 6 {
+			return true, fmt.Errorf("expected peer host, Session ID, generation, source, and endpoint")
+		}
+		return true, mux.ExecPeerPopupView(args[1], args[2], args[3], args[4], args[5])
+	case "__ax_peer_attach":
+		if len(args) != 5 {
+			return true, fmt.Errorf("expected peer host, Session ID, mode, and endpoint")
+		}
+		return true, mux.ExecPeerSplitAttach(args[1], args[2], args[3], args[4])
+	}
+	return false, nil
+}
+
+func exitWithClose(code int) {
+	adapter.CloseAll()
+	os.Exit(code)
+}
+
 func main() {
 	defer adapter.CloseAll()
 	// Reading or installing the guide needs no AX config, mux, or session store.
-	if len(os.Args) > 1 && os.Args[1] == "skill" {
-		os.Exit(skill.Run(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 2 && os.Args[1] == "adapter" && (os.Args[2] == "check" || os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
-		os.Exit(runAdapterCommand(config.Config{}, os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 2 && os.Args[1] == "serve" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help" || os.Args[2] == "hash-password") {
-		os.Exit(runServeCommand(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 2 && os.Args[1] == "connect" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
-		os.Exit(runConnectCommand(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 2 && os.Args[1] == "mcp" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
-		os.Exit(runMCPCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 2 && os.Args[1] == "restore" && (os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
-		printRestoreUsage(os.Stdout)
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "backup" && (len(os.Args) == 2 || os.Args[2] == "--help" || os.Args[2] == "-h" || os.Args[2] == "help") {
-		printBackupUsage(os.Stdout)
-		return
+	if len(os.Args) > 1 {
+		cmd, sub := os.Args[1], ""
+		if len(os.Args) > 2 {
+			sub = os.Args[2]
+		}
+		switch {
+		case cmd == "skill":
+			os.Exit(skill.Run(os.Args[2:], os.Stdout, os.Stderr))
+		case cmd == "acp":
+			exitWithClose(runACPCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+		case cmd == "adapter" && (sub == "check" || isHelpArg(sub)):
+			os.Exit(runAdapterCommand(config.Config{}, os.Args[2:], os.Stdout, os.Stderr))
+		case cmd == "serve" && (sub == "hash-password" || isHelpArg(sub)):
+			os.Exit(runServeCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case cmd == "connect" && isHelpArg(sub):
+			os.Exit(runConnectCommand(os.Args[2:], os.Stdout, os.Stderr))
+		case cmd == "mcp" && isHelpArg(sub):
+			os.Exit(runMCPCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+		case cmd == "restore" && isHelpArg(sub):
+			printRestoreUsage(os.Stdout)
+			return
+		case cmd == "backup" && (len(os.Args) == 2 || isHelpArg(sub)):
+			printBackupUsage(os.Stdout)
+			return
+		case cmd == "query" && isHelpArg(sub):
+			printQueryUsage(os.Stdout)
+			return
+		case cmd == "supervisor" && (len(os.Args) == 2 || isHelpArg(sub)):
+			printSupervisorUsage(os.Stdout)
+			return
+		}
 	}
 
 	rawArgs := os.Args[1:]
+	if handled, err := managedCommand(rawArgs); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ax:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if len(rawArgs) > 0 && rawArgs[0] == "__ax_omp_reopen" {
 		if len(rawArgs) != 1 {
 			os.Exit(1)
@@ -107,10 +238,9 @@ func main() {
 		update.Automatic()
 		return
 	}
-	if len(rawArgs) == 1 && rawArgs[0] == "__ax_mux_refresh" {
-		if err := muxkeys.Refresh(); err != nil {
-			fmt.Fprintln(os.Stderr, "ax binding refresh:", err)
-			os.Exit(1)
+	if len(rawArgs) >= 1 && rawArgs[0] == "__ax_mux_refresh" {
+		if err := muxkeys.Refresh(rawArgs[1:]...); err != nil {
+			axlog.Printf("ax binding refresh: %v", err)
 		}
 		return
 	}
@@ -138,6 +268,19 @@ func main() {
 	if len(rawArgs) >= 2 && isKnownVerb(rawArgs[0]) && (rawArgs[1] == "--help" || rawArgs[1] == "-h") {
 		usage()
 		return
+	}
+
+	var wrapped harness.ShellRoute
+	if len(rawArgs) != 0 && rawArgs[0] == "--wrap" {
+		var err error
+		wrapped, err = shellCommand(rawArgs[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ax --wrap:", err)
+			os.Exit(2)
+		}
+		if wrapped.Native {
+			return
+		}
 	}
 
 	if err := app.RefreshOMPRoute(); err != nil {
@@ -187,19 +330,41 @@ func main() {
 		}
 		return
 	}
+	if wrapped.Format != "" && err == nil {
+		rawArgs, err = wrappedArgs(cfg, rawArgs[1], wrapped)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ax --wrap:", err)
+			os.Exit(2)
+		}
+	}
 	action, name, args := classifyCmd(rawArgs, cfg)
+	if (action == actionPick || action == actionVerb && (name == "pick" || name == "new")) && os.Getenv("AX_REX_ORIGIN") != "" {
+		defer muxkeys.RestoreRexOrigin()
+	}
 	verbHelp := action == actionVerb && len(args) > 0 && (args[0] == "--help" || args[0] == "-h")
 	if err != nil && !verbHelp && name != "help" && name != "--help" && name != "-h" && name != "version" && name != "--version" && name != "log" {
 		fmt.Fprintln(os.Stderr, "ax: config:", err)
 		os.Exit(1)
 	}
+	if err == nil {
+		if pErr := checkInboundSSHPeerPolicy(cfg, os.Getenv(caller.Env), action, name, args); pErr != nil {
+			fmt.Fprintf(os.Stderr, "ax: %v\n", pErr)
+			exitWithClose(1)
+		}
+	}
 	needsBindingSync := action == actionPick || (action == actionVerb && (name == "pick" || (name == "bindings" && (len(args) == 0 || args[0] != "off"))))
 	if err == nil && needsBindingSync && term.IsTerminal(int(os.Stdin.Fd())) {
 		if err := muxkeys.Sync(cfg.MuxBindingHistory == nil || *cfg.MuxBindingHistory); err != nil {
-			fmt.Fprintln(os.Stderr, "ax: mux binding history:", err)
+			fmt.Fprintln(os.Stderr, "ax: Client binding history:", err)
 		}
 	}
 	m := mux.NewForConfig(cfg)
+	if (action == actionPick || name == "pick" || name == "attach" || name == "new") &&
+		len(cfg.Muxes) == 0 && (cfg.Mux == "" || cfg.Mux == "auto") && mux.DetectedName() == "" {
+		if probed := mux.ProbeForInventory(m, cfg); slices.Contains(mux.ActiveMembers(probed, cfg), "rex") {
+			m = probed
+		}
+	}
 	popupVim := cfg.PopupVimOn()
 	// The initiating picker can override this one remote `new` invocation.
 	if name == "new" && len(args) > 0 && (args[0] == "--popup-vim=false" || args[0] == "--popup-vim=true") {
@@ -241,63 +406,42 @@ func main() {
 			return
 		}
 		if name == "new" && hasLeadingFlag(args, "--detach") {
-			code := runDetachedNew(cfg, m, args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
+			exitWithClose(runDetachedNew(cfg, m, args, os.Stdout, os.Stderr))
 		}
 		if name == "new" && hasLeadingFlag(args, "--parent") {
 			fmt.Fprintln(os.Stderr, "ax new: --parent requires --detach")
 			os.Exit(2)
 		}
 		if name == "attach" && hasAttachFlag(args, "--detach") {
-			code := runDetachedAttach(cfg, m, args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
+			exitWithClose(runDetachedAttach(cfg, m, args, os.Stdout, os.Stderr))
 		}
-		if name == "permissions" {
-			code := runPermissionsCommand(cfg, m, args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
-		}
-		if name == "fork" {
-			code := runForkCommand(cfg, m, args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
-		}
-		if name == "restore" {
-			code := runRestoreCommand(cfg, m, args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
-		}
-		if name == "backup" {
-			code := runBackupCommand(cfg, args, os.Stdin, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
-		}
-
 		if run := appCommands[name]; run != nil {
 			run(a, args)
 			return
 		}
 		switch name {
+		case "permissions":
+			exitWithClose(runPermissionsCommand(cfg, m, args, os.Stdout, os.Stderr))
+		case "fork":
+			exitWithClose(runForkCommand(cfg, m, args, os.Stdout, os.Stderr))
+		case "restore":
+			exitWithClose(runRestoreCommand(cfg, m, args, os.Stdout, os.Stderr))
+		case "backup":
+			exitWithClose(runBackupCommand(cfg, args, os.Stdin, os.Stdout, os.Stderr))
+		case "query":
+			exitWithClose(runQueryCommand(cfg, args, os.Stdin, os.Stdout, os.Stderr))
+		case "supervisor":
+			exitWithClose(runSupervisorCommand(cfg, args, os.Stdout, os.Stderr))
 		case "pick":
 			a.Pick()
 		case "serve":
-			code := runServeCommand(args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
+			exitWithClose(runServeCommand(args, os.Stdout, os.Stderr))
 		case "connect":
-			code := runConnectCommand(args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
+			exitWithClose(runConnectCommand(args, os.Stdout, os.Stderr))
 		case "mcp":
-			code := runMCPCommand(args, os.Stdin, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
+			exitWithClose(runMCPCommand(args, os.Stdin, os.Stdout, os.Stderr))
 		case "adapter":
-			code := runAdapterCommand(cfg, args, os.Stdout, os.Stderr)
-			adapter.CloseAll()
-			os.Exit(code)
+			exitWithClose(runAdapterCommand(cfg, args, os.Stdout, os.Stderr))
 		case "bindings":
 			if err := bindingCommand(args); err != nil {
 				fmt.Fprintln(os.Stderr, "ax bindings:", err)
@@ -313,6 +457,74 @@ func main() {
 			usage()
 		}
 	}
+}
+
+func hasCLIFlagBeforeDash(args []string, flags ...string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		for _, f := range flags {
+			if a == f {
+				return true
+			}
+			if val, ok := strings.CutPrefix(a, f+"="); ok {
+				if !strings.EqualFold(strings.TrimSpace(val), "false") && strings.TrimSpace(val) != "0" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// checkInboundSSHPeerPolicy enforces [peer_policy] on AX-initiated SSH CLI
+// mutations identified by AX_ORIGIN_CLIENT=ssh:<ref>. Local human CLI
+// invocations (env unset or without the ssh: prefix) are completely unaffected.
+func checkInboundSSHPeerPolicy(cfg config.Config, originEnv string, action dispatchAction, name string, args []string) error {
+	if !strings.HasPrefix(originEnv, "ssh:") {
+		return nil
+	}
+	if action == actionVerb && len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
+		return nil
+	}
+	caps, err := cfg.PeerPolicy.EffectiveCapabilities()
+	if err != nil {
+		return fmt.Errorf("%w: invalid peer_policy: %v", service.ErrForbidden, err)
+	}
+	require := func(scope string) error {
+		if !caps.Has(scope) {
+			return fmt.Errorf("%w: peer policy denies %s", service.ErrForbidden, scope)
+		}
+		return nil
+	}
+	switch action {
+	case actionHarness, actionDefault:
+		return require(service.ScopeSessionLifecycle)
+	case actionVerb:
+		switch name {
+		case "send":
+			if err := require(service.ScopeSessionInteract); err != nil {
+				return err
+			}
+			if hasCLIFlagBeforeDash(args, "--resume", "--resume-if-stopped") {
+				return require(service.ScopeSessionLifecycle)
+			}
+		case "permissions", "respond":
+			return require(service.ScopeSessionInteract)
+		case "tag", "archive", "unarchive":
+			return require(service.ScopeMetadataWrite)
+		case "new", "attach", "kill", "fork", "restore", "supervisor":
+			return require(service.ScopeSessionLifecycle)
+		case "convert":
+			if !hasCLIFlagBeforeDash(args, "--export-ir") {
+				return require(service.ScopeSessionLifecycle)
+			}
+		case "move":
+			return require(service.ScopeSessionLifecycle)
+		}
+	}
+	return nil
 }
 
 func printVersion() {
@@ -413,9 +625,9 @@ func nearVerb(cmd string) string {
 		return ""
 	}
 	for _, v := range []string{
-		"pick", "new", "list", "current", "attach", "restore", "preview", "search", "kill", "permissions",
-		"archive", "unarchive", "tag", "read", "send", "move", "convert",
-		"metrics", "host", "config", "hook", "media", "skill", "adapter", "serve", "connect", "mcp", "bindings",
+		"pick", "new", "list", "current", "attach", "restore", "preview", "search", "query", "kill", "permissions",
+		"archive", "unarchive", "tag", "inspect", "respond", "read", "send", "move", "convert", "supervisor",
+		"metrics", "host", "config", "hook", "media", "skill", "adapter", "serve", "connect", "mcp", "acp", "bindings",
 		"backup", "log", "models", "update", "version", "help",
 	} {
 		if editDistanceAtMost1(cmd, v) {
@@ -448,7 +660,7 @@ func isKnownVerb(cmd string) bool {
 		return true
 	}
 	switch cmd {
-	case "pick", "permissions", "fork", "restore", "backup", "adapter", "serve", "connect", "mcp", "bindings", "log", "models", "update", "version", "--version", "help", "-h", "--help":
+	case "pick", "permissions", "fork", "restore", "backup", "query", "supervisor", "adapter", "serve", "connect", "mcp", "acp", "bindings", "log", "models", "update", "version", "--version", "help", "-h", "--help":
 		return true
 	}
 	return false
@@ -475,37 +687,61 @@ func usage() {
   ax new [--with-args] [harness [flags...]]
                           choose a directory and start a native session
   ax new --detach --dir <path> [--parent ID] [--host H] [--model M] [--yolo] [--target T] [--location-json JSON] [--json] <harness> [-- <args...>]
-                          start a native session detached in the host multiplexer
+                          start a detached Session, with an optional concrete Location
                           --parent: label a delegated worker ax.parent=ID (full Session ID)
                           to disable, set tag_delegates = false under [advanced] in config.toml
   ax <harness> [args...]   launch the native harness in this terminal
+  ax --wrap <harness> [args...]
+                          for integrations/zsh/ax.zsh: launch, attach verified
+                          history or run utilities/pipes directly; ax.zsh also
+                          enables idle zsh popup split handoff (AX_SPLIT_HANDOFF=0 off)
   ax "prompt"             use default_harness with the supplied prompt
-  ax attach [--host H] [--detach] <id> [--args FLAGS] [--yolo] [--restore-target]
-                          focus a running pane, or resume in this terminal or detached
+  ax attach [--host H] <id> [--args FLAGS] [--yolo]
+                          stay inline here for a live managed Session (even in a
+                          Client or split), focus an unmanaged pane or resume history
+  ax attach --detach [--host H] <id> [--args FLAGS] [--yolo] [--restore-target]
+                          resume without attaching; leave live managed clients alone
   ax restore [--dry-run] [--here|--session S|--target T] [--snapshot|--dismiss] [--json]
-                          restore dead sessions into resurrected mux targets in place
+                          restore stopped Sessions in their original Locations
   ax backup create|list|inspect|restore|verify|browse ...
                           back up, discover, explore, and restore normalized sessions (file://, s3://, sftp://, -)
 
   ax permissions [--host H] <id> on|off
                           toggle YOLO permission mode on a saved session
+                          managed restart: save drafts first; reattach to the new run
+                          duplicate history: check ax config stores on the agent host
+                          OMP: --yolo selects --approval-mode=yolo; off selects --approval-mode=always-ask
+                          live OMP requires an idle managed Session with no draft; otherwise save and quit first
   ax current [--last] [--yank] [--json]
                           print the current pane's Session ID; optionally fall back to last opened or copy
+                          Tern Ctrl-s y: last opened only at a verified shell prompt
   ax list [--run R] [--json] [--federated|--hosts] [--all|--archived]
                           list sessions; include remote hosts or archived history
   ax search <query> [--json]
                           search transcript content, returning ranked matches
+  ax query [QUERY | -f FILE | --saved NAME | --list | --edit NAME] [--host NAME | --local] [--format table|json|csv] [--page-size N] [--cursor TOKEN | --all-pages] [--confirm TOKEN]
+                          AXQL: SQLite SELECT or WITH on AX snapshots; guarded actions preview first
   ax preview <id>          print the session preview
   ax convert <id> --to <harness> [--dir <path>] [--allow-loss] [--json]
                           create a native session with the original history
   ax fork [--host SRC] <id> [--to-host DST] [--to HARNESS] [--dir PATH] [--model MODEL] [--name NAME] [--yolo] [--no-launch] [--json]
                           fork a session to any host, harness, directory, and model
+  ax inspect [--host H] <id> [--json]
+                          inspect a full Session ID, current run, live Locations and capabilities
+                          --json includes preferred_location_key for a verified preferred Location
+                          and local client history when available
+  ax respond <id> --run-id R --prompt-id P --challenge C --choice once|reject [--json]
+                          answer only the active permission request from inspect
+                          local managed OpenCode v2 only; set AX_OPENCODE_RESPOND=1
+                          never changes permission mode; inspect again if uncertain
   ax read [--host H] <id>
                           read turns (--since N, --limit N, --format json|text)
                           --follow streams updates (--active, --from-now,
                           --with-content, --timeout D, --events LIST)
-  ax send [--host H] [--stdin] [--interrupt] [--no-enter] <id> [--] [TEXT]
-                          send input through the session's multiplexer
+  ax read --watch-tern ID open a read-only Rex window for a journal-only Tern OMP
+                          Session (macOS, full local UUID, both Clients enabled)
+  ax send [--host H] [--stdin] [--interrupt] [--no-enter] [--no-resume] <id> [--] [TEXT]
+                          send input; --no-resume requires an already live Session
   ax kill [--host H] <id>...
                           stop selected sessions
   ax archive [--host H] [--force] <id>...
@@ -514,9 +750,14 @@ func usage() {
                           restore archived sessions
   ax tag <id> [--name N] [--run R|--group R] [--add-label k=v] [--rm-label k=v]
                           rename, group, or tag sessions
-  ax move (--tag k=v | --run R) [--to NAME]
-  ax move <id>... --to NAME
-                          move live Sessions to a Location (--to required for explicit IDs)
+  ax move (--tag k=v | --run R) [--to NAME | --location-json JSON]
+  ax move <id>... (--to NAME | --location-json JSON)
+                          managed: prefer an existing local attachment of this run
+                          --to NAME must match one attached concrete Location (tmux: ax-NAME)
+                          --location-json: instance, session_id and window_id
+                          from ax list --json; no creation, focus or pane movement
+                          to add a client, run ax attach ID in the desired terminal
+                          unmanaged: --to NAME moves a live pane within its Client
   ax metrics [--json|--prom]
                           report session cost, tokens, and duration
   ax host register --name N --transport T [--ax PATH]
@@ -533,26 +774,53 @@ func usage() {
                           report remote versions and compatibility
   ax adapter list|probe|check ...
                           list, probe, or validate built-in and external adapters
-  ax serve [--listen ADDR|--unix PATH] [--read-only]
+  ax serve [--listen ADDR|--unix PATH] [--read-only] [--scopes LIST]
                           start the authenticated HTTP + SSE API and web UI
   ax connect <server-url> [--name N] [--token-file PATH]
                           connect outbound to an ax serve relay without SSH
-  ax mcp [--read-only]    run the Model Context Protocol stdio server
-  ax bindings [status|apply tmux|launcher TARGET|on|off]
-                          inspect mux shortcuts or configure mux launchers
+  ax mcp [--read-only] [--scopes LIST]
+                          run the Model Context Protocol stdio server (capability-scoped tools
+                          and AXQL; ax_query_schema reports authorized entities, bounds, and scopes)
+  ax acp <id>             bridge a live local managed Session to an Agent Client Protocol client over stdio
+  ax bindings [status [[FROM] TO]|apply FROM [TO]|launcher TARGET|on|off]
+                          inspect Client shortcuts or configure Client launchers
   ax log                  print the diagnostic log
   ax models update        refresh model prices and context sizes
   ax update [--check | --rollback] [--host NAME | --all-hosts | --all] [--json]
                           update standalone, Homebrew, or SSH releases; ax update --help for details
+  ax supervisor status [ID] [--json]
+                          inspect local managed supervisors, version evidence, and upgrade readiness
+  ax supervisor upgrade <ID> --run-id <RUN_ID> [--dry-run] [--confirm TOKEN] [--json]
+                          preview or perform a guarded cold-resume upgrade onto the installed supervisor
   ax version [--json]     print the build version and optional installation details
   ax <verb> ...           run an ax-<verb> executable from PATH
 
 Picker keys
-  Enter opens a Target, focuses a live Session, or resumes a stopped Session
+  Enter joins a managed run, visits a native Location or resumes history
+  L goes to the Location without visiting; M prefers an attached Location on a managed run
+  f opens Filters & Presets / AXQL views (and result-mode view controls); t State; b Group; p Panes; Ctrl-R resets
   v selects a range in Sessions or Locations, j/k or J/K extend, y copies IDs
   c starts a Session, | changes layout, \ selects columns, ? shows keys
 Set layout = "stacked" or "side-by-side" in config for the default layout.
-Use terminal shortcuts or native tmux bindings to open AgentSwitch.
+Use terminal shortcuts or native Client bindings to open AgentSwitch.
+Client (X) filters by type, such as tmux, Tern or Rex. The Clients list in
+Locations shows visits and activity by connection. AX owns managed Sessions.
+For Rex, use a local session / window Location. Set mux = "rex" or mux = "all".
+On one live managed Session, Enter or E (popup or direct ax / ax pick) focuses
+an already-open verified viewer across reachable parents in this client first,
+even from a split; only if unopened does it use the calling split pane or open
+a new window/tab in the calling parent (see Managed Sessions below).
+Explicit ax attach ID stays inline here. Rex can focus in-session without
+Remote Control; cross-session Rex reuse and other app switches need Remote
+Control and a verified invoking app (if the app stays on the old tab, select
+the destination manually).
+After c or C, if Rex reports Viewer created, press q and switch to the
+named window manually. Don't launch again.
+If the Rex picker loses focus, reopen it in the intended window.
+Enter never opens a read-only observer. To migrate a native agent, save and
+exit it in the original terminal. Refresh, select the same stopped ID in
+All Locations and press Enter again to resume in the calling Client.
 Manual: https://agentswitch.org
 `)
+	managedUsage()
 }

@@ -621,7 +621,7 @@ func TestRestoreConfirmationRejectsRepointedSSHEndpoint(t *testing.T) {
 		t.Fatalf("expected repointed SSH endpoint to be skipped, got res=%+v calls=%+v", res, rm.paneCalls)
 	}
 
-	if _, _, _, err := buildRestoreEntryCommand(curCfg, nil, map[string]config.Host{"devbox": curCfg.Hosts[0]}, nil, e); !errors.Is(err, ErrNotFound) {
+	if _, _, _, err := buildRestoreEntryCommand(t.Context(), curCfg, nil, map[string]config.Host{"devbox": curCfg.Hosts[0]}, nil, e); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("buildRestoreEntryCommand repointed err = %v, want ErrNotFound", err)
 	}
 }
@@ -677,7 +677,7 @@ func TestRestorePreservesLiveShellPanesViaNonDestructiveSplit(t *testing.T) {
 		t.Fatalf("Restore: %v", err)
 	}
 	if res.Restored != 1 || len(rm.paneCalls) != 0 || len(rm.winCalls) != 0 || len(rm.placeCalls) != 1 || rm.placeCalls[0].dst.Key() != newW.Key() || rm.placeCalls[0].req.Agent != "sess-live-shell" {
-		t.Fatalf("expected strict PlaceAgent split on confirmed live Target, got res=%+v paneCalls=%+v placeCalls=%+v winCalls=%+v", res, rm.paneCalls, rm.placeCalls, rm.winCalls)
+		t.Fatalf("expected strict PlaceAgent split on confirmed live Location, got res=%+v paneCalls=%+v placeCalls=%+v winCalls=%+v", res, rm.paneCalls, rm.placeCalls, rm.winCalls)
 	}
 }
 
@@ -1931,6 +1931,29 @@ func TestRestoreRemoteValidationGuards(t *testing.T) {
 
 	oldW := mux.Location{Instance: "100:1700000100", SessionID: "$0", Session: "work", WindowID: "@1", Window: "rem"}
 	curW := mux.Location{Instance: "200:1700000500", SessionID: "$0", Session: "work", WindowID: "@9", Window: "shell"}
+
+	t.Run("observed-remote-owner", func(t *testing.T) {
+		scope := "tmux:/tmp/rem-observed.sock"
+		report := journalReport()
+		key := "devbox/" + report.Sessions[0].ID
+		old := mux.Inventory{Scope: scope, Complete: true, Windows: map[string]mux.LocationRecord{}}
+		old.RecordPaneBinding(mux.Pane{Location: oldW, WindowIndex: 1, ID: "%1", Cwd: repo}, key, "ssh", false, now)
+		if _, err := mux.RememberLocations(old); err != nil {
+			t.Fatal(err)
+		}
+		rm := &restoreTestMux{fakeMux: fakeMux{active: true, inv: mux.Inventory{Scope: scope, Complete: true, Origin: curW, Windows: map[string]mux.LocationRecord{curW.Key(): {Location: curW, Dirs: []string{repo}}}}}}
+		cfg := testRestoreConfig(t)
+		svc := New(Options{Mux: rm, LoadConfig: func() (config.Config, error) { return cfg, nil },
+			IndexSessions: func(config.Config) []session.Session { return nil },
+			FetchPeer:     func(context.Context, config.Host) (wire.Report, error) { return report, nil },
+		})
+		plan, err := svc.PlanRestore(t.Context(), RestoreOptions{StaggerMS: -1})
+		if err != nil || len(plan.Restorable) != 0 || !slices.ContainsFunc(plan.Skipped, func(skip RestoreSkipped) bool {
+			return skip.SessionID == key && strings.Contains(skip.Reason, "journal")
+		}) {
+			t.Fatalf("expected journal veto, got %+v %v", plan, err)
+		}
+	})
 
 	t.Run("missing-and-claude-subagent-rejected", func(t *testing.T) {
 		scope := "tmux:/tmp/rem-val-1.sock"
@@ -4111,7 +4134,7 @@ func TestCodexRoundTwentyTwoHardeningService(t *testing.T) {
 	}
 
 	relHost := config.Host{Name: "podbox", Transport: "env KUBECONFIG=./config kubectl exec -it pod --", RawArgv: true}
-	_, gotDir, gotEP, err := buildRestoreEntryCommand(
+	_, gotDir, gotEP, err := buildRestoreEntryCommand(t.Context(),
 		config.Config{Hosts: []config.Host{relHost}},
 		nil,
 		map[string]config.Host{"podbox": relHost},
@@ -4223,7 +4246,7 @@ func TestCodexRoundTwentyEightHardeningService(t *testing.T) {
 				t.Fatal(err)
 			}
 			fpA := remoteEndpointFingerprint(h)
-			_, gotDirA, gotEPA, err := buildRestoreEntryCommand(
+			_, gotDirA, gotEPA, err := buildRestoreEntryCommand(t.Context(),
 				config.Config{Hosts: []config.Host{h}},
 				nil,
 				map[string]config.Host{h.Name: h},
@@ -4389,7 +4412,7 @@ func TestCodexRoundTwentyNineHardeningService(t *testing.T) {
 		t.Fatal(err)
 	}
 	fpChdirA := remoteEndpointFingerprint(chdirHost)
-	_, gotDir, gotEP, err := buildRestoreEntryCommand(
+	_, gotDir, gotEP, err := buildRestoreEntryCommand(t.Context(),
 		config.Config{Hosts: []config.Host{chdirHost}},
 		nil,
 		map[string]config.Host{"p": chdirHost},
@@ -4446,7 +4469,7 @@ func TestCodexRoundThirtyTwoHardeningService(t *testing.T) {
 
 	kubeDynHost := config.Host{Name: "p", Transport: "env -S " + testcmd.Arg("KUBECONFIG=${KCFG} kubectl exec -it pod --"), RawArgv: true}
 	t.Setenv("KCFG", "/etc/kube-a.yaml")
-	cmd, _, ep, err := buildRestoreEntryCommand(
+	cmd, _, ep, err := buildRestoreEntryCommand(t.Context(),
 		config.Config{Hosts: []config.Host{kubeDynHost}},
 		nil,
 		map[string]config.Host{"p": kubeDynHost},
@@ -5013,4 +5036,297 @@ type switchingScreenFakeMux struct {
 
 func (m *switchingScreenFakeMux) ReadScreen(target string) (string, error) {
 	return m.onRead(target)
+}
+
+func TestPlanRestoreFromAndRestoreSafetyEdgeCases(t *testing.T) {
+	t.Run("prior-instance-restored-while-current-instance-exited-not-reoffered-and-no-duplicate-claim", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		repo := t.TempDir()
+		scope := "tmux:/tmp/restore-edge-safety.sock"
+		now := time.Now().UTC()
+		priorLoc := mux.Location{Instance: "100:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+		curLoc := mux.Location{Instance: "200:2", SessionID: "$1", Session: "work", WindowID: "@1", Window: "dev"}
+		curExitedLoc := mux.Location{Instance: "200:2", SessionID: "$1", Session: "work", WindowID: "@2", Window: "closed"}
+
+		if _, err := mux.RememberLocations(mux.Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				priorLoc.Key(): {
+					Location: priorLoc, WindowIndex: 1, LastSeen: now.Add(-time.Hour),
+					Agents: []string{"s-restore"}, Latest: []string{"s-restore"},
+					Panes: []mux.PaneRecord{
+						{PaneIndex: 0, PaneID: "%1", SessionID: "s-restore", Harness: "claude", Cwd: repo, Title: "Restore Me"},
+						{PaneIndex: 1, PaneID: "%2", SessionID: "s-restore", Harness: "claude", Cwd: repo, Title: "Duplicate Slot"},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mux.RememberLocations(mux.Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				curExitedLoc.Key(): {
+					Location: curExitedLoc, WindowIndex: 2, LastSeen: now.Add(-time.Minute),
+					Agents: []string{"s-exited"}, Latest: []string{"s-exited"},
+					Panes: []mux.PaneRecord{
+						{PaneIndex: 0, PaneID: "%9", SessionID: "s-exited", Harness: "claude", Cwd: repo, Title: "Exited On Current"},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		inv := &mux.Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				curLoc.Key(): {Location: curLoc, WindowIndex: 1, Dirs: []string{repo}},
+			},
+			DeadPanes: []mux.Pane{
+				{Location: curLoc, WindowIndex: 1, PaneIndex: 0, ID: "%10", Window: "@1", Locator: "work:1.0", Cmd: "zsh", Cwd: repo, PID: 4001, Dead: true},
+				{Location: curLoc, WindowIndex: 1, PaneIndex: 1, ID: "%11", Window: "@1", Locator: "work:1.1", Cmd: "zsh", Cwd: repo, PID: 4002, Dead: true},
+			},
+		}
+		cfg := testRestoreConfig(t)
+		sessions := []session.Session{
+			{Details: session.Details{ID: "s-restore", Harness: "claude", Dir: repo, Title: "Restore Me"}},
+			{Details: session.Details{ID: "s-exited", Harness: "claude", Dir: repo, Title: "Exited On Current"}},
+		}
+		rm := &restoreTestMux{fakeMux: fakeMux{active: true, inv: *inv}}
+		svc := New(Options{
+			LoadConfig:    func() (config.Config, error) { return cfg, nil },
+			Mux:           rm,
+			IndexSessions: func(config.Config) []session.Session { return sessions },
+			FetchPeer:     onlineEmptyPeerFetcher,
+		})
+		plan, err := svc.PlanRestoreFrom(context.Background(), cfg, rm, sessions, map[string]string{}, inv, RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatalf("PlanRestoreFrom: %v", err)
+		}
+		if len(plan.Restorable) != 1 || plan.Restorable[0].SessionID != "s-restore" || plan.Restorable[0].Action != RestoreInPlace || plan.Restorable[0].PaneID != "%10" || plan.Restorable[0].PanePID != 4001 {
+			t.Fatalf("expected exactly one deduplicated in-place restore entry on %%10, got restorable=%+v skipped=%+v", plan.Restorable, plan.Skipped)
+		}
+		for _, r := range plan.Restorable {
+			if r.SessionID == "s-exited" {
+				t.Fatalf("current-instance exited session must never be re-offered: %+v", plan.Restorable)
+			}
+		}
+	})
+
+	t.Run("restore-skips-already-live-and-blocks-archived-before-exec", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		repo := t.TempDir()
+		scope := "tmux:/tmp/restore-exec-edge.sock"
+		now := time.Now().UTC()
+		priorLoc1 := mux.Location{Instance: "100:1", SessionID: "$1", Session: "work", WindowID: "@1", Window: "one"}
+		priorLoc2 := mux.Location{Instance: "100:1", SessionID: "$1", Session: "work", WindowID: "@2", Window: "two"}
+		curLoc := mux.Location{Instance: "200:2", SessionID: "$1", Session: "work", WindowID: "@9", Window: "shell"}
+
+		if _, err := mux.RememberLocations(mux.Inventory{
+			Scope:    scope,
+			Complete: true,
+			Windows: map[string]mux.LocationRecord{
+				priorLoc1.Key(): {
+					Location: priorLoc1, WindowIndex: 1, LastSeen: now.Add(-time.Hour),
+					Agents: []string{"s-live-race"}, Latest: []string{"s-live-race"},
+					Panes: []mux.PaneRecord{{PaneIndex: 0, PaneID: "%1", SessionID: "s-live-race", Harness: "claude", Cwd: repo}},
+				},
+				priorLoc2.Key(): {
+					Location: priorLoc2, WindowIndex: 2, LastSeen: now.Add(-time.Hour),
+					Agents: []string{"s-archived"}, Latest: []string{"s-archived"},
+					Panes: []mux.PaneRecord{{PaneIndex: 0, PaneID: "%2", SessionID: "s-archived", Harness: "claude", Cwd: repo}},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := testRestoreConfig(t)
+		rm := &restoreTestMux{
+			fakeMux: fakeMux{
+				active: true,
+				inv: mux.Inventory{
+					Scope:    scope,
+					Complete: true,
+					Windows:  map[string]mux.LocationRecord{curLoc.Key(): {Location: curLoc, WindowIndex: 9}},
+					Panes:    []mux.Pane{{Location: curLoc, WindowIndex: 9, PaneIndex: 0, ID: "%10", Window: "@9", Locator: "work:9.0", Cmd: "zsh", Cwd: repo}},
+				},
+			},
+			onRestoreWindow: func(_ mux.Location, a mux.AgentPlacement, _ bool) error {
+				if a.Agent == "s-live-race" {
+					return mux.ErrAlreadyLive
+				}
+				return nil
+			},
+		}
+		var indexCalls atomic.Int32
+		svc := New(Options{
+			LoadConfig: func() (config.Config, error) { return cfg, nil },
+			Mux:        rm,
+			IndexSessions: func(config.Config) []session.Session {
+				// First call plans both; subsequent pre-exec verification sees s-archived flipped to Archived=true.
+				archived := indexCalls.Add(1) > 1
+				return []session.Session{
+					{Details: session.Details{ID: "s-live-race", Harness: "claude", Dir: repo}},
+					{Details: session.Details{ID: "s-archived", Harness: "claude", Dir: repo, Archived: archived}},
+				}
+			},
+			FetchPeer: onlineEmptyPeerFetcher,
+		})
+		res, err := svc.Restore(context.Background(), RestoreOptions{StaggerMS: -1})
+		if err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if res.Skipped != 1 || res.Failed != 1 || res.Restored != 0 {
+			t.Fatalf("expected 1 skipped (already live) + 1 failed (archived mid-restore), got %+v", res)
+		}
+		byID := map[string]RestoreOutcome{}
+		for _, o := range res.Outcomes {
+			byID[o.Entry.SessionID] = o
+		}
+		if byID["s-live-race"].Status != "skipped" {
+			t.Fatalf("expected s-live-race skipped, got %+v", byID["s-live-race"])
+		}
+		if byID["s-archived"].Status != "error" || !strings.Contains(byID["s-archived"].Error, "archived") {
+			t.Fatalf("expected s-archived blocked before exec as archived, got %+v", byID["s-archived"])
+		}
+	})
+}
+
+func TestRestoreAndMoveSSHPeerPolicyMarking(t *testing.T) {
+	posixHost := config.Host{Name: "devbox", Transport: "ssh devbox", Shell: "posix"}
+	envSSHHost := config.Host{Name: "envbox", Transport: "env FOO=1 ssh envbox", Shell: "posix"}
+	pwshHost := config.Host{Name: "winbox", Transport: "ssh winbox", Shell: "pwsh"}
+	rawHost := config.Host{Name: "pod", Transport: "kubectl exec -it pod --", RawArgv: true}
+	customHost := config.Host{Name: "bridge", Transport: "bridge box", Shell: "posix"}
+
+	hasArgPrefix := func(t *testing.T, cmd, prefix string) bool {
+		t.Helper()
+		argv := finalShellArgv(cmd)
+		if len(argv) == 0 {
+			t.Fatalf("failed to parse rendered command %q", cmd)
+		}
+		for _, a := range argv {
+			if strings.HasPrefix(a, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tc := range []struct {
+		name       string
+		host       config.Host
+		wantMarker string
+		wantMarked bool
+	}{
+		{"posix ssh", posixHost, "env AX_ORIGIN_CLIENT=ssh:peer ", true},
+		{"env wrapped ssh", envSSHHost, "env AX_ORIGIN_CLIENT=ssh:peer ", true},
+		{"pwsh ssh", pwshHost, "$env:AX_ORIGIN_CLIENT='ssh:peer'; ", true},
+		{"raw_argv kubectl", rawHost, "AX_ORIGIN_CLIENT", false},
+		{"custom non-ssh", customHost, "AX_ORIGIN_CLIENT", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Config{Hosts: []config.Host{tc.host}}
+			hostByName := map[string]config.Host{tc.host.Name: tc.host}
+			key := tc.host.Name + "/rem-1"
+			sess := session.Session{
+				Host:    tc.host.Name,
+				Details: session.Details{ID: "rem-1", Harness: "codex"},
+			}
+			entry := RestoreEntry{
+				Host:           tc.host.Name,
+				SessionID:      key,
+				Harness:        "codex",
+				RemoteEndpoint: remoteEndpointFingerprint(tc.host),
+			}
+
+			// Restore buildRestoreEntryCommand (plain and --yolo) + stability.
+			restoreCmd1, _, _, err := buildRestoreEntryCommand(t.Context(), cfg, nil, hostByName, map[string]session.Session{key: sess}, entry)
+			if err != nil {
+				t.Fatalf("buildRestoreEntryCommand: %v", err)
+			}
+			restoreCmd2, _, _, err := buildRestoreEntryCommand(t.Context(), cfg, nil, hostByName, map[string]session.Session{key: sess}, entry)
+			if err != nil {
+				t.Fatalf("buildRestoreEntryCommand repeat: %v", err)
+			}
+			if restoreCmd1 != restoreCmd2 {
+				t.Fatalf("restore command unstable:\n1: %s\n2: %s", restoreCmd1, restoreCmd2)
+			}
+			if got := hasArgPrefix(t, restoreCmd1, tc.wantMarker); got != tc.wantMarked {
+				t.Fatalf("restore cmd = %q, hasArgPrefix(%q)=%v want %v", restoreCmd1, tc.wantMarker, got, tc.wantMarked)
+			}
+
+			yoloEntry := entry
+			yoloEntry.Yolo = true
+			yoloCmd, _, _, err := buildRestoreEntryCommand(t.Context(), cfg, nil, hostByName, map[string]session.Session{key: sess}, yoloEntry)
+			if err != nil {
+				t.Fatalf("buildRestoreEntryCommand yolo: %v", err)
+			}
+			if !strings.Contains(yoloCmd, "--yolo") || hasArgPrefix(t, yoloCmd, tc.wantMarker) != tc.wantMarked {
+				t.Fatalf("restore yolo cmd = %q", yoloCmd)
+			}
+
+			// Move peerMoveCommand + stability.
+			moveCmd1, _, _, err := peerMoveCommand(tc.host, sess)
+			if err != nil {
+				t.Fatalf("peerMoveCommand: %v", err)
+			}
+			moveCmd2, _, _, err := peerMoveCommand(tc.host, sess)
+			if err != nil {
+				t.Fatalf("peerMoveCommand repeat: %v", err)
+			}
+			if moveCmd1 != moveCmd2 {
+				t.Fatalf("move command unstable:\n1: %s\n2: %s", moveCmd1, moveCmd2)
+			}
+			if got := hasArgPrefix(t, moveCmd1, tc.wantMarker); got != tc.wantMarked {
+				t.Fatalf("move cmd = %q, hasArgPrefix(%q)=%v want %v", moveCmd1, tc.wantMarker, got, tc.wantMarked)
+			}
+
+			// paneRunningSessionProcess matches newly generated commands AND legacy unmarked commands.
+			fields, _, err := tc.host.TransportFields(true)
+			if err != nil {
+				t.Fatalf("TransportFields: %v", err)
+			}
+			execFields := mux.UnwrapEnvFields(fields)
+			ep := mux.RemoteEndpointTag(tc.host)
+			legacyStart := renderExecArgv(append(slices.Clone(fields), tc.host.AXWords("attach", "rem-1", "--args", "")...))
+
+			for _, startCase := range []struct {
+				label string
+				start string
+			}{
+				{"restore", restoreCmd1},
+				{"move", moveCmd1},
+				{"legacy", legacyStart},
+			} {
+				lp := mux.Pane{
+					ID:       "%1",
+					Cmd:      execFields[0],
+					Start:    startCase.start,
+					Endpoint: ep,
+				}
+				if !paneRunningSessionProcess(lp, key, nil, nil, nil, hostByName) {
+					t.Errorf("paneRunningSessionProcess missed %s command: %s", startCase.label, startCase.start)
+				}
+			}
+
+			// Spoofed env marker or wrong session ID must not match.
+			if tc.wantMarked {
+				spoof := renderExecArgv(append(slices.Clone(fields), "env FOO=1 'ax'", "'attach'", "'rem-1'"))
+				lp := mux.Pane{ID: "%2", Cmd: execFields[0], Start: spoof, Endpoint: ep}
+				if paneRunningSessionProcess(lp, key, nil, nil, nil, hostByName) {
+					t.Errorf("paneRunningSessionProcess matched spoofed env: %s", spoof)
+				}
+			}
+			wrongLP := mux.Pane{ID: "%3", Cmd: execFields[0], Start: restoreCmd1, Endpoint: ep}
+			if paneRunningSessionProcess(wrongLP, tc.host.Name+"/rem-2", nil, nil, nil, hostByName) {
+				t.Errorf("paneRunningSessionProcess matched wrong session ID")
+			}
+		})
+	}
 }

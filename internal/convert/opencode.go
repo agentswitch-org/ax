@@ -5,14 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/session"
-	"github.com/google/uuid"
 )
 
 type openCodePartRow struct {
@@ -69,11 +66,8 @@ func openCodeModelID(raw json.RawMessage) string {
 		ModelID string `json:"modelID"`
 	}
 	if json.Unmarshal(raw, &m) == nil {
-		if m.ID != "" {
-			return m.ID
-		}
-		if m.ModelID != "" {
-			return m.ModelID
+		if id := cmp.Or(m.ID, m.ModelID); id != "" {
+			return id
 		}
 	}
 	var s string
@@ -110,7 +104,7 @@ func (c *Conversation) readOpenCode() error {
 
 // ReadOpenCodeSnapshot lets backup read both projections in one transaction.
 func ReadOpenCodeSnapshot(db *sql.Tx, source session.Session) (Conversation, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
+	c := newConversation(source)
 	for _, v2 := range []bool{source.Isolated, !source.Isolated} {
 		table := "session"
 		if v2 {
@@ -272,10 +266,8 @@ func (c *Conversation) readOpenCodeTable(db *sql.Tx, v2 bool) error {
 func (c *Conversation) appendOpenCodeAttachment(msg *Message, p *openCodePartRow) {
 	if p.Type == "file" || p.Type == "image" {
 		image := Part{Kind: "image", Name: p.Filename, MIME: p.MIME, URL: p.URL}
-		if raw, inline := strings.CutPrefix(p.URL, "data:"); inline {
-			if mime, data, ok := strings.Cut(raw, ";base64,"); ok {
-				image.MIME, image.Data, image.URL = mime, data, ""
-			}
+		if mime, data, _, ok := parseDataURL(p.URL); ok {
+			image.MIME, image.Data, image.URL = mime, data, ""
 		}
 		if strings.HasPrefix(image.MIME, "image/") && validateImage(image) == nil {
 			msg.Parts = append(msg.Parts, image)
@@ -286,11 +278,7 @@ func (c *Conversation) appendOpenCodeAttachment(msg *Message, p *openCodePartRow
 }
 
 func openCodeImage(p Part) map[string]string {
-	url := p.URL
-	if url == "" {
-		url = "data:" + p.MIME + ";base64," + p.Data
-	}
-	file := map[string]string{"type": "file", "mime": cmp.Or(p.MIME, "image/*"), "url": url}
+	file := map[string]string{"type": "file", "mime": cmp.Or(p.MIME, "image/*"), "url": imageDataURL(p)}
 	if p.Name != "" {
 		file["filename"] = p.Name
 	}
@@ -313,20 +301,7 @@ func normalizeJSONObject(raw json.RawMessage) json.RawMessage {
 }
 
 func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time, allowLoss bool) (Result, error) {
-	if result.ID == "" {
-		id, err := uuid.NewRandom()
-		if err != nil {
-			return result, err
-		}
-		result.ID = id.String()
-	}
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
-		return result, err
-	}
-	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err == nil {
-		_ = f.Close()
-	} else if !os.IsExist(err) {
+	if err := ensureDBFile(dbPath); err != nil {
 		return result, err
 	}
 
@@ -343,12 +318,11 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 		data  []byte
 	}
 	type encodedMsg struct {
-		id      string
-		seq     int
-		role    string
-		created int64
-		data    []byte
-		parts   []encodedPart
+		id, role string
+		seq      int
+		created  int64
+		data     []byte
+		parts    []encodedPart
 	}
 
 	var encoded []encodedMsg
@@ -360,51 +334,42 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 		if m.Role == "tool" {
 			continue
 		}
-		at := m.Time
-		if at.IsZero() {
-			at = now
-			c.Notes["missing message timestamp replaced with conversion time"]++
-		}
-		if firstAt.IsZero() || at.Before(firstAt) {
-			firstAt = at
-		}
-		if at.After(lastAt) {
-			lastAt = at
-		}
+		at := c.messageTime(m, now, &firstAt, &lastAt)
 		if m.Model != "" {
 			lastModel = m.Model
 		}
 		seq++
-		msgID := fmt.Sprintf("msg_%s_%04d", result.ID, seq)
-		ms := at.UnixMilli()
+		msgID, ms := fmt.Sprintf("msg_%s_%04d", result.ID, seq), at.UnixMilli()
 
 		var parts []encodedPart
 		var userTexts []string
 		hasCalls := false
+		appendPart := func(pType string, payload any) error {
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			parts = append(parts, encodedPart{pType: pType, data: raw})
+			return nil
+		}
 		for _, p := range m.Parts {
 			switch p.Kind {
 			case "text":
 				if m.Role == "user" {
 					userTexts = append(userTexts, p.Text)
 				}
-				raw, err := json.Marshal(map[string]any{"type": "text", "text": p.Text})
-				if err != nil {
+				if err := appendPart("text", object{"type": "text", "text": p.Text}); err != nil {
 					return result, err
 				}
-				parts = append(parts, encodedPart{pType: "text", data: raw})
 			case "image":
-				raw, err := json.Marshal(openCodeImage(p))
-				if err != nil {
+				if err := appendPart("file", openCodeImage(p)); err != nil {
 					return result, err
 				}
-				parts = append(parts, encodedPart{pType: "file", data: raw})
 			case "call":
 				hasCalls = true
 				tr, hasRes := toolByCall[p.ID]
-				status := "completed"
-				var outText, errText string
+				status, outText, errText, endMS := "completed", "", "", ms
 				var attachments []map[string]string
-				endMS := ms
 				if hasRes {
 					var resTexts []string
 					for _, rp := range tr.Parts {
@@ -416,34 +381,25 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 							c.Losses["OpenCode tool content: "+rp.Kind]++
 						}
 					}
-					joined := strings.Join(resTexts, "\n")
 					if tr.Error {
-						status = "error"
-						errText = joined
+						status, errText = "error", strings.Join(resTexts, "\n")
 					} else {
-						outText = joined
+						outText = strings.Join(resTexts, "\n")
 					}
 					if !tr.Time.IsZero() {
 						endMS = tr.Time.UnixMilli()
 					}
 				}
-				state := map[string]any{
-					"status": status,
-					"title":  p.Name,
-					"input":  normalizeJSONObject(p.Arguments),
-					"output": outText,
-					"error":  errText,
-					"time":   map[string]int64{"start": ms, "end": endMS},
+				state := object{
+					"status": status, "title": p.Name, "input": normalizeJSONObject(p.Arguments),
+					"output": outText, "error": errText, "time": map[string]int64{"start": ms, "end": endMS},
 				}
 				if len(attachments) > 0 {
 					state["attachments"] = attachments
 				}
-				partObj := map[string]any{"type": "tool", "tool": p.Name, "callID": p.ID, "state": state}
-				raw, err := json.Marshal(partObj)
-				if err != nil {
+				if err := appendPart("tool", object{"type": "tool", "tool": p.Name, "callID": p.ID, "state": state}); err != nil {
 					return result, err
 				}
-				parts = append(parts, encodedPart{pType: "tool", data: raw})
 			default:
 				c.Losses["OpenCode content: "+strings.TrimSpace(p.Kind)]++
 			}
@@ -452,65 +408,33 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 			continue
 		}
 
-		msgObj := map[string]any{
-			"role": m.Role,
-			"time": map[string]int64{"created": ms, "completed": ms},
-		}
+		msgObj := object{"role": m.Role, "time": map[string]int64{"created": ms, "completed": ms}}
 		if m.Role == "user" {
 			msgObj["text"] = strings.Join(userTexts, "\n")
 		} else {
-			msgObj["modelID"] = cmp.Or(m.Model, lastModel, "unknown")
+			finish := "stop"
 			if hasCalls {
-				msgObj["finish"] = "tool-calls"
-			} else {
-				msgObj["finish"] = "stop"
+				finish = "tool-calls"
 			}
-			msgObj["tokens"] = map[string]any{
-				"total":  0,
-				"input":  0,
-				"output": 0,
-				"cache":  map[string]int{"read": 0, "write": 0},
-			}
+			msgObj["modelID"] = cmp.Or(m.Model, lastModel, "unknown")
+			msgObj["finish"] = finish
+			msgObj["tokens"] = object{"total": 0, "input": 0, "output": 0, "cache": map[string]int{"read": 0, "write": 0}}
 		}
 		msgRaw, err := json.Marshal(msgObj)
 		if err != nil {
 			return result, err
 		}
-		encoded = append(encoded, encodedMsg{
-			id:      msgID,
-			seq:     seq,
-			role:    m.Role,
-			created: ms,
-			data:    msgRaw,
-			parts:   parts,
-		})
+		encoded = append(encoded, encodedMsg{id: msgID, seq: seq, role: m.Role, created: ms, data: msgRaw, parts: parts})
 	}
 
 	result.Messages = len(encoded)
-	if len(c.Losses) > 0 && !allowLoss {
-		return result, fmt.Errorf("conversion would omit or change unsupported content; inspect losses and use --allow-loss to accept them")
-	}
-	if len(encoded) == 0 {
-		return result, fmt.Errorf("no portable messages remain for OpenCode")
+	if err := c.checkOutput("OpenCode", len(encoded), allowLoss); err != nil {
+		return result, err
 	}
 
-	if firstAt.IsZero() {
-		firstAt = now
-	}
-	if lastAt.IsZero() {
-		lastAt = now
-	}
-	title := cmp.Or(c.Source.Name, c.Source.Title)
-	if title == "" {
-		for _, m := range c.Messages {
-			if m.Role == "user" && len(m.Parts) > 0 && m.Parts[0].Kind == "text" {
-				title = m.Parts[0].Text
-				break
-			}
-		}
-	}
-	model := cmp.Or(c.Source.Model, lastModel)
-	modelJSON, _ := json.Marshal(model)
+	firstAt, lastAt = cmp.Or(firstAt, now), cmp.Or(lastAt, now)
+	title := cmp.Or(c.Source.Name, c.Source.Title, c.firstUserText())
+	modelJSON, _ := json.Marshal(cmp.Or(c.Source.Model, lastModel))
 
 	db, err := database(dbPath, "rw")
 	if err != nil {
@@ -524,7 +448,7 @@ func (c Conversation) writeOpenCode(dbPath string, result Result, now time.Time,
 	}
 	defer tx.Rollback()
 
-	if err := ensureOpenCodeV2Schema(tx); err != nil {
+	if err := EnsureOpenCodeV2Schema(tx); err != nil {
 		return result, err
 	}
 
@@ -602,7 +526,8 @@ func openCodeInsert(tx *sql.Tx, table string, cols []string, required int) (func
 	}, nil
 }
 
-func ensureOpenCodeV2Schema(tx *sql.Tx) error {
+// EnsureOpenCodeV2Schema creates the OpenCode v2 SQLite tables and indexes if absent.
+func EnsureOpenCodeV2Schema(tx *sql.Tx) error {
 	_, err := tx.Exec(`
 CREATE TABLE IF NOT EXISTS session_v2 (
 	id TEXT PRIMARY KEY,
@@ -644,9 +569,6 @@ CREATE INDEX IF NOT EXISTS idx_session_part_msg ON session_part(session_id, mess
 // LoadOpenCodeReadOnly reads an OpenCode session into canonical Conversation
 // messages preserving tool calls and tool outputs.
 func LoadOpenCodeReadOnly(source session.Session) (Conversation, error) {
-	c := Conversation{Source: source, Losses: map[string]int{}, Notes: map[string]int{}}
-	if err := c.readOpenCode(); err != nil {
-		return c, err
-	}
-	return c, nil
+	c := newConversation(source)
+	return c, c.readOpenCode()
 }

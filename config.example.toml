@@ -1,10 +1,16 @@
 layout = "stacked"
-# Initial Locations row: "live" or "all".
+# Terminal picker and desktop Web: "live" includes running subagents;
+# "all" shows top-level Sessions including saved history. A restored terminal
+# Location takes precedence. Phones start on Live + subagents.
 default_location = "live"
 # Terminal picker: separate selected Session IDs with "newline" or "comma".
 yank_separator = "newline"
 mouse = true
 popup_vim = true
+# Use Tern's native Surface Protocol (TSP) rich chat UI for direct local Tern
+# managed viewers when verified by capability handshake (default true).
+# Set false, or run with TERN_TSP=0 / AX_TERN_NATIVE_CHAT=0, for plain PTY mode.
+tern_native_chat = true
 mux_binding_history = true
 
 # Automatic daily updates are enabled by default for standalone release builds
@@ -14,17 +20,37 @@ mux_binding_history = true
 # auto_update_hosts = ["homelab"]
 # require_attestation = false      # Require `gh attestation verify` before installing
 
-# Aggregate live Targets across every active local multiplexer (tmux, Herdr TUI,
-# Herdr Desktop, Zellij, the current Tern window, and enabled external mux adapters). Press X in the TUI
-# or Web UI to cycle between active multiplexers.
+# Aggregate live Locations across every active local Client (tmux, Herdr TUI,
+# Herdr Desktop, Zellij, Tern, Rex and enabled external Client adapters).
+# Press X in the TUI or Web UI to filter by Client type.
+# Enter or E (popup or direct ax / ax pick) focuses an already-open verified
+# viewer across reachable parents in this client first, even from a split
+# (never outside scope or affecting another client). If unopened: a split uses
+# the calling pane (idle zsh via integrations/zsh/ax.zsh in tmux/Tern/Rex
+# popups, or inline in direct splits); unsplit creates a new window/tab in the
+# calling parent. Explicit ax attach ID always stays inline here.
+# M only prefers a verified local Location already attached to the same run.
+# Enable the Clients for discovery. To add an attachment, run ax attach ID
+# in the desired terminal first. No Location is created by M.
+# Choose one of these top-level settings:
 # mux = "all"
-# muxes = ["tmux", "herdr-app"]
+# muxes = ["tmux", "rex", "herdr-app"]
+# mux = "rex"   # Running local Rex server; CLI on PATH or bundled on macOS.
+# Rex can focus that tab without Remote Control. Other app switches need it.
+# If New session reports Viewer created, press q and select the named window.
 
 # YOLO column glyph preset (monochrome only; never color emojis):
 #   "plain" -> U+2620+FE0E (default)
 #   "nerd"  -> U+EF0E (full-height centered Nerd Font skull-and-crossbones)
 #   "skull" -> U+EE15 (Nerd Font skull)
 # yolo_icon = "nerd"
+
+# OMP 19.8.6: flags for explicit requests only. Ordinary starts inherit OMP's
+# policy. Keep an explicit guarded mode: omitting the flag can leave YOLO on.
+# [[harness]]
+# name = "omp"
+# skip_permissions = "--approval-mode=yolo"  # or "--auto-approve"
+# guarded_permissions = "--approval-mode=always-ask"
 
 # Only `ax new --detach --parent ID` adds the ax.parent=ID label.
 # Set false on the caller or launch host to opt out. This label does not
@@ -40,7 +66,93 @@ mux_binding_history = true
 
 # Customize picker keybindings (defaults shown):
 # [keys]
-# toggle_panes = ["p"]     # show or hide live non-agent mux panes (shells, editors, tools)
+# go_to_target = ["L"]     # reveal Location in Locations (Web: preferred live Location only)
+# label = ["T"]            # terminal: edit tags; p in this popup sets or clears project
+# filters = ["f"]          # open Filters & Presets / AXQL views (and result-mode view controls)
+# toggle_panes = ["p"]     # toggle non-agent panes (or choose a [[picker.panes]] preset)
+# query = [";"]            # AX / AXQL mode switch; e expands results, a applies a filter
+
+# Optional read-only programmable picker controls and named views (omit [picker] for defaults).
+# [[picker.view]] accepts one SQLite SELECT (including WITH) over AX snapshots.
+# Generic results have no AX identities. Standalone where/by use AXQL expressions.
+# Review old LIKE/ILIKE before enabling a preset: quoted % and _ are wildcards.
+# For literal text use name = 'a_b'; for a prefix use name LIKE 'a!_%' ESCAPE '!'.
+# Only after review, a leading /* ax:sqlite */ inside the SQL opts into these patterns.
+# Filters in the same `set` OR together; distinct sets/filters AND together and AND with State,
+# Host, Client, and Location scopes. Groups are ordered scalar keys (never GROUP BY aggregates).
+# [[picker.panes]] and `panes`-rooted [[picker.view]] queries are local-only (process basename
+# only; never exposed on ax query, HTTP, or MCP). Transcript-backed views (messages or
+# session_activity) read local or one explicit peer (never All hosts) and never auto-run on
+# startup even as default_view; open via f -> AXQL views.
+# [picker]
+# default_state = "claude_live"
+# default_group = "host_harness"
+# default_panes = "editors"
+# default_location_state = "live"
+# default_location_group = "host_mux"
+# default_filters = ["managed"]
+# default_view = "hosts_overview"
+#
+# [[picker.state]]
+# id = "claude_live"
+# label = "Claude Live"
+# where = "live = true AND harness = 'claude'"
+# include_panes = true
+#
+# [[picker.state]]
+# id = "idle"
+# enabled = false
+#
+# [[picker.filter]]
+# id = "claude"
+# label = "Claude"
+# set = "agent"
+# where = "harness = 'claude'"
+#
+# [[picker.filter]]
+# id = "codex"
+# label = "Codex"
+# set = "agent"
+# where = "harness = 'codex'"
+#
+# [[picker.group]]
+# id = "host_harness"
+# label = "Host + Harness"
+# by = ["COALESCE(host, 'local')", "harness"]
+#
+# [[picker.filter]]
+# id = "api_win"
+# label = "API Windows"
+# target = "locations"
+# where = "window = 'api'"
+#
+# [[picker.group]]
+# id = "host_mux"
+# label = "Host + Client"
+# target = "locations"
+# by = ["COALESCE(host, 'local')", "mux"]
+#
+# [[picker.state]]
+# id = "online_hosts"
+# label = "Online Hosts"
+# target = "hosts"
+# where = "status IN ('local', 'online')"
+# default = true
+#
+# [[picker.panes]]
+# id = "editors"
+# label = "Editors"
+# where = "process IN ('nvim', 'vim')"
+#
+# [[picker.view]]
+# id = "active_hosts"
+# label = "Active Hosts"
+# query = "SELECT name, status, live_session_count, location_count FROM host_summary WHERE live_session_count > 0 ORDER BY live_session_count DESC, name ASC"
+#
+# [[picker.view]]
+# id = "editor_panes"
+# label = "Editor Panes"
+# query = "SELECT process, title, mux, location, dir FROM panes WHERE process IN ('nvim', 'vim') ORDER BY updated_timestamp DESC"
 
 # Independent 1-hop SSH peers (no central controller daemon).
 # [[host]]
@@ -50,7 +162,7 @@ mux_binding_history = true
 
 # Optional Session backups (W in the picker, or ax backup browse).
 # A named store enables Session Backups on Web and mobile unless mux = "none".
-# No automatic backups. Protect the directory: AX does not encrypt archives.
+# No automatic backups. Protect the directory: AgentSwitch does not encrypt archives.
 # [[backup]]
 # name = "local"
 # uri = "~/ax-backups"
@@ -63,10 +175,60 @@ mux_binding_history = true
 # profile = "default"
 
 # Optional HTTP/SSE API and offline Web/Mobile companion (`ax serve`).
+#
+# Canonical capability scopes shared across [server], [[server.user]],
+# [server.sso].user_scopes, [mcp], and [peer_policy]:
+#   "read"              - inspect sessions, turns, locations, hosts, AXQL SELECT
+#   "transcript:read"   - AXQL messages and session_activity (including joins)
+#   "metadata:write"    - rename/group/label/archive, drafts, visit, UI prefs
+#   "session:interact"  - send, stage, interrupt, respond, permissions, PTY/focus
+#   "session:lifecycle" - launch, resume, move, convert, fork, kill, restore, backups
+#   "location:write"    - create/rename/move/swap/close/forget Locations
+#   "batch:write"       - AXQL CREATE LOCATION, UPDATE, local DELETE (also needs domain scope)
+#   "remote:write"      - mutations targeting Relay or SSH peers (plus domain scope)
+#   "*" or "all"        - expand to all canonical scopes
+# Omitting `scopes` grants all scopes unless `read_only = true` (which always
+# forces read-only regardless of `scopes`).
+#
+# Optional bounded AXQL execution limits (0 uses the default).
+# Hard ceilings: max_result_rows <= 100000, max_update_rows <= 10000,
+# max_placement_rows <= 500.
+# [axql]
+# `;` in ax pick: auto checks nvim (0.10+, your config), vim, vi, then nano.
+# Set one of those names explicitly or use "builtin" (Ctrl-X external).
+# Vim/vi/nano use a Unix PTY. Save and exit to review, then Ctrl-R to run.
+# editor = "auto"
+# max_result_rows = 5000
+# Covers status and metadata UPDATEs and local DELETE previews.
+# max_update_rows = 500
+# max_placement_rows = 20
+#
+# AXQL messages and session_activity (including joins) require transcript:read. For a scoped
+# client that should query transcripts but have no write scopes, use
+# scopes = ["read", "transcript:read"] in its section. Treat results as private.
+#
+# Optional capability policy for the `ax mcp` stdio server.
+# CLI flags (`ax mcp --read-only` / `--scopes ...`) override [mcp].
+# [mcp]
+# read_only = false
+# scopes = ["read", "metadata:write", "session:interact", "session:lifecycle", "location:write", "batch:write", "remote:write"]
+#
+# Optional inbound capability policy enforced when this host receives Relay
+# (`ax connect`) or SSH peer actions and remote AXQL statements.
+# Remote AXQL intersects [peer_policy] with the caller's scopes (strict 1-hop).
+# [peer_policy]
+# read_only = false
+# scopes = ["read", "metadata:write", "session:interact", "session:lifecycle", "location:write", "batch:write"]
+# allow_remote_locations = true    # Set false to strip "location:write" for peers
+#
 # [server]
 # listen = "127.0.0.1:7742"
+# poll = "1.5s"  # Inventory refresh; local OMP chat can update sooner.
 # allow_remote = false
 # read_only = false
+# # Server-wide capability ceiling (intersected with per-user scopes).
+# # Overridden by `ax serve --scopes ...`.
+# scopes = ["read", "metadata:write", "session:interact", "session:lifecycle", "location:write", "batch:write", "remote:write"]
 # public_url = "https://ax.example.com"
 # trusted_proxies = ["127.0.0.1/32", "::1/128"]
 # token_auth = true
@@ -76,6 +238,7 @@ mux_binding_history = true
 # username = "alice"
 # password_hash = "pbkdf2-sha256$210000$..."
 # read_only = false
+# scopes = ["read", "metadata:write", "session:interact"]
 #
 # Reverse-proxy SSO (e.g. oauth2-proxy + Entra ID or Tailscale):
 # [server.sso]
@@ -85,6 +248,7 @@ mux_binding_history = true
 # logout_url = "/oauth2/sign_out"
 # allowed_users = ["alice@example.com"]
 # read_only_users = []
+# user_scopes = { "alice@example.com" = ["read", "metadata:write", "session:interact"] }
 #
 # Or direct OAuth2/OIDC Authorization Code + PKCE callback
 # (register <public_url>/api/v1/auth/callback with your IdP):
@@ -93,4 +257,8 @@ mux_binding_history = true
 # issuer_url = "https://login.microsoftonline.com/<tenant-id>/v2.0"
 # client_id = "<app-client-id>"
 # client_secret_env = "AX_SSO_CLIENT_SECRET"
+# # Note: [server.sso].scopes configures OAuth2/OIDC provider scopes, NOT
+# # AgentSwitch capability scopes. Use `user_scopes` below for per-user AX scopes.
+# scopes = ["openid", "profile", "email"]
 # allowed_users = ["alice@example.com"]
+# user_scopes = { "alice@example.com" = ["read", "metadata:write", "session:interact"] }

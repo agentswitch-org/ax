@@ -47,7 +47,7 @@ func TestMenuMouseGestures(t *testing.T) {
 func TestPopupFilterClickAndEscape(t *testing.T) {
 	sc := &screen{rows: 24, cols: 100, events: make(chan ev, 3)}
 	m := &menuState{filter: filterNormal, cursor: 1}
-	box := chooseBox(sc, "Move to target", "", "lab", []string{"lab one", "lab two"}, nil, m)
+	box := chooseBox(sc, "Move to Location", "", "lab", []string{"lab one", "lab two"}, nil, m)
 	bounds := centeredBox(box, sc.rows, sc.cols)
 	row := slices.IndexFunc(box, func(line string) bool { return strings.Contains(view.StripANSI(line), "❯ lab") })
 	if row < 0 {

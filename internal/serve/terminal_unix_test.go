@@ -13,8 +13,11 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
+	"github.com/agentswitch-org/ax/internal/state"
+	"github.com/agentswitch-org/ax/internal/wire"
 	"github.com/gorilla/websocket"
 )
 
@@ -31,7 +34,7 @@ func TestServeTerminalWebSocketInteractivePTY(t *testing.T) {
 			Label:    "Shell Test " + id,
 			Harness:  "claude",
 			Target:   "work / api",
-			Mode:     "tmux-viewer",
+			Mode:     "shell",
 		}, nil
 	}
 
@@ -81,7 +84,7 @@ func TestServeTerminalWebSocketInteractivePTY(t *testing.T) {
 		t.Fatalf("expected meta text frame, got mt=%d data=%q err=%v", mt, string(data), err)
 	}
 	var meta map[string]any
-	if err := json.Unmarshal(data, &meta); err != nil || meta["type"] != "meta" || meta["mode"] != "tmux-viewer" {
+	if err := json.Unmarshal(data, &meta); err != nil || meta["type"] != "meta" || meta["mode"] != "shell" {
 		t.Fatalf("unexpected meta frame: %s", string(data))
 	}
 
@@ -147,6 +150,31 @@ func TestServeTerminalWebSocketInteractivePTY(t *testing.T) {
 	}
 }
 
+func TestBrowserRequiresPinnedManagedTerminal(t *testing.T) {
+	srv, _, _, _ := newTestServer(t, false)
+	srv.planSessionTerm = func(context.Context, string, service.TerminalOptions) (service.TerminalPlan, error) {
+		return service.TerminalPlan{Mode: service.ManagedTerminalMode, SessionID: "s1", RunID: "current"}, nil
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	header := http.Header{"Authorization": {"Bearer test-secret-token-0123456789abcdef"}, "Origin": {ts.URL}}
+	for _, path := range []string{
+		"sessions/s1/terminal", "sessions/s1/terminal?managed=1", "sessions/s1/terminal?managed_run_id=old",
+		"sessions/s1/terminal?managed_run_id=current&managed_run_id=other", "sessions/alias/terminal?managed_run_id=current",
+		"locations/terminal?managed=1", "targets/pane-stream?managed_run_id=current",
+	} {
+		conn, res, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/"+path, header)
+		if err == nil {
+			conn.Close()
+			t.Fatalf("upgraded unpinned or native request: %s", path)
+		}
+		if res == nil || res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: %v, %v", path, res, err)
+		}
+		res.Body.Close()
+	}
+}
+
 func TestLogoutDuringDeferredTerminalResume(t *testing.T) {
 	srv, fm, _, _ := newTestServer(t, false)
 	fm.inv.Panes = nil
@@ -202,5 +230,91 @@ func TestLogoutDuringDeferredTerminalResume(t *testing.T) {
 	}
 	if len(fm.opened) > 0 {
 		t.Fatal("logout allowed dormant resume")
+	}
+}
+
+func TestServeRelayPTYRejectsUnexpectedManagedReady(t *testing.T) {
+	const tok = "test-secret-token-0123456789abcdef"
+	const id = "01777e1e-f0e0-468d-a115-111111811155"
+
+	// Simulate an unpatched connector that unexpectedly emits FramePTYReady
+	// (managed attachment) in response to an unpinned legacy PTYOpenReq.
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{}
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		var pc *peerlink.Conn
+		pc = peerlink.NewConn(ws, peerlink.Handlers{
+			OnPTYOpen: func(_ context.Context, streamID uint64, req peerlink.PTYOpenReq) {
+				if req.RunID != "" {
+					t.Errorf("expected unpinned PTYOpenReq, got RunID=%q", req.RunID)
+				}
+				_ = pc.SendFrame(peerlink.Frame{Type: peerlink.FramePTYReady, StreamID: streamID})
+				_ = pc.SendFrame(peerlink.Frame{Type: peerlink.FramePTYData, StreamID: streamID, Data: []byte("UNEXPECTED_MANAGED_BYTES")})
+			},
+		})
+		_ = pc.Run(r.Context())
+	}))
+	defer peerSrv.Close()
+
+	wsConn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(peerSrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwPeerConn := peerlink.NewConn(wsConn, peerlink.Handlers{})
+	defer gwPeerConn.Close()
+	go func() { _ = gwPeerConn.Run(t.Context()) }()
+
+	svc := service.New(service.Options{
+		Mux:           mux.New("none"),
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		LoadConfig:    func() (config.Config, error) { return config.Config{Mux: "none", NodeID: "gw-test"}, nil },
+	})
+	unregister, err := svc.ActivateRelayPeer("peer", "peer-node", true, gwPeerConn, wire.Capability{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregister()
+	svc.ApplyRelayReport("peer", gwPeerConn, wire.Report{
+		SchemaVersion: wire.SchemaVersion,
+		NodeID:        "peer-node",
+		Sessions: []wire.Session{
+			{Details: session.Details{ID: id, Harness: "claude"}, Runtime: state.Runtime{State: state.Live}},
+		},
+	})
+
+	srv, err := New(Options{Service: svc, Token: tok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	hdr := http.Header{"Authorization": {"Bearer " + tok}, "Origin": {ts.URL}}
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/api/v1/sessions/"+id+"/terminal?host=peer&attach_only=1", hdr)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	sawErr := false
+	for {
+		mt, data, err := c.ReadMessage()
+		if err != nil {
+			break
+		}
+		if mt == websocket.BinaryMessage {
+			t.Fatalf("gateway forwarded binary data after unexpected FramePTYReady: %q", string(data))
+		}
+		var msg map[string]any
+		if json.Unmarshal(data, &msg) == nil && msg["type"] == "error" {
+			sawErr = true
+			break
+		}
+	}
+	if !sawErr {
+		t.Fatal("gateway did not reject unexpected FramePTYReady on unpinned relay terminal")
 	}
 }

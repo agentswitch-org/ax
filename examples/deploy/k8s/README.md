@@ -2,7 +2,7 @@
 
 This example runs `ax serve` inside a minimal, non-root, read-only container as a **stateless Layer 3 gateway** to remote `[[host]]` machines over 1-hop SSH.
 
-No coding-agent Sessions, transcripts, or multiplexers live inside the container. Every Session continues running inside each worker host's own multiplexer (`tmux` / `herdr` / `zellij`), so restarting the pod or switching networks on your phone never interrupts live work.
+No coding-agent Sessions, transcripts or terminal Clients live inside the container. Each worker host runs its own agents. AgentSwitch owns managed Sessions there, and Clients such as tmux, Herdr and Zellij provide terminals. Restarting the pod or switching networks on your phone never interrupts live work.
 
 ## What works from the gateway
 

@@ -2,12 +2,14 @@ package serve
 
 import (
 	"bufio"
+	"cmp"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,64 +73,29 @@ func newServerLogger(level LogLevel, out io.Writer) *slog.Logger {
 
 var httpDurationBuckets = [...]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
-var boundedRoutes = map[string]string{
-	"GET /{$}":                               "/",
-	"GET /s/{id...}":                         "/s/{id}",
-	"GET /target":                            "/target",
-	"GET /manifest.webmanifest":              "/manifest.webmanifest",
-	"GET /assets/{file...}":                  "/assets",
-	"GET /api/v1/health":                     "/api/v1/health",
-	"POST /api/v1/auth":                      "/api/v1/auth",
-	"POST /api/v1/auth/logout":               "/api/v1/auth/logout",
-	"GET /api/v1/auth/sso/login":             "/api/v1/auth/sso/login",
-	"GET /api/v1/auth/callback":              "/api/v1/auth/callback",
-	"GET /api/v1/sessions":                   "/api/v1/sessions",
-	"POST /api/v1/sessions":                  "/api/v1/sessions",
-	"GET /api/v1/sessions/{id}/turns":        "/api/v1/sessions/{id}/turns",
-	"GET /api/v1/sessions/{id}/media":        "/api/v1/sessions/{id}/media",
-	"GET /api/v1/sessions/{id}/target":       "/api/v1/sessions/{id}/target",
-	"GET /api/v1/sessions/{id}/terminal":     "/api/v1/sessions/{id}/terminal",
-	"POST /api/v1/sessions/{id}/visit":       "/api/v1/sessions/{id}/visit",
-	"POST /api/v1/sessions/{id}/focus":       "/api/v1/sessions/{id}/focus",
-	"POST /api/v1/sessions/{id}/resume":      "/api/v1/sessions/{id}/resume",
-	"POST /api/v1/sessions/{id}/send":        "/api/v1/sessions/{id}/send",
-	"POST /api/v1/sessions/{id}/attachments": "/api/v1/sessions/{id}/attachments",
-	"POST /api/v1/attachments":               "/api/v1/attachments",
-	"POST /api/v1/sessions/{id}/permissions": "/api/v1/sessions/{id}/permissions",
-	"PATCH /api/v1/sessions/{id}":            "/api/v1/sessions/{id}",
-	"POST /api/v1/sessions/{id}/move":        "/api/v1/sessions/{id}/move",
-	"POST /api/v1/sessions/{id}/convert":     "/api/v1/sessions/{id}/convert",
-	"POST /api/v1/sessions/{id}/fork":        "/api/v1/sessions/{id}/fork",
-	"DELETE /api/v1/sessions/{id}":           "/api/v1/sessions/{id}",
-	"GET /api/v1/targets/layout":             "/api/v1/targets/layout",
-	"GET /api/v1/targets/pane-stream":        "/api/v1/targets/pane-stream",
-	"GET /api/v1/targets/control":            "/api/v1/targets/control",
-	"POST /api/v1/targets/action":            "/api/v1/targets/action",
-	"GET /api/v1/search":                     "/api/v1/search",
-	"GET /api/v1/locations":                  "/api/v1/locations",
-	"POST /api/v1/locations":                 "/api/v1/locations",
-	"GET /api/v1/locations/terminal":         "/api/v1/locations/terminal",
-	"POST /api/v1/locations/focus":           "/api/v1/locations/focus",
-	"POST /api/v1/locations/action":          "/api/v1/locations/action",
-	"GET /api/v1/hosts":                      "/api/v1/hosts",
-	"GET /api/v1/hosts/{host}/check":         "/api/v1/hosts/{host}/check",
-	"GET /api/v1/hosts/{host}/dirs":          "/api/v1/hosts/{host}/dirs",
-	"GET /api/v1/adapters":                   "/api/v1/adapters",
-	"GET /api/v1/metrics":                    "/api/v1/metrics",
-	"GET /api/v1/events":                     "/api/v1/events",
-	"GET /api/v1/backups/locations":          "/api/v1/backups/locations",
-	"GET /api/v1/backups":                    "/api/v1/backups",
-	"GET /api/v1/backups/inspect":            "/api/v1/backups/inspect",
-	"POST /api/v1/backups/create":            "/api/v1/backups/create",
-	"POST /api/v1/backups/restore":           "/api/v1/backups/restore",
-	"POST /api/v1/backups/verify":            "/api/v1/backups/verify",
-	"GET /api/v1/peers/connect":              "/api/v1/peers/connect",
-	"PATCH /api/v1/ui-prefs":                 "/api/v1/ui-prefs",
+func boundedRoute(pattern string) string {
+	if pattern == "" {
+		return "unmatched"
+	}
+	_, path, ok := strings.Cut(pattern, " ")
+	if !ok {
+		path = pattern
+	}
+	switch path {
+	case "/{$}":
+		return "/"
+	case "/s/{id...}":
+		return "/s/{id}"
+	case "/assets/{file...}":
+		return "/assets"
+	default:
+		return path
+	}
 }
 
 func isStreamingRoute(route string) bool {
 	switch route {
-	case "/api/v1/events", "/api/v1/sessions/{id}/terminal", "/api/v1/locations/terminal", "/api/v1/targets/pane-stream", "/api/v1/targets/control", "/api/v1/peers/connect":
+	case "/api/v1/events", "/api/v1/sessions/{id}/events", "/api/v1/sessions/{id}/terminal", "/api/v1/locations/terminal", "/api/v1/targets/pane-stream", "/api/v1/targets/control", "/api/v1/peers/connect":
 		return true
 	default:
 		return false
@@ -137,7 +104,7 @@ func isStreamingRoute(route string) bool {
 
 func boundedMethod(m string) string {
 	switch m {
-	case http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
 		return m
 	default:
 		return "OTHER"
@@ -249,39 +216,44 @@ func (t *serveTelemetry) recordAuthFailure(reason string) {
 	t.mu.Unlock()
 }
 
-func (t *serveTelemetry) streamOpen(kind string) {
+func (t *serveTelemetry) streamDelta(kind string, delta int64) {
 	if t == nil {
 		return
 	}
 	switch kind {
 	case "sse":
-		t.sseStreams.Add(1)
+		t.sseStreams.Add(delta)
 	case "terminal":
-		t.terminalStreams.Add(1)
+		t.terminalStreams.Add(delta)
 	case "pane":
-		t.paneStreams.Add(1)
+		t.paneStreams.Add(delta)
 	}
 }
 
-func (t *serveTelemetry) streamClose(kind string) {
-	if t == nil {
-		return
-	}
-	switch kind {
-	case "sse":
-		t.sseStreams.Add(-1)
-	case "terminal":
-		t.terminalStreams.Add(-1)
-	case "pane":
-		t.paneStreams.Add(-1)
-	}
-}
+func (t *serveTelemetry) streamOpen(kind string)  { t.streamDelta(kind, 1) }
+func (t *serveTelemetry) streamClose(kind string) { t.streamDelta(kind, -1) }
 
 func promEscape(v string) string {
 	v = strings.ReplaceAll(v, `\`, `\\`)
 	v = strings.ReplaceAll(v, `"`, `\"`)
 	v = strings.ReplaceAll(v, "\n", `\n`)
 	return v
+}
+
+func writePromHeader(b *strings.Builder, name, typ, help string) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, typ)
+}
+
+func writePromReqCounters(b *strings.Builder, name, help string, counts map[reqMetricKey]uint64) {
+	writePromHeader(b, name, "counter", help)
+	keys := slices.Collect(maps.Keys(counts))
+	slices.SortFunc(keys, func(a, b reqMetricKey) int {
+		return cmp.Or(strings.Compare(a.route, b.route), strings.Compare(a.method, b.method), strings.Compare(a.class, b.class))
+	})
+	for _, k := range keys {
+		fmt.Fprintf(b, "%s{method=\"%s\",route=\"%s\",status_class=\"%s\"} %d\n",
+			name, k.method, promEscape(k.route), k.class, counts[k])
+	}
 }
 
 func (s *Server) RenderProm(r *http.Request) (string, error) {
@@ -293,38 +265,27 @@ func (s *Server) RenderProm(r *http.Request) (string, error) {
 	var b strings.Builder
 	b.WriteString(metrics.RenderProm(summary.LocalMetrics))
 
-	fmt.Fprintln(&b, "# HELP ax_serve_up Whether the ax serve process is running (always 1).")
-	fmt.Fprintln(&b, "# TYPE ax_serve_up gauge")
+	writePromHeader(&b, "ax_serve_up", "gauge", "Whether the ax serve process is running (always 1).")
 	fmt.Fprintln(&b, "ax_serve_up 1")
 
-	fmt.Fprintln(&b, "# HELP ax_serve_info Static build metadata for ax serve.")
-	fmt.Fprintln(&b, "# TYPE ax_serve_info gauge")
+	writePromHeader(&b, "ax_serve_info", "gauge", "Static build metadata for ax serve.")
 	fmt.Fprintf(&b, "ax_serve_info{version=\"%s\"} 1\n", promEscape(build.Display()))
 
-	fmt.Fprintln(&b, "# HELP ax_serve_start_time_seconds Start time of ax serve in Unix seconds.")
-	fmt.Fprintln(&b, "# TYPE ax_serve_start_time_seconds gauge")
+	writePromHeader(&b, "ax_serve_start_time_seconds", "gauge", "Start time of ax serve in Unix seconds.")
 	fmt.Fprintf(&b, "ax_serve_start_time_seconds %d\n", s.telemetry.startedAt.Unix())
 
-	fmt.Fprintln(&b, "# HELP ax_serve_sessions Aggregate session count by runtime state across local and online peer hosts.")
-	fmt.Fprintln(&b, "# TYPE ax_serve_sessions gauge")
+	writePromHeader(&b, "ax_serve_sessions", "gauge", "Aggregate session count by runtime state across local and online peer hosts.")
 	for _, st := range [...]string{"working", "waiting", "idle", "stopped", "archived"} {
 		fmt.Fprintf(&b, "ax_serve_sessions{state=\"%s\"} %d\n", st, summary.SessionStates[st])
 	}
 
-	fmt.Fprintln(&b, "# HELP ax_serve_peers Count of configured remote peer hosts by connectivity status.")
-	fmt.Fprintln(&b, "# TYPE ax_serve_peers gauge")
+	writePromHeader(&b, "ax_serve_peers", "gauge", "Count of configured remote peer hosts by connectivity status.")
 	for _, st := range [...]string{"online", "offline", "checking"} {
 		fmt.Fprintf(&b, "ax_serve_peers{status=\"%s\"} %d\n", st, summary.PeerStatusCounts[st])
 	}
 	if len(summary.PeerUp) > 0 {
-		fmt.Fprintln(&b, "# HELP ax_serve_peer_up Whether a configured remote peer host is currently online (1) or not (0).")
-		fmt.Fprintln(&b, "# TYPE ax_serve_peer_up gauge")
-		hosts := make([]string, 0, len(summary.PeerUp))
-		for h := range summary.PeerUp {
-			hosts = append(hosts, h)
-		}
-		sort.Strings(hosts)
-		for _, h := range hosts {
+		writePromHeader(&b, "ax_serve_peer_up", "gauge", "Whether a configured remote peer host is currently online (1) or not (0).")
+		for _, h := range slices.Sorted(maps.Keys(summary.PeerUp)) {
 			val := 0
 			if summary.PeerUp[h] {
 				val = 1
@@ -333,84 +294,34 @@ func (s *Server) RenderProm(r *http.Request) (string, error) {
 		}
 	}
 
-	fmt.Fprintln(&b, "# HELP ax_serve_active_streams Currently open live event and terminal streams.")
-	fmt.Fprintln(&b, "# TYPE ax_serve_active_streams gauge")
+	writePromHeader(&b, "ax_serve_active_streams", "gauge", "Currently open live event and terminal streams.")
 	fmt.Fprintf(&b, "ax_serve_active_streams{kind=\"sse\"} %d\n", s.telemetry.sseStreams.Load())
 	fmt.Fprintf(&b, "ax_serve_active_streams{kind=\"terminal\"} %d\n", s.telemetry.terminalStreams.Load())
 	fmt.Fprintf(&b, "ax_serve_active_streams{kind=\"pane\"} %d\n", s.telemetry.paneStreams.Load())
 
 	s.telemetry.mu.Lock()
-	reqs := make([]reqMetricKey, 0, len(s.telemetry.requests))
-	reqVals := make(map[reqMetricKey]uint64, len(s.telemetry.requests))
-	for k, v := range s.telemetry.requests {
-		reqs = append(reqs, k)
-		reqVals[k] = v
-	}
-	errs := make([]reqMetricKey, 0, len(s.telemetry.errors))
-	errVals := make(map[reqMetricKey]uint64, len(s.telemetry.errors))
-	for k, v := range s.telemetry.errors {
-		errs = append(errs, k)
-		errVals[k] = v
-	}
-	hkeys := make([]histKey, 0, len(s.telemetry.durations))
+	reqVals := maps.Clone(s.telemetry.requests)
+	errVals := maps.Clone(s.telemetry.errors)
 	hvals := make(map[histKey]histSeries, len(s.telemetry.durations))
 	for k, v := range s.telemetry.durations {
-		hkeys = append(hkeys, k)
 		hvals[k] = *v
 	}
-	authFails := map[string]uint64{
-		"unauthorized": s.telemetry.authFailures["unauthorized"],
-		"forbidden":    s.telemetry.authFailures["forbidden"],
-		"rate_limited": s.telemetry.authFailures["rate_limited"],
-	}
+	authFails := maps.Clone(s.telemetry.authFailures)
 	s.telemetry.mu.Unlock()
 
-	fmt.Fprintln(&b, "# HELP ax_serve_auth_failures_total Total rejected authentication or authorization checks by reason.")
-	fmt.Fprintln(&b, "# TYPE ax_serve_auth_failures_total counter")
+	writePromHeader(&b, "ax_serve_auth_failures_total", "counter", "Total rejected authentication or authorization checks by reason.")
 	for _, reason := range [...]string{"unauthorized", "forbidden", "rate_limited"} {
 		fmt.Fprintf(&b, "ax_serve_auth_failures_total{reason=\"%s\"} %d\n", reason, authFails[reason])
 	}
 
-	sort.Slice(reqs, func(i, j int) bool {
-		if reqs[i].route != reqs[j].route {
-			return reqs[i].route < reqs[j].route
-		}
-		if reqs[i].method != reqs[j].method {
-			return reqs[i].method < reqs[j].method
-		}
-		return reqs[i].class < reqs[j].class
-	})
-	fmt.Fprintln(&b, "# HELP ax_http_requests_total Total HTTP requests handled by ax serve.")
-	fmt.Fprintln(&b, "# TYPE ax_http_requests_total counter")
-	for _, k := range reqs {
-		fmt.Fprintf(&b, "ax_http_requests_total{method=\"%s\",route=\"%s\",status_class=\"%s\"} %d\n",
-			k.method, promEscape(k.route), k.class, reqVals[k])
-	}
+	writePromReqCounters(&b, "ax_http_requests_total", "Total HTTP requests handled by ax serve.", reqVals)
+	writePromReqCounters(&b, "ax_http_errors_total", "Total HTTP 4xx and 5xx responses returned by ax serve.", errVals)
 
-	sort.Slice(errs, func(i, j int) bool {
-		if errs[i].route != errs[j].route {
-			return errs[i].route < errs[j].route
-		}
-		if errs[i].method != errs[j].method {
-			return errs[i].method < errs[j].method
-		}
-		return errs[i].class < errs[j].class
+	hkeys := slices.Collect(maps.Keys(hvals))
+	slices.SortFunc(hkeys, func(a, b histKey) int {
+		return cmp.Or(strings.Compare(a.route, b.route), strings.Compare(a.method, b.method))
 	})
-	fmt.Fprintln(&b, "# HELP ax_http_errors_total Total HTTP 4xx and 5xx responses returned by ax serve.")
-	fmt.Fprintln(&b, "# TYPE ax_http_errors_total counter")
-	for _, k := range errs {
-		fmt.Fprintf(&b, "ax_http_errors_total{method=\"%s\",route=\"%s\",status_class=\"%s\"} %d\n",
-			k.method, promEscape(k.route), k.class, errVals[k])
-	}
-
-	sort.Slice(hkeys, func(i, j int) bool {
-		if hkeys[i].route != hkeys[j].route {
-			return hkeys[i].route < hkeys[j].route
-		}
-		return hkeys[i].method < hkeys[j].method
-	})
-	fmt.Fprintln(&b, "# HELP ax_http_request_duration_seconds HTTP request latency distribution for non-streaming routes.")
-	fmt.Fprintln(&b, "# TYPE ax_http_request_duration_seconds histogram")
+	writePromHeader(&b, "ax_http_request_duration_seconds", "histogram", "HTTP request latency distribution for non-streaming routes.")
 	for _, k := range hkeys {
 		hs := hvals[k]
 		routeEsc := promEscape(k.route)

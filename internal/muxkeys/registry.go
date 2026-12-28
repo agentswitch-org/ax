@@ -53,8 +53,18 @@ func SupportedBackends() []string {
 	return slices.Clone(backendOrder)
 }
 
+func fileAvailable(pathFn func() (string, error)) func() bool {
+	return func() bool {
+		if p, err := pathFn(); err == nil {
+			_, err = os.Stat(p)
+			return err == nil
+		}
+		return false
+	}
+}
+
 func init() {
-	RegisterBackend(Backend{Name: "tern", Apply: func(h History) error { return applyTern(h, false) }, Launcher: func() error { return applyTern(History{}, true) }, FormatChord: formatTernChord})
+	tmuxConfAvail := fileAvailable(tmuxConfPath)
 	RegisterBackend(Backend{
 		Name: "tmux",
 		Available: func() bool {
@@ -64,12 +74,7 @@ func init() {
 			if _, err := os.Stat(filepathJoinSafe(historyDir(), "tmux-current")); err == nil {
 				return true
 			}
-			if p, err := tmuxConfPath(); err == nil {
-				if _, err := os.Stat(p); err == nil {
-					return true
-				}
-			}
-			return false
+			return tmuxConfAvail()
 		},
 		Read:        ReadTmux,
 		Apply:       func(h History) error { return ApplyTmux(h, false) },
@@ -77,48 +82,33 @@ func init() {
 		FormatChord: FormatTmuxChord,
 	})
 	RegisterBackend(Backend{
-		Name: "herdr",
-		Available: func() bool {
-			if p, err := herdrPathErr(); err == nil {
-				if _, err := os.Stat(p); err == nil {
-					return true
-				}
-			}
-			return false
-		},
-		Read:        ReadHerdr,
+		Name: "herdr", Available: fileAvailable(herdrPathErr), Read: ReadHerdr,
 		Apply:       func(h History) error { return ApplyHerdr(h, false) },
 		Launcher:    func() error { return ApplyHerdr(History{}, true) },
 		FormatChord: FormatHerdrChord,
 	})
 	RegisterBackend(Backend{
-		Name: "herdr-app",
-		Available: func() bool {
-			if p, err := desktopPath(); err == nil {
-				if _, err := os.Stat(p); err == nil {
-					return true
-				}
-			}
-			return false
-		},
-		Read:        ReadDesktop,
+		Name: "herdr-app", Available: fileAvailable(desktopPath), Read: ReadDesktop,
 		Apply:       func(h History) error { return applyDesktop(h, false) },
 		Launcher:    func() error { return applyDesktop(History{}, true) },
 		FormatChord: FormatDesktopChord,
 	})
 	RegisterBackend(Backend{
-		Name: "zellij",
-		Available: func() bool {
-			if p, err := zellijPath(); err == nil {
-				if _, err := os.Stat(p); err == nil {
-					return true
-				}
-			}
-			return false
-		},
-		Read:        ReadZellij,
+		Name: "zellij", Available: fileAvailable(zellijPath), Read: ReadZellij,
 		Apply:       func(h History) error { return ApplyZellij(h, false) },
 		Launcher:    func() error { return ApplyZellij(History{}, true) },
 		FormatChord: FormatZellijChord,
+	})
+	RegisterBackend(Backend{
+		Name: "tern", Available: ternAvailable, Read: readTern,
+		Apply:       func(h History) error { return applyTern(h, false) },
+		Launcher:    func() error { return applyTern(History{}, true) },
+		FormatChord: formatTernChord,
+	})
+	RegisterBackend(Backend{
+		Name: "rex", Available: rexAvailable, Read: readRex,
+		Apply:       func(h History) error { return applyRex(h, false) },
+		Launcher:    func() error { return applyRex(History{}, true) },
+		FormatChord: formatRexChord,
 	})
 }

@@ -1,7 +1,15 @@
 package fuzzy
 
 import (
+	"cmp"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestRankEmptyQueryReturnsAll(t *testing.T) {
@@ -312,4 +320,254 @@ func TestASCIIFastPathMatchesUnicodeScore(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Reference implementation matching the original DP algorithm for differential checks.
+func refScore(query, text string) (float64, bool) {
+	if query == "" {
+		return scoreMin, true
+	}
+	fold := !strings.ContainsFunc(query, unicode.IsUpper)
+	q := []rune(query)
+	pos := map[rune][]int{}
+	for i, r := range q {
+		if fold {
+			r = unicode.ToLower(r)
+		}
+		q[i] = r
+		pos[r] = append(pos[r], i)
+	}
+	qi := 0
+	for _, r := range text {
+		if qi == len(q) {
+			break
+		}
+		if fold {
+			r = unicode.ToLower(r)
+		}
+		if r == q[qi] {
+			qi++
+		}
+	}
+	if qi < len(q) {
+		return scoreMin, false
+	}
+	length := utf8.RuneCountInString(text)
+	if length == len(q) {
+		return math.Inf(1), true
+	}
+	type cell struct {
+		best, last float64
+		at         int
+	}
+	cells := make([]cell, len(q))
+	for i := range cells {
+		cells[i] = cell{scoreMin, scoreMin, -1}
+	}
+	best, prev, j, reached := scoreMin, '/', 0, -1
+	lastCell := len(cells) - 1
+	for _, raw := range text {
+		r := raw
+		if fold {
+			r = unicode.ToLower(r)
+		}
+		if ps := pos[r]; len(ps) > 0 {
+			bonus := charBonus(prev, raw)
+			jf := float64(j)
+			for k := len(ps) - 1; k >= 0; k-- {
+				i := ps[k]
+				if i > reached+1 {
+					continue
+				}
+				var value float64
+				if i == 0 {
+					value = jf*scoreGapLeading + bonus
+				} else {
+					prior := cells[i-1]
+					value = prior.best + float64(j-1)*scoreGapInner + bonus
+					if prior.at == j-1 {
+						if c := prior.last + scoreMatchConsecutive; c > value {
+							value = c
+						}
+					}
+				}
+				if nb := value - jf*scoreGapInner; nb > cells[i].best {
+					cells[i].best = nb
+				}
+				cells[i].last = value
+				cells[i].at = j
+				if i > reached {
+					reached = i
+				}
+				if i == lastCell {
+					if total := value + float64(length-j-1)*scoreGapTrailing; total > best {
+						best = total
+					}
+				}
+			}
+		}
+		prev = raw
+		j++
+	}
+	return best, true
+}
+
+func refRank(query string, items []string, limit int) []string {
+	if limit <= 0 {
+		limit = len(items)
+	}
+	if query == "" {
+		return items[:min(len(items), limit)]
+	}
+	type item struct {
+		idx   int
+		score float64
+	}
+	var hits []item
+	for i, s := range items {
+		if sc, ok := refScore(query, s); ok && sc > scoreMin {
+			hits = append(hits, item{i, sc})
+		}
+	}
+	slices.SortStableFunc(hits, func(a, b item) int { return cmp.Compare(b.score, a.score) })
+	out := make([]string, min(len(hits), limit))
+	for i := range out {
+		out[i] = items[hits[i].idx]
+	}
+	return out
+}
+
+func TestDifferentialAgainstReference(t *testing.T) {
+	curatedQueries := []string{
+		"", "a", "A", "ab", "parser", "Parser", "regression", "i", "k", "ik", "İ", "É", "é", "界", "界é", "aÉ", "éA",
+		strings.Repeat("ab", 32),       // len 64
+		strings.Repeat("ab", 32) + "c", // len 65
+		strings.Repeat("界a", 35),       // len 70 Unicode
+	}
+	curatedTexts := []string{
+		"", "a", "A", "ab", "parser", "Parser", "claude parser refactor 0 界 parser /parser",
+		" regression /regress\u0130on", " k /\u212a", "e\u212a", "\u0130\u212a",
+		"\u00e9A", "a\u00c9", "\u00e9\u00c9", "\u00e9/A", "界A", "界/parser",
+		"\xff/parser", "a\x80b\xc4\xb0", "x\xe2\x84\xaa", "\xe2\x84parser", "\xc4parser",
+		strings.Repeat("ab", 32),
+		"x/" + strings.Repeat("ab", 32) + "c-tail",
+		"prefix " + strings.Repeat("界a", 35) + " suffix",
+	}
+	for _, q := range curatedQueries {
+		p := Compile(q)
+		for _, txt := range curatedTexts {
+			wantScore, wantMatch := refScore(q, txt)
+			if gotMatch := p.Matches(txt); gotMatch != wantMatch {
+				t.Fatalf("Matches(%q, %q) = %v, want %v", q, txt, gotMatch, wantMatch)
+			}
+			gotScore := p.score(txt)
+			if math.Float64bits(gotScore) != math.Float64bits(wantScore) {
+				t.Fatalf("score(%q, %q) = %.17g (%x), want %.17g (%x)",
+					q, txt, gotScore, math.Float64bits(gotScore), wantScore, math.Float64bits(wantScore))
+			}
+		}
+		for _, limit := range []int{0, 1, 5, 100} {
+			got := Rank(q, curatedTexts, limit, func(i int) string { return curatedTexts[i] })
+			want := refRank(q, curatedTexts, limit)
+			if !slices.Equal(got, want) {
+				t.Fatalf("Rank(%q, limit=%d) = %q, want %q", q, limit, got, want)
+			}
+			buf := make([]string, 0, len(curatedTexts))
+			gotApp := RankAppend(buf, q, curatedTexts, limit, func(i int) string { return curatedTexts[i] })
+			if !slices.Equal(gotApp, want) {
+				t.Fatalf("RankAppend(%q, limit=%d) = %q, want %q", q, limit, gotApp, want)
+			}
+		}
+	}
+
+	// Randomized differential batch across ASCII, Unicode, İ/K, boundaries, and invalid UTF-8.
+	rng := rand.New(rand.NewPCG(101, 202))
+	tokens := []string{"a", "b", "i", "k", "p", "r", "A", "B", "P", "/", "-", "_", " ", ".", "é", "É", "界", "\u0130", "\u212a", "\xff", "\x80"}
+	for trial := range 600 {
+		qLen := 1 + rng.IntN(6)
+		if trial%40 == 0 {
+			qLen = 64 + rng.IntN(4)
+		}
+		var qb strings.Builder
+		for range qLen {
+			qb.WriteString(tokens[rng.IntN(len(tokens)-2)]) // valid UTF-8 queries
+		}
+		q := qb.String()
+		p := Compile(q)
+		items := make([]string, 16)
+		for idx := range items {
+			tLen := rng.IntN(24)
+			if qLen >= 64 {
+				tLen = qLen + rng.IntN(12)
+			}
+			var tb strings.Builder
+			for range tLen {
+				tb.WriteString(tokens[rng.IntN(len(tokens))])
+			}
+			txt := tb.String()
+			items[idx] = txt
+			wantScore, wantMatch := refScore(q, txt)
+			if gotMatch := p.Matches(txt); gotMatch != wantMatch {
+				t.Fatalf("trial %d Matches(%q, %q) = %v, want %v", trial, q, txt, gotMatch, wantMatch)
+			}
+			gotScore := p.score(txt)
+			if math.Float64bits(gotScore) != math.Float64bits(wantScore) {
+				t.Fatalf("trial %d score(%q, %q) = %.17g (%x), want %.17g (%x)",
+					trial, q, txt, gotScore, math.Float64bits(gotScore), wantScore, math.Float64bits(wantScore))
+			}
+		}
+		for _, limit := range []int{0, 3} {
+			got := Rank(q, items, limit, func(i int) string { return items[i] })
+			want := refRank(q, items, limit)
+			if !slices.Equal(got, want) {
+				t.Fatalf("trial %d Rank(%q, limit=%d) order mismatch:\ngot:  %q\nwant: %q", trial, q, limit, got, want)
+			}
+		}
+	}
+}
+
+func TestConcurrentRankAndMatches(t *testing.T) {
+	items := []string{
+		"claude parser refactor /src/main.go 界",
+		"FooBar/café/parser",
+		"KELVIN \u212a test \u0130ndex",
+		strings.Repeat("ab", 35),
+		"unrelated session",
+	}
+	queries := []string{"", "parser", "Parser", "fb", "café", "ik", "absent-xyz", strings.Repeat("ab", 33)}
+	patterns := make([]Pattern, len(queries))
+	for i, q := range queries {
+		patterns[i] = Compile(q)
+	}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var dst []string
+			for iter := range 100 {
+				qi := (id + iter) % len(queries)
+				q := queries[qi]
+				want := refRank(q, items, 0)
+				got := Rank(q, items, 0, func(i int) string { return items[i] })
+				if !slices.Equal(got, want) {
+					t.Errorf("concurrent Rank(%q) = %q, want %q", q, got, want)
+					return
+				}
+				dst = RankAppend(dst[:0], q, items, 2, func(i int) string { return items[i] })
+				if !slices.Equal(dst, want[:min(len(want), 2)]) {
+					t.Errorf("concurrent RankAppend(%q) = %q, want %q", q, dst, want[:min(len(want), 2)])
+					return
+				}
+				for _, txt := range items {
+					_, wantMatch := refScore(q, txt)
+					if gotMatch := patterns[qi].Matches(txt); gotMatch != wantMatch {
+						t.Errorf("concurrent Matches(%q, %q) = %v, want %v", q, txt, gotMatch, wantMatch)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

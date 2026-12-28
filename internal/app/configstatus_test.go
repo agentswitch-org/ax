@@ -167,6 +167,9 @@ func TestListJSONIncludesCapability(t *testing.T) {
 	if rep.Capability.WireVersion != wire.SchemaVersion {
 		t.Fatalf("capability block underpopulated: %+v", rep.Capability)
 	}
+	if !rep.Capability.RemoteAXQL || rep.Capability.AXQLSchema != wire.AXQLSchemaVersion || !rep.Capability.RemoteLocations || len(rep.Capability.PeerScopes) == 0 {
+		t.Fatalf("local capability block missing remote AXQL/location/scopes advertisement: %+v", rep.Capability)
+	}
 	if rep.Capability.Shell != strings.Join(shell.Prefix(), " ") || rep.Capability.Mux != mux.EffectiveName("") {
 		t.Fatalf("capability defaults = shell %q mux %q, want shell %q mux %q",
 			rep.Capability.Shell, rep.Capability.Mux, strings.Join(shell.Prefix(), " "), mux.EffectiveName(""))

@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/agentswitch-org/ax/internal/fuzzy"
 	"github.com/agentswitch-org/ax/internal/view"
 )
 
@@ -18,14 +17,6 @@ type colRow struct {
 	help    string
 	visible bool
 	width   int
-}
-
-func (p *picker) columnPreferences() []view.ColumnPreference {
-	prefs := make([]view.ColumnPreference, len(p.colPrefs))
-	for i, pref := range p.colPrefs {
-		prefs[i] = view.ColumnPreference(pref)
-	}
-	return prefs
 }
 
 func (p *picker) hasRemoteHosts() bool {
@@ -58,7 +49,7 @@ func (p *picker) savedColRows() []colRow {
 	if len(p.colPrefs) == 0 && len(p.Config.ColumnDefaults) == 0 {
 		return colRows(view.ConfiguredColumns(p.Config))
 	}
-	return colRows(view.ColumnSettings(p.Config, p.columnPreferences(), p.hasRemoteHosts()))
+	return colRows(view.ColumnSettings(p.Config, p.colPrefs, p.hasRemoteHosts()))
 }
 
 func (p *picker) setColLayout(rows []colRow) {
@@ -75,7 +66,7 @@ func (p *picker) setColLayout(rows []colRow) {
 }
 
 func (p *picker) applySavedColLayout() {
-	p.Config.Columns, p.Config.ColWidths = view.ResolveColumns(p.Config, p.columnPreferences(), p.hasRemoteHosts())
+	p.Config.Columns, p.Config.ColWidths = view.ResolveColumns(p.Config, p.colPrefs, p.hasRemoteHosts())
 }
 
 func (p *picker) applyColRows(rows []colRow) bool {
@@ -93,9 +84,7 @@ func (p *picker) applyColRows(rows []colRow) bool {
 	p.setColLayout(rows)
 	p.applyExpandedCols()
 	p.restoreColumns(sortKey, selKey)
-	p.rowText = map[columnTextKey]string{}
-	p.applySort()
-	p.recomputeKeeping(ref)
+	p.refreshRows(ref)
 	return true
 }
 
@@ -180,10 +169,7 @@ func (p *picker) columnEditor() {
 		if handled {
 			continue
 		}
-		i := -1
-		if len(matches) > 0 {
-			i = matches[menu.cursor]
-		}
+		i := menu.matchIndex(matches)
 		if menu.filter.navigating() && e.t == evRune && (e.r == '[' || e.r == ']') {
 			e.t = evLeft
 			if e.r == ']' {
@@ -283,15 +269,7 @@ func (p *picker) columnEditor() {
 }
 
 func colMatches(rows []colRow, query string) []int {
-	matches := make([]int, len(rows))
-	for i := range matches {
-		matches[i] = i
-	}
-	if query == "" {
-		return matches
-	}
-	pattern := fuzzy.Compile(query)
-	return appendMatches(matches[:0], matches, func(i int) bool { return pattern.Matches(rows[i].key + " " + rows[i].label) })
+	return filterIndices(rows, query, func(r colRow) string { return r.key + " " + r.label })
 }
 
 func (p *picker) colBox(rows []colRow, matches []int, menu *menuState, query, notice string) []string {
@@ -328,12 +306,8 @@ func (p *picker) colBodyRows() int {
 }
 
 func (p *picker) colRowText(r colRow, sel bool, inner, labelW int) string {
-	box := "[ ]"
-	if r.visible {
-		box = "[x]"
-	}
 	label := view.Pad(view.Clip(r.label, labelW), labelW)
-	head := fmt.Sprintf("%s %s  w:%2d  ", box, label, r.width)
+	head := fmt.Sprintf("%s %s  w:%2d  ", checkBox(r.visible), label, r.width)
 	room := inner - view.Width(head)
 	help := ""
 	if room > 1 {

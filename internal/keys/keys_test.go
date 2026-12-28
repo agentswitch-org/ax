@@ -30,6 +30,27 @@ func TestLayoutKeysAndOverride(t *testing.T) {
 	}
 }
 
+func TestGoToTargetBindings(t *testing.T) {
+	m := Build[[]string](nil)
+	if m.Lookup("L") != GoToTarget || m.Lookup("H") != FocusLocations || m.Lookup("l") != ColNext || m.Lookup("M") != Move {
+		t.Fatal("Target navigation shadowed an existing shortcut")
+	}
+	m = Build(map[string][]string{"focus_sessions": {"L"}})
+	if m.Lookup("L") != FocusSessions || m.Key(GoToTarget) != "" {
+		t.Fatal("default L overrode a user binding")
+	}
+	custom := map[string][]string{"go_to_target": {"a"}}
+	if m = Build(custom); m.Lookup("a") != GoToTarget || m.Lookup("L") != "" {
+		t.Fatal("custom go_to_target did not replace L")
+	}
+	if m = BuildWeb(custom); m.Lookup("a") != GoToTarget || m.Lookup("L") != "" {
+		t.Fatal("Web ignored custom Target navigation")
+	}
+	if m = BuildWeb(map[string][]string{"focus_sessions": {"L"}}); m.Lookup("L") != FocusSessions || m.Key(GoToTarget) != "" {
+		t.Fatal("Web Target navigation overrode a user binding")
+	}
+}
+
 func TestColumnWidthKeysAndOverrides(t *testing.T) {
 	m := Build[[]string](nil)
 	if m.Lookup("[") != ColNarrow || m.Lookup("]") != ColWiden || m.Lookup("-") != CollapseAll || m.Lookup("=") != ExpandAll {
@@ -79,6 +100,17 @@ func TestExplicitSessionKeyOverride(t *testing.T) {
 	}
 }
 
+func TestFiltersKeyDefaultAndOverride(t *testing.T) {
+	m := Build[[]string](nil)
+	if m.Key(Filters) != "f" || m.Lookup("f") != Filters {
+		t.Fatalf("default Filters binding = %q / %q, want f / filters", m.Key(Filters), m.Lookup("f"))
+	}
+	m = Build(map[string][]string{"filters": {"F"}})
+	if m.Key(Filters) != "F" || m.Lookup("F") != Filters || m.Lookup("f") != "" {
+		t.Fatalf("custom Filters override failed: key=%q F=%q f=%q", m.Key(Filters), m.Lookup("F"), m.Lookup("f"))
+	}
+}
+
 func TestPreviewKeysDoNotShadowListTopBottom(t *testing.T) {
 	m := Build[[]string](nil)
 	if a := m.Lookup("g"); a != Top {
@@ -125,6 +157,25 @@ func TestToggleArchivedDefaultKey(t *testing.T) {
 	}
 	if k := m.Key(MuxFilter); k != "X" {
 		t.Fatalf("Key(MuxFilter) = %q, want X", k)
+	}
+}
+
+func TestQueryDefaultKeyAndOverride(t *testing.T) {
+	m := Build[[]string](nil)
+	if m.Lookup(";") != Query || m.Key(Query) != ";" || m.Lookup("Q") != "" {
+		t.Fatalf("unexpected query bindings: %v", m.Keys(Query))
+	}
+	// Existing quit key must stay untouched.
+	if a := m.Lookup("q"); a != Quit {
+		t.Fatalf(`Lookup("q") = %q, want Quit`, a)
+	}
+	m = Build(map[string][]string{"quit": {";"}})
+	if m.Lookup(";") != Quit || m.Key(Query) != "" {
+		t.Fatal("default query overrode user binding")
+	}
+	m = Build(map[string][]string{"query": {"ctrl-q"}})
+	if m.Lookup("ctrl-q") != Query || m.Lookup(";") != "" {
+		t.Fatal("custom query binding retained default")
 	}
 }
 

@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/finder"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
@@ -501,6 +503,29 @@ func TestPickerFocusFailureDoesNotDuplicateSession(t *testing.T) {
 	}
 }
 
+func TestRexPopupRejectsFailedFocusWithoutExit(t *testing.T) {
+	isolate(t)
+	expectExit(t, -1)
+	for _, key := range []string{"TMUX", "ZELLIJ", "HC_TERMINAL_ID", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_ACTIVE_PANE_ID"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("TERM_PROGRAM", "rex")
+	t.Setenv("REX_BLOCK", "block:10000000-0000-4000-8000-000000000001")
+	t.Setenv("AX_REX_ORIGIN", "block:10000000-0000-4000-8000-000000000002")
+	if mux.DetectedName() != "rex" {
+		t.Skip("Rex caller detection unavailable")
+	}
+	mx := &recordingWindowMux{loc: map[string]string{"chat": "%7"}, focusErr: errors.New("Rex: check Remote Control or switch tabs manually")}
+	choice := nomuxChoice(session.Session{Details: session.Details{ID: "chat", Harness: "claude"}})
+	err := (App{mux: mx}).act(choice)
+	if rejected, ok := err.(finder.SelectionError); !ok || rejected.Error() != mx.focusErr.Error() {
+		t.Fatalf("lost popup error: %v", err)
+	}
+	if len(mx.focuses) != 1 || len(mx.opens) != 0 || !meta.OpenedAt("chat").IsZero() {
+		t.Fatal("retried or recorded failed Rex focus")
+	}
+}
+
 type unavailableInventoryMux struct{ recordingWindowMux }
 
 func (*unavailableInventoryMux) Inventory() (mux.Inventory, error) {
@@ -551,6 +576,26 @@ func TestAttachPrefixAndExactSessionUseNativeResume(t *testing.T) {
 		if got != id {
 			t.Fatalf("attach %q resumed %q, want %q", input, got, id)
 		}
+	}
+}
+
+func TestAttachRejectsMultipleSessionsBeforeVisit(t *testing.T) {
+	home := isolate(t)
+	const id = "00000000-0000-4000-8000-000000000108"
+	writeClaudeTranscript(t, home, id, "first")
+	writeAppCfg(t, "auto_stores=false\n[[host]]\nname='fixture'\ntransport='ssh fixture'\nshell='posix'\n")
+	m := &recordingWindowMux{loc: map[string]string{id: "first"}}
+	old := execRemoteAttachFn
+	t.Cleanup(func() { execRemoteAttachFn = old })
+	execRemoteAttachFn = func(string) { t.Fatal("forwarded ambiguous attach") }
+	for _, args := range [][]string{{id, "other"}, {"fixture/" + id, "--", "other"}} {
+		t.Run(args[0], func(t *testing.T) {
+			expectExit(t, 2)
+			out := captureStderr(t, func() { App{mux: m}.Attach(args) })
+			if len(m.focuses) != 0 || !strings.Contains(out, "one Session ID") {
+				t.Fatalf("ambiguous attach: focus=%v stderr=%q", m.focuses, out)
+			}
+		})
 	}
 }
 
@@ -734,24 +779,54 @@ func TestBatchOpeningDoesNotDuplicateResolvedAliases(t *testing.T) {
 	}
 }
 
+type inspectedPaneMux struct{ countedPaneMux }
+
+func (m *inspectedPaneMux) Inventory() (mux.Inventory, error) {
+	return mux.Inventory{Scope: "tmux:fixture", Complete: true, Panes: m.Panes()}, nil
+}
+
 func TestAdoptedAttachmentUsesOnePaneSnapshot(t *testing.T) {
-	setupPickerAttachState(t)
+	home := isolate(t)
+	cfg := loadConfig()
 	dir := t.TempDir()
-	started := live.ProcessStartedAt(os.Getpid())
+	pid := os.Getpid()
+	started := live.ProcessStartedAt(pid)
 	if started.IsZero() {
 		t.Fatal("current process start time unavailable")
 	}
-	s := session.Session{Details: session.Details{ID: "adopted", Harness: "claude", Dir: dir}, Created: started.Add(time.Second)}
-	mx := &countedPaneMux{recordingWindowMux: recordingWindowMux{panes: []mux.Pane{
-		{ID: "%17", Locator: "fixture:0.1", Cmd: "claude", Cwd: dir, PID: os.Getpid()},
-	}}}
-	windowFor, err := (App{mux: mx}).sessionWindows(config.Default(), []session.Session{s})
+	const id = "10000000-0000-4000-8000-000000000017"
+	s := session.Session{Details: session.Details{ID: id, Harness: "claude", Dir: dir, Title: "project"}, Created: started.Add(time.Second)}
+	mx := &inspectedPaneMux{}
+	mx.panes = []mux.Pane{{
+		ID: "%17", Locator: "fixture:0.1", Cmd: "claude", Cwd: dir, PID: pid,
+		Location: mux.Location{Instance: "1:1", SessionID: "$0", WindowID: "@1", Window: s.Title},
+	}}
+	batch := service.OpenBatch{Config: cfg, Mux: mx, Sessions: []session.Session{s}}
+	if got, err := batch.Target(s, ""); err != nil || got != "" {
+		t.Fatalf("directory, time and title selected %q: %v", got, err)
+	}
+	inv, err := batch.Inventory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := windowFor(s, "")
-	if got != "%17" || mx.reads != 1 {
-		t.Fatalf("adoption used target %q after %d snapshots", got, mx.reads)
+	if len(inv.LiveSessions) != 1 || mx.reads != 1 {
+		t.Fatalf("native bindings=%v after %d snapshots", inv.LiveSessions, mx.reads)
+	}
+	for key, p := range inv.LiveSessions {
+		if !adopt.IsNativeID(key) || p.ID != "%17" {
+			t.Fatalf("expected explicit native pane, got %q: %+v", key, p)
+		}
+	}
+
+	// Only a new snapshot with the foreground client's registration links it.
+	writeClaudeRegistration(t, home, id, pid, started)
+	mux.IdentifyPanesForConfig(mx.panes, cfg)
+	fresh := service.OpenBatch{Config: cfg, Mux: mx, Sessions: batch.Sessions}
+	if got, err := fresh.Target(s, ""); err != nil || got != "%17" {
+		t.Fatalf("registered client target=%q: %v", got, err)
+	}
+	if got, err := fresh.Target(s, "fixture:0.1"); err != nil || got != "" || mx.reads != 2 {
+		t.Fatalf("excluded target=%q after %d snapshots: %v", got, mx.reads, err)
 	}
 }
 
@@ -767,16 +842,12 @@ func TestSessionWindowUsesNativeTargetAndExactTagPriority(t *testing.T) {
 				{ID: "%1", Locator: "fixture:0.0", SessionID: "chat"}, pane,
 				{ID: "%3", Locator: "fixture:0.2", SessionID: "chat", Tag: "chat"},
 			}}}
-			a := App{mux: mx}
-			windowFor, err := a.sessionWindows(config.Default(), []session.Session{s})
-			if err != nil {
-				t.Fatal(err)
+			batch := service.OpenBatch{Config: config.Default(), Mux: mx, Sessions: []session.Session{s}}
+			if got, err := batch.Target(s, ""); err != nil || got != pane.Target() || mx.reads != 1 {
+				t.Fatalf("attachment used %q after %d snapshots, want %q: %v", got, mx.reads, pane.Target(), err)
 			}
-			if got := windowFor(s, ""); got != pane.Target() || mx.reads != 1 {
-				t.Fatalf("attachment used %q after %d snapshots, want %q", got, mx.reads, pane.Target())
-			}
-			if got := windowFor(s, pane.Target()); got != "" {
-				t.Fatalf("attachment focused its excluded target: %q", got)
+			if got, err := batch.Target(s, pane.Target()); err != nil || got != "" {
+				t.Fatalf("attachment focused its excluded target: %q: %v", got, err)
 			}
 		})
 	}

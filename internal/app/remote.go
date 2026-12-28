@@ -7,14 +7,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axlog"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
+	"github.com/agentswitch-org/ax/internal/service"
 )
 
 var shellWarned sync.Map
@@ -100,8 +101,17 @@ func routeHost(args []string, takesValue func(string) bool) (host string, rest [
 
 func routeHostErr(args []string, takesValue func(string) bool, multiID bool) (host string, rest []string, streaming bool, err error) {
 	rest = make([]string, 0, len(args))
-	firstBare := true
-	afterDashDash := false
+	firstBare, afterDashDash := true, false
+	setHost := func(next string) error {
+		if next == "" {
+			return fmt.Errorf("--host needs a value")
+		}
+		if host != "" && host != next {
+			return fmt.Errorf("conflicting hosts %q and %q", host, next)
+		}
+		host = next
+		return nil
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if afterDashDash {
@@ -117,25 +127,20 @@ func routeHostErr(args []string, takesValue func(string) bool, multiID bool) (ho
 			streaming = true
 		}
 		if a == "--host" {
-			if i+1 >= len(args) || args[i+1] == "" {
-				return "", nil, false, fmt.Errorf("--host needs a value")
+			val := ""
+			if i+1 < len(args) {
+				i++
+				val = args[i]
 			}
-			next := args[i+1]
-			if host != "" && host != next {
-				return "", nil, false, fmt.Errorf("conflicting hosts %q and %q", host, next)
+			if err := setHost(val); err != nil {
+				return "", nil, false, err
 			}
-			host = next
-			i++
 			continue
 		}
 		if v, ok := strings.CutPrefix(a, "--host="); ok {
-			if v == "" {
-				return "", nil, false, fmt.Errorf("--host needs a value")
+			if err := setHost(v); err != nil {
+				return "", nil, false, err
 			}
-			if host != "" && host != v {
-				return "", nil, false, fmt.Errorf("conflicting hosts %q and %q", host, v)
-			}
-			host = v
 			continue
 		}
 		if takesValue != nil && takesValue(a) {
@@ -149,10 +154,9 @@ func routeHostErr(args []string, takesValue func(string) bool, multiID bool) (ho
 		if (firstBare || multiID) && !strings.HasPrefix(a, "-") {
 			firstBare = false
 			if h, id, ok := strings.Cut(a, "/"); ok && h != "" {
-				if host != "" && host != h {
-					return "", nil, false, fmt.Errorf("conflicting hosts %q and %q", host, h)
+				if err := setHost(h); err != nil {
+					return "", nil, false, err
 				}
-				host = h
 				rest = append(rest, id)
 				continue
 			}
@@ -189,19 +193,23 @@ const (
 )
 
 func transportArgv(h config.Host, mode transportMode, axArgs ...string) ([]string, error) {
-	fields, ssh, err := h.TransportFields(mode == transportInteractive)
+	fields, ssh, err := service.RemoteTransportFields(h, mode == transportInteractive, mode == transportStream, 8)
 	if err != nil {
 		return nil, err
 	}
-	if ssh {
-		if mode == transportRead {
-			fields = config.SSHReadOptions(fields, 8)
-		} else if mode == transportStream {
-			fields = slices.DeleteFunc(fields, func(field string) bool { return field == "-t" || field == "-tt" })
-		}
+	words := h.AXWords(axArgs...)
+	if ssh || h.IsSSHTransport(fields) {
 		warnMissingShell(h)
+		if len(axArgs) > 0 {
+			switch axArgs[0] {
+			case "attach":
+				words = h.PrefixSSHPeerPolicy(words)
+			case "send", "new", "tag", "archive", "unarchive", "kill", "permissions", "respond", "convert", "fork", "restore", "supervisor", "move":
+				words[0] = caller.SSH(caller.CLI(context.Background()), words[0], h.Shell)
+			}
+		}
 	}
-	return append(slices.Clone(fields), h.AXWords(axArgs...)...), nil
+	return append(fields, words...), nil
 }
 
 func remoteArgv(h config.Host, verb string, args []string, streaming bool) ([]string, error) {

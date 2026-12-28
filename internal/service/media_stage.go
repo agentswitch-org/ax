@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
@@ -29,12 +28,7 @@ const (
 	maxInlineCodeMediaRefBytes = 2048
 )
 
-var (
-	protectedMediaFolders = [...]string{"Documents", "Desktop", "Downloads"}
-
-	sessionMediaPruneMu   sync.Mutex
-	sessionMediaPruneLast time.Time
-)
+var protectedMediaFolders = [...]string{"Documents", "Desktop", "Downloads"}
 
 type MediaStageResult struct {
 	Staged  int `json:"staged"`
@@ -74,29 +68,26 @@ func IsProtectedMediaDir(home, p string) bool {
 	if !filepath.IsAbs(homeClean) || !filepath.IsAbs(targetClean) {
 		return false
 	}
-	if protectedContainsAny(homeClean, targetClean) {
-		return true
-	}
+	homes := []string{homeClean}
 	// Resolve symlinked home/parent prefixes (such as /var -> /private/var on macOS)
 	// without following a symlink at targetClean itself.
-	realHome, hErr := filepath.EvalSymlinks(homeClean)
-	if hErr == nil && realHome != "" {
-		realHome = filepath.Clean(realHome)
-		if !strings.EqualFold(realHome, homeClean) && protectedContainsAny(realHome, targetClean) {
-			return true
+	if realHome, err := filepath.EvalSymlinks(homeClean); err == nil && realHome != "" {
+		if realHome = filepath.Clean(realHome); !strings.EqualFold(realHome, homeClean) {
+			homes = append(homes, realHome)
 		}
 	}
-	parent := filepath.Dir(targetClean)
-	if parent != targetClean {
-		if realParent, pErr := filepath.EvalSymlinks(parent); pErr == nil && realParent != "" {
-			realTarget := filepath.Clean(filepath.Join(realParent, filepath.Base(targetClean)))
-			if !strings.EqualFold(realTarget, targetClean) {
-				if protectedContainsAny(homeClean, realTarget) {
-					return true
-				}
-				if hErr == nil && realHome != "" && protectedContainsAny(realHome, realTarget) {
-					return true
-				}
+	targets := []string{targetClean}
+	if parent := filepath.Dir(targetClean); parent != targetClean {
+		if realParent, err := filepath.EvalSymlinks(parent); err == nil && realParent != "" {
+			if realTarget := filepath.Clean(filepath.Join(realParent, filepath.Base(targetClean))); !strings.EqualFold(realTarget, targetClean) {
+				targets = append(targets, realTarget)
+			}
+		}
+	}
+	for _, h := range homes {
+		for _, t := range targets {
+			if protectedContainsAny(h, t) {
+				return true
 			}
 		}
 	}
@@ -263,20 +254,12 @@ func scanMarkdownLineMediaRefs(s string, add func(string)) {
 			i += ticks
 			continue
 		}
-		if ch == '!' && i+1 < n && s[i+1] == '[' {
-			if label, href, end, ok := parseMarkdownLinkAt(s, i+1); ok {
-				flushPlain(i)
-				add(href)
-				if strings.Contains(label, "![") {
-					scanMarkdownLineMediaRefs(label, add)
-				}
-				i = end
-				plainStart = i
-				continue
+		if ch == '[' || (ch == '!' && i+1 < n && s[i+1] == '[') {
+			start := i
+			if ch == '!' {
+				start = i + 1
 			}
-		}
-		if ch == '[' {
-			if label, href, end, ok := parseMarkdownLinkAt(s, i); ok {
+			if label, href, end, ok := parseMarkdownLinkAt(s, start); ok {
 				flushPlain(i)
 				add(href)
 				if strings.Contains(label, "![") {
@@ -417,27 +400,15 @@ func scanPlainMediaTokens(seg string, add func(string)) {
 }
 
 func isPlainTokenBreak(b byte) bool {
-	switch b {
-	case ' ', '\t', '\r', '\n', '\f', '\v', '<', '>', '"', '\'', '`', '(', ')', '[', ']', '{', '}':
-		return true
-	}
-	return false
+	return strings.IndexByte(" \t\r\n\f\v<>\"'`()[]{}", b) >= 0
 }
 
 func isPlainTokenOpenDelim(b byte) bool {
-	switch b {
-	case ' ', '\t', '\r', '\n', '\f', '\v', '(', '[', '{', '"', '\'', '<':
-		return true
-	}
-	return false
+	return strings.IndexByte(" \t\r\n\f\v([{\"'<", b) >= 0
 }
 
 func isPlainTokenCloseDelim(b byte) bool {
-	switch b {
-	case ' ', '\t', '\r', '\n', '\f', '\v', ')', '>', ']', '}', '"', '\'', '.', ',', ';', ':', '!', '?':
-		return true
-	}
-	return false
+	return strings.IndexByte(" \t\r\n\f\v)>]}\"'.,;:!?", b) >= 0
 }
 
 func normalizeExtractedMediaRef(raw string) string {
@@ -577,7 +548,7 @@ func isASCIIAlpha(b byte) bool {
 
 // RecentNormTurns loads up to limit recent normalized turns for a local Session
 // across any supported harness format, including tool outputs when available.
-func RecentNormTurns(sess session.Session, limit int) []session.NormTurn {
+func RecentNormTurns(cfg config.Config, sess session.Session, limit int) []session.NormTurn {
 	if limit <= 0 {
 		limit = 32
 	}
@@ -592,7 +563,7 @@ func RecentNormTurns(sess session.Session, limit int) []session.NormTurn {
 	if sess.File == "" {
 		return nil
 	}
-	raw := session.RecentTextForSession(format, sess.ID, sess.File, limit, true)
+	raw := session.RecentTextForSessionWithConfig(cfg, format, sess.ID, sess.File, limit, true)
 	if len(raw) == 0 {
 		return nil
 	}
@@ -732,25 +703,11 @@ func resolveStageMediaTarget(sess session.Session, rawRef string) (expanded, ext
 	if _, _, valid := MediaInfoForPath(cleanReq); !valid {
 		return "", "", false
 	}
-	ext = strings.ToLower(filepath.Ext(cleanReq))
-	if strings.HasPrefix(cleanReq, `\\`) || strings.HasPrefix(cleanReq, "//") {
+	expanded, err = resolveLocalMediaPath(sess, cleanReq)
+	if err != nil {
 		return "", "", false
 	}
-	expanded = config.ExpandHome(cleanReq)
-	if strings.HasPrefix(expanded, `\\`) || strings.HasPrefix(expanded, "//") {
-		return "", "", false
-	}
-	if !filepath.IsAbs(expanded) {
-		if strings.TrimSpace(sess.Dir) == "" {
-			return "", "", false
-		}
-		expanded = filepath.Join(sess.Dir, expanded)
-	}
-	expanded = filepath.Clean(expanded)
-	if strings.HasPrefix(expanded, `\\`) || strings.HasPrefix(expanded, "//") {
-		return "", "", false
-	}
-	return expanded, ext, true
+	return expanded, strings.ToLower(filepath.Ext(cleanReq)), true
 }
 
 func findConfinedMediaRoot(sess session.Session, expanded string) (rootDir, rel string, ok bool) {
@@ -876,13 +833,7 @@ func writeStagedMediaMeta(stageDir, key, sessID, expanded string) {
 }
 
 func shouldPruneSessionMedia() bool {
-	sessionMediaPruneMu.Lock()
-	defer sessionMediaPruneMu.Unlock()
-	if time.Since(sessionMediaPruneLast) < sessionMediaPruneInterval {
-		return false
-	}
-	sessionMediaPruneLast = time.Now()
-	return true
+	return mediaPruneThrottle.allow("session-media", sessionMediaPruneInterval)
 }
 
 func isHexSHA256Key(name string) bool {
@@ -995,6 +946,13 @@ func filterReferencedUploads(sessions []session.Session, unreferenced map[string
 	if len(unreferenced) == 0 {
 		return true
 	}
+	deleteContained := func(text string) {
+		for name := range unreferenced {
+			if strings.Contains(text, name) {
+				delete(unreferenced, name)
+			}
+		}
+	}
 	qualifying := make([]session.Session, 0, len(sessions))
 	for _, s := range sessions {
 		if s.Host != "" || s.Archived {
@@ -1002,11 +960,7 @@ func filterReferencedUploads(sessions []session.Session, unreferenced map[string
 		}
 		// Fast in-memory title check before touching disk.
 		if s.Title != "" {
-			for name := range unreferenced {
-				if strings.Contains(s.Title, name) {
-					delete(unreferenced, name)
-				}
-			}
+			deleteContained(s.Title)
 			if len(unreferenced) == 0 {
 				return true
 			}
@@ -1024,15 +978,23 @@ func filterReferencedUploads(sessions []session.Session, unreferenced map[string
 
 	maxNeedle := 0
 	for _, b := range unreferenced {
-		if len(b) > maxNeedle {
-			maxNeedle = len(b)
-		}
+		maxNeedle = max(maxNeedle, len(b))
 	}
 	deadline := time.Now().Add(budget)
 	mtimeFloor := oldestUpload.Add(-24 * time.Hour)
 	buf := make([]byte, (64<<10)+maxNeedle)
 	seenFiles := map[string]struct{}{}
 	openCodeByDB := map[string][]session.Session{}
+	shouldScanPath := func(p string, requireRegular bool) (scan, ok bool) {
+		st, err := os.Stat(p)
+		if err != nil {
+			return false, os.IsNotExist(err)
+		}
+		if (requireRegular && !st.Mode().IsRegular()) || (!oldestUpload.IsZero() && st.ModTime().Before(mtimeFloor)) {
+			return false, true
+		}
+		return true, true
+	}
 
 	for _, s := range qualifying {
 		if len(unreferenced) == 0 {
@@ -1052,20 +1014,11 @@ func filterReferencedUploads(sessions []session.Session, unreferenced map[string
 		}
 		seenFiles[filePath] = struct{}{}
 
-		st, err := os.Stat(filePath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
+		scan, ok := shouldScanPath(filePath, true)
+		if !ok {
 			return false
 		}
-		if !st.Mode().IsRegular() {
-			continue
-		}
-		if !oldestUpload.IsZero() && st.ModTime().Before(mtimeFloor) {
-			continue
-		}
-		if !scanFileForUploadNames(filePath, unreferenced, buf, maxNeedle, deadline) {
+		if scan && !scanFileForUploadNames(filePath, unreferenced, buf, maxNeedle, deadline) {
 			return false
 		}
 	}
@@ -1077,21 +1030,18 @@ func filterReferencedUploads(sessions []session.Session, unreferenced map[string
 		if time.Now().After(deadline) {
 			return false
 		}
-		st, err := os.Stat(dbPath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
+		scan, ok := shouldScanPath(dbPath, false)
+		if !ok {
 			return false
 		}
-		if !oldestUpload.IsZero() && st.ModTime().Before(mtimeFloor) {
+		if !scan {
 			continue
 		}
 		reader, err := session.NewOpenCodeReader(dbPath)
 		if err != nil {
 			return false
 		}
-		ok := true
+		ok = true
 		for _, s := range dbSessions {
 			if len(unreferenced) == 0 {
 				break
@@ -1106,11 +1056,7 @@ func filterReferencedUploads(sessions []session.Session, unreferenced map[string
 				break
 			}
 			for _, turn := range turns {
-				for name := range unreferenced {
-					if strings.Contains(turn.Text, name) {
-						delete(unreferenced, name)
-					}
-				}
+				deleteContained(turn.Text)
 				if len(unreferenced) == 0 {
 					break
 				}

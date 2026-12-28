@@ -1,7 +1,7 @@
 package app
 
 import (
-	"cmp"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,13 +10,15 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
-	"github.com/google/uuid"
+	"golang.org/x/term"
 )
 
 type nativeCommand = harness.CommandPlan
@@ -69,10 +71,27 @@ func execSession(h config.Harness, s session.Session, override *string) error {
 	if err != nil {
 		return err
 	}
+	return execInteractive(h, s.ID, plan)
+}
+
+// execInteractive replaces the calling process with the terminal viewer.
+// Only the supervisor may claim the Session. A viewer is never a live owner.
+func execInteractive(h config.Harness, id string, plan nativeCommand) error {
+	// Redirection is not a request for a one-shot. Classify the command
+	// before checking whether this terminal can host its viewer.
+	plan, err := harness.ManagedPlan(h, id, plan)
+	if err != nil {
+		return err
+	}
+	if plan.Managed() {
+		return execNativeFn(plan.SessionID, plan)
+	}
 	prepareOpenCode(h, &plan)
 	prepareCodexIdentity(h, &plan)
-	preparePiRoute(h, s.ID, s.File, &plan)
-	return execNativeFn(s.ID, plan)
+	if h.Format == "pi" && len(plan.Argv) >= 3 {
+		preparePiRoute(h, id, plan.Argv[2], &plan)
+	}
+	return execNativeFn(id, plan)
 }
 
 func configuredNativeArgv(argv []string, setting string) ([]string, error) {
@@ -98,10 +117,19 @@ func remoteInteractiveCommandWithFields(h config.Host, fields []string, args ...
 	if len(fields) == 0 {
 		return "", fmt.Errorf("empty transport for host %q", h.Name)
 	}
-	if strings.TrimSuffix(strings.ToLower(filepath.Base(fields[0])), ".exe") == "ssh" && !h.RawArgv {
+	words := h.AXWords(args...)
+	if h.IsSSHTransport(fields) {
 		warnMissingShell(h)
+		if len(args) > 0 {
+			switch args[0] {
+			case "attach":
+				words = h.PrefixSSHPeerPolicy(words)
+			case "new":
+				words[0] = caller.SSH(caller.CLI(context.Background()), words[0], h.Shell)
+			}
+		}
 	}
-	return nativeShellCommand(append(slices.Clone(fields), h.AXWords(args...)...)), nil
+	return nativeShellCommand(append(slices.Clone(fields), words...)), nil
 }
 
 func remoteInteractiveCommandResolved(h config.Host, args ...string) (string, error) {
@@ -150,20 +178,8 @@ func execNative(id string, command nativeCommand) error {
 	if len(command.Argv) == 0 || command.Argv[0] == "" {
 		return fmt.Errorf("empty harness command")
 	}
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	omp := id != "" && len(command.Argv) >= 3 && command.Argv[0] == "omp" && (command.Argv[1] == "--session-id" || command.Argv[1] == "--resume")
-	trackOMP := omp && runtime.GOOS != "windows" && harness.OMPInteractive(command.Argv[3:])
-	if trackOMP {
-		if err := prepareOMPRoute(&command); err != nil {
-			return err
-		}
-	}
-	command.Argv, err = configuredNativeArgv(command.Argv, cfg.Shell)
-	if err != nil {
-		return err
+	if command.Managed() && (!term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd()))) {
+		return fmt.Errorf("interactive Sessions require terminal input and output; use ax new --detach --dir DIR HARNESS or ax attach --detach ID")
 	}
 	if command.Dir != "" {
 		old, oldErr := os.Getwd()
@@ -173,6 +189,24 @@ func execNative(id string, command nativeCommand) error {
 		if oldErr == nil {
 			defer os.Chdir(old)
 		}
+	}
+	if command.Managed() {
+		return execReplaceFn(command.Argv[0], command.Argv, nativeEnvironment(id, command))
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	omp := id != "" && len(command.Argv) >= 3 && filepath.Base(command.Argv[0]) == "omp" && (command.Argv[1] == "--session-id" || command.Argv[1] == "--resume")
+	trackOMP := omp && runtime.GOOS != "windows" && harness.OMPInteractive(command.Argv[3:])
+	if trackOMP {
+		if err := prepareOMPRoute(&command); err != nil {
+			return err
+		}
+	}
+	command.Argv, err = configuredNativeArgv(command.Argv, cfg.Shell)
+	if err != nil {
+		return err
 	}
 	path, err := exec.LookPath(command.Argv[0])
 	if err != nil {
@@ -192,7 +226,7 @@ func execNative(id string, command nativeCommand) error {
 		if err := live.CheckIdle(id); err != nil {
 			return err
 		}
-		if mux.DetectedName() == "tern" || os.Getenv("HC_TERMINAL_ID") != "" || os.Getenv("TMUX") != "" && os.Getenv("ZELLIJ") == "" {
+		if host := mux.DetectedName(); host == "tern" || host == "rex" || os.Getenv("HC_TERMINAL_ID") != "" || os.Getenv("TMUX") != "" && os.Getenv("ZELLIJ") == "" {
 			pid := 0
 			if runtime.GOOS != "windows" {
 				pid = os.Getpid()
@@ -219,7 +253,11 @@ func nativeEnvironment(id string, command nativeCommand) []string {
 	if id != "" {
 		env = append(env, "AX_SESSION_ID="+id)
 	}
-	return shell.MergeEnv(env, command.Env)
+	env = shell.MergeEnv(env, command.Env)
+	if !command.Managed() {
+		env = slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "OSC7577_TOKEN=") })
+	}
+	return env
 }
 
 func transcriptCommand(h config.Harness, transcript, command string) string {
@@ -252,35 +290,15 @@ func attachArgs(id string, override *string, prefix ...string) []string {
 	return argv
 }
 
-// A mux hotkey can inherit versioned mise directories long after an upgrade
-// removed them. Keep the original lookup order and use stable shims only as
-// a fallback, without sourcing an interactive shell or changing the server.
-func muxLaunchPath(path string) string {
-	if runtime.GOOS == "windows" {
-		return path
-	}
-	data := cmp.Or(os.Getenv("XDG_DATA_HOME"), filepath.Join(os.Getenv("HOME"), ".local", "share"))
-	mise := cmp.Or(os.Getenv("MISE_DATA_DIR"), filepath.Join(data, "mise"))
-	shims := filepath.Join(mise, "shims")
-	dirs := filepath.SplitList(path)
-	if !filepath.IsAbs(shims) || strings.ContainsRune(shims, os.PathListSeparator) || slices.Contains(dirs, shims) {
-		return path
-	}
-	installs := filepath.Join(mise, "installs") + "/"
-	for _, dir := range dirs {
-		if strings.HasPrefix(dir, installs) && !config.DirExists(dir) && config.DirExists(shims) {
-			return path + ":" + shims
-		}
-	}
-	return path
-}
-
 func nativeWindowCommand(argv []string, id string, extraOps ...shell.Op) (string, error) {
 	path, err := filepath.Abs(config.Path())
 	if err != nil {
 		return "", err
 	}
 	ops := []shell.Op{shell.SetLiteral("AX_CONFIG", path), shell.Unset("AX_SESSION_ID")}
+	if len(argv) > 1 && (argv[1] == "__ax_run" || argv[1] == "attach") {
+		ops = append(ops, shell.SetLiteral(caller.Env, caller.LaunchEnv(caller.CLI(context.Background()))))
+	}
 	if id != "" {
 		ops[1] = shell.SetLiteral("AX_SESSION_ID", id)
 	}
@@ -288,11 +306,16 @@ func nativeWindowCommand(argv []string, id string, extraOps ...shell.Op) (string
 	for _, key := range keys {
 		if value, ok := os.LookupEnv(key); ok {
 			if key == "PATH" {
-				value = muxLaunchPath(value)
+				value = harness.MuxLaunchPath(value)
 			}
 			ops = append(ops, shell.SetLiteral(key, value))
 		} else {
 			ops = append(ops, shell.Unset(key))
+		}
+	}
+	for _, key := range []string{"AX_TERN_NATIVE_CHAT", "TERN_TSP"} {
+		if value, ok := os.LookupEnv(key); ok {
+			ops = append(ops, shell.SetLiteral(key, value))
 		}
 	}
 	ops = append(ops, extraOps...)
@@ -311,18 +334,11 @@ func (a App) LaunchNative(name string, args []string) {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
-	id := ""
-	if strings.Contains(h.Launch+strings.Join(h.LaunchArgv, " "), "{newid}") {
-		id = uuid.NewString()
-	}
-	plan, err := harness.PlanLaunch(cfg, h, harness.LaunchPlanOptions{
-		Dir: dir, NewID: id, Args: args, LegacyCmd: legacyLaunchCmd,
-	})
+	plan, err := service.PlanInteractiveLaunch(cfg, h, harness.LaunchPlanOptions{
+		Dir: dir, Args: args, LegacyCmd: legacyLaunchCmd,
+	}, false)
 	exitOnError(err, 1, "ax:")
-	prepareOpenCode(h, &plan)
-	prepareCodexIdentity(h, &plan)
-	preparePiRoute(h, id, "", &plan)
-	if err := execNativeFn(id, plan); err != nil {
+	if err := execInteractive(h, plan.SessionID, plan); err != nil {
 		exitf(1, "ax: %v", err)
 	}
 }

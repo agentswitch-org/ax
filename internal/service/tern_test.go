@@ -40,7 +40,7 @@ func TestTernSessionScreenAndTerminal(t *testing.T) {
 	key := snap.Sessions[0].Key
 	rep, err := svc.BuildLocalReport(ctx)
 	if err != nil || len(rep.Locations) != 1 || !slices.Equal(rep.Locations[0].Agents, []string{key}) {
-		t.Fatalf("native pane lost its Target on relay: %+v, %v", rep.Locations, err)
+		t.Fatalf("native pane lost its Location on relay: %+v, %v", rep.Locations, err)
 	}
 	_, _, peerLocs := unpackPeerReport("mac", rep)
 	if len(peerLocs) != 1 || peerLocs[0].Mux != "tern" || !slices.Equal(peerLocs[0].Agents, []string{"mac/" + key}) {
@@ -177,6 +177,22 @@ func TestTernHeadlessServiceActions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The tab appeared after the picker accepted a closed destination.
+	// A shell must carry CreateOnly all the way to Tern's locked snapshot.
+	for _, command := range []string{"", "fixture"} {
+		before, err := os.ReadFile(filepath.Join(root, "log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = LaunchInteractiveWindow(cfg, m, parent, "new", "", mux.AgentPlacement{Command: command, CreateOnly: true})
+		if err == nil || !strings.Contains(err.Error(), "Location changed") {
+			t.Fatalf("duplicate Tern tab for command %q: %v", command, err)
+		}
+		after, err := os.ReadFile(filepath.Join(root, "log"))
+		if err != nil || !slices.Equal(before, after) {
+			t.Fatalf("collision mutated Tern: %s, %v", after, err)
+		}
+	}
 	if err := m.Open(root, "new", "run", "", "tern::ax:work", true); err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +216,7 @@ func TestTernHeadlessServiceActions(t *testing.T) {
 		t.Fatalf("history: %+v, %v", turns, err)
 	}
 	for _, inst := range []string{"other::" + loc.Instance, "tmux::1:2", "", strings.TrimPrefix(loc.Instance, "tern::")} {
-		_, err := svc.LocalTernLocation(ctx, peerlink.TernLocationReq{Verb: "close", Location: peerlink.TargetLocation{Instance: inst, SessionID: "1"}})
+		_, err := svc.LocalRelayLocation(ctx, peerlink.MethodTernLocation, peerlink.LocationReq{Verb: "close", Location: peerlink.TargetLocation{Instance: inst, SessionID: "1"}})
 		if !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("accepted non-local address %q: %v", inst, err)
 		}

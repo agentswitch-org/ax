@@ -1,5 +1,5 @@
 // Backup Explorer modal for `ax serve` Web Companion (strict offline ES module).
-import { $, S, api, esc, flash } from "./state.js";
+import { $, S, ax, esc, flash } from "./state.js";
 import { showModal } from "./modals.js";
 
 export function filterBackupSessions(items, query, harness) {
@@ -67,7 +67,7 @@ export async function openBackupModal() {
   };
   renderBackupModal();
   try {
-    const data = await api("/api/v1/backups/locations", { timeoutMs: 8000 });
+    const data = await ax.backupLocations();
     if (S.modal !== m) return;
     m.locations = Array.isArray(data?.locations) ? data.locations : [];
     m.harnesses = Array.isArray(data?.harnesses) ? data.harnesses : [];
@@ -95,144 +95,90 @@ function resetRestore(m) {
   m.harnessFilter = "";
 }
 
-async function loadBackupLocation(m) {
-  const from = m.from;
-  if (!from) {
-    m.error = "Configure a [[backup]] location on this AX host first.";
-    renderBackupModal();
-    return;
-  }
+async function withBackupBusy(m, fallbackErr, work, status = null) {
   m.busy = true;
   m.error = "";
-  resetRestore(m);
-  m.backups = [];
-  m.merged = [];
+  if (status !== null) m.status = status;
   renderBackupModal();
   try {
-    const isMerged = m.view === "merged";
-    const qs = new URLSearchParams({ from, merged: isMerged ? "1" : "0" });
-    const data = await api(`/api/v1/backups?${qs}`, { timeoutMs: 20000 });
-    if (S.modal !== m) return;
-    if (isMerged) {
-      m.merged = Array.isArray(data?.sessions) ? data.sessions : [];
-    } else {
-      m.backups = Array.isArray(data?.backups) ? data.backups : [];
-    }
+    await work();
   } catch (err) {
     if (S.modal !== m) return;
-    m.error = err.message || "Failed to list backups";
+    m.error = err.message || fallbackErr;
   } finally {
     if (S.modal === m) {
       m.busy = false;
       renderBackupModal();
     }
   }
+}
+
+async function loadBackupLocation(m) {
+  const from = m.from;
+  if (!from) {
+    m.error = "Configure a [[backup]] location on this AgentSwitch host first.";
+    renderBackupModal();
+    return;
+  }
+  resetRestore(m);
+  m.backups = [];
+  m.merged = [];
+  await withBackupBusy(m, "Failed to list backups", async () => {
+    const isMerged = m.view === "merged";
+    const data = await ax.backups(from, isMerged);
+    if (S.modal !== m) return;
+    if (isMerged) m.merged = Array.isArray(data?.sessions) ? data.sessions : [];
+    else m.backups = Array.isArray(data?.backups) ? data.backups : [];
+  });
 }
 
 async function openArchiveInModal(m, archiveName) {
   const from = m.from;
-  m.busy = true;
-  m.error = "";
   resetRestore(m);
   m.activeArchive = archiveName;
-  renderBackupModal();
-  try {
-    const qs = new URLSearchParams({ from, archive: archiveName });
-    const data = await api(`/api/v1/backups/inspect?${qs}`, { timeoutMs: 20000 });
+  await withBackupBusy(m, "Failed to inspect archive", async () => {
+    const data = await ax.inspectBackup(from, archiveName);
     if (S.modal !== m) return;
     m.manifest = data?.manifest || null;
     m.view = "archive";
-  } catch (err) {
-    if (S.modal !== m) return;
-    m.error = err.message || "Failed to inspect archive";
-  } finally {
-    if (S.modal === m) {
-      m.busy = false;
-      renderBackupModal();
-    }
-  }
+  });
 }
 
 async function openPreviewInModal(m, archiveName, sessionID) {
   const from = m.from;
-  m.busy = true;
-  m.error = "";
   m.prevView = m.view;
-  renderBackupModal();
-  try {
-    const qs = new URLSearchParams({ from, archive: archiveName, session: sessionID });
-    const data = await api(`/api/v1/backups/inspect?${qs}`, { timeoutMs: 20000 });
+  await withBackupBusy(m, "Failed to load session preview", async () => {
+    const data = await ax.inspectBackup(from, archiveName, sessionID);
     if (S.modal !== m) return;
     m.previewRec = data?.session || null;
     m.previewHasNative = !!data?.has_native;
     m.view = "preview";
-  } catch (err) {
-    if (S.modal !== m) return;
-    m.error = err.message || "Failed to load session preview";
-  } finally {
-    if (S.modal === m) {
-      m.busy = false;
-      renderBackupModal();
-    }
-  }
+  });
 }
 
 async function runBackupCreate(m, changedOnly) {
   const target = m.from;
   if (!target) { m.error = "Specify a backup location first."; renderBackupModal(); return; }
-  m.busy = true;
-  m.error = "";
-  m.status = "Creating backup…";
-  renderBackupModal();
-  try {
-    const res = await api("/api/v1/backups/create", {
-      method: "POST",
-      body: JSON.stringify({ target, changed_only: !!changedOnly }),
-      timeoutMs: 60000,
-    });
+  await withBackupBusy(m, "Backup creation failed", async () => {
+    const res = await ax.createBackup({ target, changed_only: !!changedOnly });
     if (S.modal !== m) return;
     await loadBackupLocation(m);
     if (S.modal !== m) return;
     m.status = `${res.partial ? "Partial backup" : "Created"} ${res.filename} (${res.session_count} sessions, ${fmtSize(res.bytes)})`;
     m.error = [m.error, ...(res.warnings || [])].filter(Boolean).join("; ");
     if (!m.error && !res.partial) flash(m.status);
-    renderBackupModal();
-  } catch (err) {
-    if (S.modal !== m) return;
-    m.error = err.message || "Backup creation failed";
-    m.busy = false;
-    renderBackupModal();
-  }
+  }, "Creating backup…");
 }
 
 async function runBackupVerify(m, archiveName) {
   const from = m.from;
-  m.busy = true;
-  m.error = "";
-  m.status = `Verifying ${archiveName}…`;
-  renderBackupModal();
-  try {
-    const res = await api("/api/v1/backups/verify", {
-      method: "POST",
-      body: JSON.stringify({ from, archive: archiveName }),
-      timeoutMs: 30000,
-    });
+  await withBackupBusy(m, "Verify failed", async () => {
+    const res = await ax.verifyBackup({ from, archive: archiveName });
     if (S.modal !== m) return;
     const v = res?.verify || {};
-    if (v.ok) {
-      m.status = `Verify OK: ${archiveName} (${v.verified}/${v.session_count} sessions verified)`;
-    } else {
-      m.error = `Verify FAILED: ${(v.errors || []).join("; ")}`;
-    }
-  } catch (err) {
-    if (S.modal !== m) return;
-    m.error = err.message || "Verify failed";
-  } finally {
-    if (S.modal === m) {
-      m.busy = false;
-      renderBackupModal();
-    }
-  }
+    if (v.ok) m.status = `Verify OK: ${archiveName} (${v.verified}/${v.session_count} sessions verified)`;
+    else m.error = `Verify FAILED: ${(v.errors || []).join("; ")}`;
+  }, `Verifying ${archiveName}…`);
 }
 
 function restoreDetails(res) {
@@ -242,50 +188,41 @@ function restoreDetails(res) {
   });
 }
 
+async function executeBackupRestore(m, requests, { dryRun, status }) {
+  const from = m.from;
+  await withBackupBusy(m, "Restore failed", async () => {
+    const totals = { restored: 0, forked: 0, overwritten: 0, skipped: 0, errors: 0 };
+    const details = [];
+    for (const req of requests) {
+      const res = await ax.restoreBackup({ from, ...req, dry_run: !!dryRun });
+      for (const k of Object.keys(totals)) totals[k] += res[k] || 0;
+      details.push(...restoreDetails(res));
+    }
+    if (S.modal !== m) return;
+    const tag = dryRun ? "Dry-run" : "Restore";
+    m.status = `${tag}: restored=${totals.restored} forked=${totals.forked} overwritten=${totals.overwritten} skipped=${totals.skipped} errors=${totals.errors}`;
+    m.error = details.join("; ");
+    if (!dryRun && !m.error && totals.errors === 0) flash(m.status);
+  }, status);
+}
+
 async function runBackupRestore(m, { archive, all, sessions, dryRun }) {
   if (m.busy || S.modal !== m) return;
-  const from = m.from;
   const scoped = m.view === "archive" && m.activeArchive === archive;
   const harness = scoped ? m.toHarness : "";
   const conflict = scoped ? m.conflict : "skip";
-  if (all && !window.confirm(`Restore all Sessions in ${archive} from ${from}?\nDestination: ${harness || "original harness"}, original directories on this AX host.\nConflicts: ${conflict}.`)) return;
-  m.busy = true;
-  m.error = "";
-  m.status = dryRun ? "Computing restore dry-run…" : "Restoring sessions…";
-  renderBackupModal();
-  try {
-    const res = await api("/api/v1/backups/restore", {
-      method: "POST",
-      body: JSON.stringify({
-        from,
-        archive,
-        all: !!all,
-        sessions: sessions || [],
-        to_harness: harness,
-        on_conflict: conflict,
-        dry_run: !!dryRun,
-      }),
-      timeoutMs: 60000,
-    });
-    if (S.modal !== m) return;
-    const tag = dryRun ? "Dry-run" : "Restore";
-    m.status = `${tag}: restored=${res.restored} forked=${res.forked} overwritten=${res.overwritten} skipped=${res.skipped} errors=${res.errors}`;
-    m.error = restoreDetails(res).join("; ");
-    if (!dryRun && !m.error && res.errors === 0) flash(m.status);
-  } catch (err) {
-    if (S.modal !== m) return;
-    m.error = err.message || "Restore failed";
-  } finally {
-    if (S.modal === m) {
-      m.busy = false;
-      renderBackupModal();
-    }
-  }
+  if (all && !window.confirm(`Restore all Sessions in ${archive} from ${m.from}?\nDestination: ${harness || "original harness"}, original directories on this AgentSwitch host.\nConflicts: ${conflict}.`)) return;
+  await executeBackupRestore(m, [{
+    archive,
+    all: !!all,
+    sessions: sessions || [],
+    to_harness: harness,
+    on_conflict: conflict,
+  }], { dryRun, status: dryRun ? "Computing restore dry-run…" : "Restoring sessions…" });
 }
 
 async function runMergedRestore(m, dryRun) {
   if (m.busy || S.modal !== m) return;
-  const details = [];
   const byArch = new Map();
   for (const row of m.merged) {
     const key = `${row.backup_name}/${row.summary.session_id}`;
@@ -299,63 +236,58 @@ async function runMergedRestore(m, dryRun) {
     renderBackupModal();
     return;
   }
-  m.busy = true;
-  m.error = "";
-  m.status = dryRun ? "Computing dry-run…" : "Restoring selected sessions…";
-  renderBackupModal();
-  let restored = 0, forked = 0, overwritten = 0, skipped = 0, errors = 0;
-  try {
-    const from = m.from;
-    for (const [arch, ids] of byArch.entries()) {
-      const res = await api("/api/v1/backups/restore", {
-        method: "POST",
-        body: JSON.stringify({
-          from,
-          archive: arch,
-          sessions: ids,
-          to_harness: (m.toHarness || "").trim(),
-          on_conflict: m.conflict || "skip",
-          dry_run: !!dryRun,
-        }),
-        timeoutMs: 60000,
-      });
-      restored += res.restored || 0;
-      forked += res.forked || 0;
-      overwritten += res.overwritten || 0;
-      skipped += res.skipped || 0;
-      errors += res.errors || 0;
-      details.push(...restoreDetails(res));
-    }
-    if (S.modal !== m) return;
-    const tag = dryRun ? "Dry-run" : "Restore";
-    m.status = `${tag}: restored=${restored} forked=${forked} overwritten=${overwritten} skipped=${skipped} errors=${errors}`;
-    m.error = details.join("; ");
-    if (!dryRun && !m.error && errors === 0) flash(m.status);
-  } catch (err) {
-    if (S.modal !== m) return;
-    m.error = err.message || "Restore failed";
-  } finally {
-    if (S.modal === m) {
-      m.busy = false;
-      renderBackupModal();
-    }
-  }
+  const requests = [...byArch.entries()].map(([archive, sessions]) => ({
+    archive,
+    sessions,
+    to_harness: (m.toHarness || "").trim(),
+    on_conflict: m.conflict || "skip",
+  }));
+  await executeBackupRestore(m, requests, {
+    dryRun,
+    status: dryRun ? "Computing dry-run…" : "Restoring selected sessions…",
+  });
+}
+
+function selectOptions(values, selected, emptyLabel = "") {
+  const lead = emptyLabel ? `<option value="">${esc(emptyLabel)}</option>` : "";
+  return lead + values.map((v) => `<option value="${esc(v)}"${v === selected ? " selected" : ""}>${esc(v)}</option>`).join("");
+}
+
+function renderBackupSessionList(m, { items, subbar = "", placeholder, emptyText, harnessFilterOptions, harnessOptions, rowSpec }) {
+  const filtered = filterBackupSessions(items, m.query, m.harnessFilter);
+  const rows = filtered.map((item) => {
+    const { key, title, ariaLabel, sub, previewAttr } = rowSpec(item);
+    const checked = m.selected.has(key) ? " checked" : "";
+    return `<div class="bak-row">
+      <label class="bak-check"><input type="checkbox" aria-label="${esc(ariaLabel)}" data-bak-sel="${esc(key)}"${checked}></label>
+      <div class="bak-row-main">
+        <div class="bak-row-title">${esc(title)}</div>
+        <div class="bak-row-sub mono c-dim">${sub}</div>
+      </div>
+      <button type="button" class="term-btn sm" ${previewAttr}="${esc(key)}">Preview</button>
+    </div>`;
+  }).join("");
+  return `
+    ${typeof subbar === "function" ? subbar(filtered.length) : subbar}
+    <div class="bak-filters">
+      <input id="bak-query" type="text" placeholder="${esc(placeholder)}" value="${esc(m.query)}">
+      <select id="bak-harness-filter" aria-label="Filter by harness">${harnessFilterOptions}</select>
+      <button type="button" class="term-btn sm" id="bak-sel-all">All</button>
+      <button type="button" class="term-btn sm" id="bak-sel-none">None</button>
+    </div>
+    <div class="bak-list">${rows || `<div class="c-dim">${esc(emptyText)}</div>`}</div>
+    ${restoreControlsHTML(m, harnessOptions, m.selected.size)}
+  `;
 }
 
 export function renderBackupModal() {
   const m = S.modal;
   if (!m || m.type !== "backups") return;
 
-  const locOptions = m.locations.map((l) => {
-    const name = l.Name || l.name || "";
-    return `<option value="${esc(name)}"${name === m.from ? " selected" : ""}>${esc(name)}</option>`;
-  }).join("");
-
-  const harnessOptions = `<option value="">Original harness</option>` +
-    m.harnesses.map((h) => `<option value="${esc(h)}"${h === m.toHarness ? " selected" : ""}>${esc(h)}</option>`).join("");
-
-  const harnessFilterOptions = `<option value="">All harnesses</option>` +
-    m.harnesses.map((h) => `<option value="${esc(h)}"${h === m.harnessFilter ? " selected" : ""}>${esc(h)}</option>`).join("");
+  const locNames = m.locations.map((l) => l.Name || l.name || "");
+  const locOptions = selectOptions(locNames, m.from);
+  const harnessOptions = selectOptions(m.harnesses, m.toHarness, "Original harness");
+  const harnessFilterOptions = selectOptions(m.harnesses, m.harnessFilter, "All harnesses");
 
   let bodyHTML = "";
   if (m.view === "preview" && m.previewRec) {
@@ -378,61 +310,49 @@ export function renderBackupModal() {
       <div class="bak-preview-list">${msgs || '<div class="c-dim">No canonical messages in this session.</div>'}</div>
     `;
   } else if (m.view === "archive" && m.manifest) {
-    const filtered = filterBackupSessions(m.manifest.sessions, m.query, m.harnessFilter);
-    const rows = filtered.map((s) => {
-      const checked = m.selected.has(s.session_id) ? " checked" : "";
-      const title = s.name || s.title || s.session_id;
-      return `<div class="bak-row">
-        <label class="bak-check"><input type="checkbox" aria-label="Select ${esc(title)}" data-bak-sel="${esc(s.session_id)}"${checked}></label>
-        <div class="bak-row-main">
-          <div class="bak-row-title">${esc(title)}</div>
-          <div class="bak-row-sub mono c-dim">${esc(s.harness)} · ${s.message_count} msgs · ${s.has_native ? "native" : "canon"} · ${esc(s.dir || "")}</div>
-        </div>
-        <button type="button" class="term-btn sm" data-bak-preview="${esc(s.session_id)}">Preview</button>
-      </div>`;
-    }).join("");
-    bodyHTML = `
-      <div class="bak-subbar">
-        <button type="button" class="term-btn sm" id="bak-back">← Backups</button>
-        <span class="mono">${esc(m.activeArchive)} · ${esc(m.manifest.hostname || "")} · ${filtered.length}/${m.manifest.sessions.length} sessions</span>
-        ${m.manifest.omissions?.length ? `<div class="bak-banner is-err">Partial backup: ${esc(m.manifest.omissions.join("; "))}</div>` : ""}
-        ${!S.readOnly ? `<button type="button" class="term-btn sm" id="bak-restore-all">Restore Full</button>` : ""}
-      </div>
-      <div class="bak-filters">
-        <input id="bak-query" type="text" placeholder="Filter sessions (title, dir, label, id)…" value="${esc(m.query)}">
-        <select id="bak-harness-filter" aria-label="Filter by harness">${harnessFilterOptions}</select>
-        <button type="button" class="term-btn sm" id="bak-sel-all">All</button>
-        <button type="button" class="term-btn sm" id="bak-sel-none">None</button>
-      </div>
-      <div class="bak-list">${rows || '<div class="c-dim">No matching sessions.</div>'}</div>
-      ${restoreControlsHTML(m, harnessOptions, m.selected.size)}
-    `;
+    bodyHTML = renderBackupSessionList(m, {
+      items: m.manifest.sessions,
+      placeholder: "Filter sessions (title, dir, label, id)…",
+      emptyText: "No matching sessions.",
+      harnessFilterOptions,
+      harnessOptions,
+      subbar: (shown) => `
+        <div class="bak-subbar">
+          <button type="button" class="term-btn sm" id="bak-back">← Backups</button>
+          <span class="mono">${esc(m.activeArchive)} · ${esc(m.manifest.hostname || "")} · ${shown}/${m.manifest.sessions.length} sessions</span>
+          ${m.manifest.omissions?.length ? `<div class="bak-banner is-err">Partial backup: ${esc(m.manifest.omissions.join("; "))}</div>` : ""}
+          ${!S.readOnly ? `<button type="button" class="term-btn sm" id="bak-restore-all">Restore Full</button>` : ""}
+        </div>`,
+      rowSpec: (s) => {
+        const title = s.name || s.title || s.session_id;
+        return {
+          key: s.session_id,
+          title,
+          ariaLabel: `Select ${title}`,
+          sub: `${esc(s.harness)} · ${s.message_count} msgs · ${s.has_native ? "native" : "canon"} · ${esc(s.dir || "")}`,
+          previewAttr: "data-bak-preview",
+        };
+      },
+    });
   } else if (m.view === "merged") {
-    const filtered = filterBackupSessions(m.merged, m.query, m.harnessFilter);
-    const rows = filtered.map((r) => {
-      const s = r.summary || {};
-      const key = `${r.backup_name}/${s.session_id}`;
-      const checked = m.selected.has(key) ? " checked" : "";
-      const title = s.name || s.title || s.session_id;
-      return `<div class="bak-row">
-        <label class="bak-check"><input type="checkbox" aria-label="Select ${esc(title)} from ${esc(r.backup_name)}" data-bak-sel="${esc(key)}"${checked}></label>
-        <div class="bak-row-main">
-          <div class="bak-row-title">${esc(title)}</div>
-          <div class="bak-row-sub mono c-dim">${esc(r.hostname || "")} · ${esc(s.harness)} · ${fmtDate(r.backup_time)} · ${esc(s.dir || "")}</div>
-        </div>
-        <button type="button" class="term-btn sm" data-bak-mpreview="${esc(key)}">Preview</button>
-      </div>`;
-    }).join("");
-    bodyHTML = `
-      <div class="bak-filters">
-        <input id="bak-query" type="text" placeholder="Filter across all backups…" value="${esc(m.query)}">
-        <select id="bak-harness-filter" aria-label="Filter by harness">${harnessFilterOptions}</select>
-        <button type="button" class="term-btn sm" id="bak-sel-all">All</button>
-        <button type="button" class="term-btn sm" id="bak-sel-none">None</button>
-      </div>
-      <div class="bak-list">${rows || '<div class="c-dim">No backed-up sessions discovered.</div>'}</div>
-      ${restoreControlsHTML(m, harnessOptions, m.selected.size)}
-    `;
+    bodyHTML = renderBackupSessionList(m, {
+      items: m.merged,
+      placeholder: "Filter across all backups…",
+      emptyText: "No backed-up sessions discovered.",
+      harnessFilterOptions,
+      harnessOptions,
+      rowSpec: (r) => {
+        const s = r.summary || {};
+        const title = s.name || s.title || s.session_id;
+        return {
+          key: `${r.backup_name}/${s.session_id}`,
+          title,
+          ariaLabel: `Select ${title} from ${r.backup_name}`,
+          sub: `${esc(r.hostname || "")} · ${esc(s.harness)} · ${fmtDate(r.backup_time)} · ${esc(s.dir || "")}`,
+          previewAttr: "data-bak-mpreview",
+        };
+      },
+    });
   } else {
     const rows = (m.backups || []).map((b) => {
       const mf = b.manifest;
@@ -479,76 +399,79 @@ export function renderBackupModal() {
       ${bodyHTML}
     </fieldset>
   `;
-  const sub = m.from || "Configure [[backup]] on this AX host";
+  const sub = m.from || "Configure [[backup]] on this AgentSwitch host";
   const foot = '<span><kbd class="kbd">esc</kbd> close</span><span class="c-dim">Configured locations</span>';
   showModal("Session Backups", sub, modalBody, foot, 840, "", { hideVersion: true });
 
   const bd = $("modal-backdrop");
   if (m.busy) return;
-  $("bak-loc-select")?.addEventListener("change", (e) => {
-    m.from = e.target.value;
-    loadBackupLocation(m);
-  });
-  $("bak-load-btn")?.addEventListener("click", () => loadBackupLocation(m));
-  $("bak-tab-files")?.addEventListener("click", () => { m.view = "files"; loadBackupLocation(m); });
-  $("bak-tab-merged")?.addEventListener("click", () => { m.view = "merged"; loadBackupLocation(m); });
-  $("bak-create-btn")?.addEventListener("click", () => runBackupCreate(m, false));
-  $("bak-changed-btn")?.addEventListener("click", () => runBackupCreate(m, true));
-  $("bak-back")?.addEventListener("click", () => {
-    if (m.view === "preview") {
-      m.view = m.prevView || "archive";
-    } else {
-      resetRestore(m);
-      m.activeArchive = null;
-      m.manifest = null;
-      m.view = "files";
-    }
-    m.error = "";
-    renderBackupModal();
-  });
-  $("bak-query")?.addEventListener("input", (e) => {
-    m.query = e.target.value;
-    const pos = e.target.selectionStart;
-    renderBackupModal();
-    const inp = $("bak-query");
-    if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
-  });
-  $("bak-harness-filter")?.addEventListener("change", (e) => { m.harnessFilter = e.target.value; renderBackupModal(); });
-  $("bak-sel-all")?.addEventListener("click", () => {
-    const items = m.view === "merged" ? filterBackupSessions(m.merged, m.query, m.harnessFilter) : filterBackupSessions(m.manifest?.sessions || [], m.query, m.harnessFilter);
-    for (const it of items) {
-      m.selected.add(m.view === "merged" ? `${it.backup_name}/${it.summary.session_id}` : it.session_id);
-    }
-    renderBackupModal();
-  });
-  $("bak-sel-none")?.addEventListener("click", () => { m.selected.clear(); renderBackupModal(); });
-  $("bak-conflict")?.addEventListener("change", (e) => { m.conflict = e.target.value; });
-  $("bak-to-harness")?.addEventListener("change", (e) => { m.toHarness = e.target.value; });
-  $("bak-restore-all")?.addEventListener("click", () => runBackupRestore(m, { archive: m.activeArchive, all: true, dryRun: false }));
-  $("bak-restore-sel")?.addEventListener("click", () => {
-    if (m.view === "merged") runMergedRestore(m, false);
-    else runBackupRestore(m, { archive: m.activeArchive, sessions: [...m.selected], dryRun: false });
-  });
-  $("bak-restore-dry")?.addEventListener("click", () => {
-    if (m.view === "merged") runMergedRestore(m, true);
-    else runBackupRestore(m, { archive: m.activeArchive, sessions: [...m.selected], dryRun: true });
-  });
+  const restoreSel = (dryRun) => {
+    if (m.view === "merged") runMergedRestore(m, dryRun);
+    else runBackupRestore(m, { archive: m.activeArchive, sessions: [...m.selected], dryRun });
+  };
+  const directHandlers = [
+    ["bak-loc-select", "change", (e) => { m.from = e.target.value; loadBackupLocation(m); }],
+    ["bak-load-btn", "click", () => loadBackupLocation(m)],
+    ["bak-tab-files", "click", () => { m.view = "files"; loadBackupLocation(m); }],
+    ["bak-tab-merged", "click", () => { m.view = "merged"; loadBackupLocation(m); }],
+    ["bak-create-btn", "click", () => runBackupCreate(m, false)],
+    ["bak-changed-btn", "click", () => runBackupCreate(m, true)],
+    ["bak-back", "click", () => {
+      if (m.view === "preview") {
+        m.view = m.prevView || "archive";
+      } else {
+        resetRestore(m);
+        m.activeArchive = null;
+        m.manifest = null;
+        m.view = "files";
+      }
+      m.error = "";
+      renderBackupModal();
+    }],
+    ["bak-query", "input", (e) => {
+      m.query = e.target.value;
+      const pos = e.target.selectionStart;
+      renderBackupModal();
+      const inp = $("bak-query");
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    }],
+    ["bak-harness-filter", "change", (e) => { m.harnessFilter = e.target.value; renderBackupModal(); }],
+    ["bak-sel-all", "click", () => {
+      const items = filterBackupSessions(m.view === "merged" ? m.merged : (m.manifest?.sessions || []), m.query, m.harnessFilter);
+      for (const it of items) {
+        m.selected.add(m.view === "merged" ? `${it.backup_name}/${it.summary.session_id}` : it.session_id);
+      }
+      renderBackupModal();
+    }],
+    ["bak-sel-none", "click", () => { m.selected.clear(); renderBackupModal(); }],
+    ["bak-conflict", "change", (e) => { m.conflict = e.target.value; }],
+    ["bak-to-harness", "change", (e) => { m.toHarness = e.target.value; }],
+    ["bak-restore-all", "click", () => runBackupRestore(m, { archive: m.activeArchive, all: true, dryRun: false })],
+    ["bak-restore-sel", "click", () => restoreSel(false)],
+    ["bak-restore-dry", "click", () => restoreSel(true)],
+  ];
+  for (const [id, ev, fn] of directHandlers) $(id)?.addEventListener(ev, fn);
 
-  bd?.querySelectorAll("[data-bak-open]").forEach((btn) => btn.addEventListener("click", () => openArchiveInModal(m, btn.dataset.bakOpen)));
-  bd?.querySelectorAll("[data-bak-verify]").forEach((btn) => btn.addEventListener("click", () => runBackupVerify(m, btn.dataset.bakVerify)));
-  bd?.querySelectorAll("[data-bak-full]").forEach((btn) => btn.addEventListener("click", () => runBackupRestore(m, { archive: btn.dataset.bakFull, all: true, dryRun: false })));
-  bd?.querySelectorAll("[data-bak-preview]").forEach((btn) => btn.addEventListener("click", () => openPreviewInModal(m, m.activeArchive, btn.dataset.bakPreview)));
-  bd?.querySelectorAll("[data-bak-mpreview]").forEach((btn) => btn.addEventListener("click", () => {
-    const raw = btn.dataset.bakMpreview || "";
-    const idx = raw.lastIndexOf("/");
-    if (idx > 0) openPreviewInModal(m, raw.slice(0, idx), raw.slice(idx + 1));
-  }));
-  bd?.querySelectorAll("[data-bak-sel]").forEach((cb) => cb.addEventListener("change", () => {
-    const key = cb.dataset.bakSel;
-    if (cb.checked) m.selected.add(key);
-    else m.selected.delete(key);
-    renderBackupModal();
-  }));
+  const rowHandlers = [
+    ["[data-bak-open]", "click", (el) => openArchiveInModal(m, el.dataset.bakOpen)],
+    ["[data-bak-verify]", "click", (el) => runBackupVerify(m, el.dataset.bakVerify)],
+    ["[data-bak-full]", "click", (el) => runBackupRestore(m, { archive: el.dataset.bakFull, all: true, dryRun: false })],
+    ["[data-bak-preview]", "click", (el) => openPreviewInModal(m, m.activeArchive, el.dataset.bakPreview)],
+    ["[data-bak-mpreview]", "click", (el) => {
+      const raw = el.dataset.bakMpreview || "";
+      const idx = raw.lastIndexOf("/");
+      if (idx > 0) openPreviewInModal(m, raw.slice(0, idx), raw.slice(idx + 1));
+    }],
+    ["[data-bak-sel]", "change", (el) => {
+      const key = el.dataset.bakSel;
+      if (el.checked) m.selected.add(key);
+      else m.selected.delete(key);
+      renderBackupModal();
+    }],
+  ];
+  for (const [sel, ev, fn] of rowHandlers) {
+    bd?.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, () => fn(el)));
+  }
 }
 
 function restoreControlsHTML(m, harnessOptions, selCount) {
@@ -565,7 +488,7 @@ function restoreControlsHTML(m, harnessOptions, selCount) {
       <label class="bak-opt">Harness
         <select id="bak-to-harness">${harnessOptions}</select>
       </label>
-      <span class="c-dim">Original directories on this AX host</span>
+      <span class="c-dim">Original directories on this AgentSwitch host</span>
       <div class="bak-restore-acts">
         <button type="button" class="term-btn sm" id="bak-restore-dry"${selCount === 0 || m.busy ? " disabled" : ""}>Dry Run (${selCount})</button>
         <button type="button" class="term-btn sm primary" id="bak-restore-sel"${selCount === 0 || m.busy ? " disabled" : ""}>Restore Selected (${selCount})</button>

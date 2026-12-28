@@ -76,6 +76,7 @@ type zellijPane struct {
 	Start      string `json:"terminal_command"`
 	Cwd        string `json:"pane_cwd"`
 	Plugin     bool   `json:"is_plugin"`
+	Floating   bool   `json:"is_floating"`
 	Exited     bool   `json:"exited"`
 	Held       bool   `json:"is_held"`
 	Suppressed bool   `json:"is_suppressed"`
@@ -126,25 +127,32 @@ func zellijPanes(session string) ([]zellijPane, error) {
 	return panes, nil
 }
 
-func zellijSessions() ([]string, error) {
-	out, err := zellijOutput("", "list-sessions", "--no-formatting")
-	if err != nil {
-		return nil, err
-	}
+func parseZellijSessions(raw string, strict bool) ([]string, error) {
 	var sessions []string
-	for _, line := range strings.Split(out, "\n") {
+	for _, line := range strings.Split(raw, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		i := strings.LastIndex(line, " [Created ")
 		if i <= 0 {
-			return nil, fmt.Errorf("unrecognized zellij session inventory")
+			if strict {
+				return nil, fmt.Errorf("unrecognized zellij session inventory")
+			}
+			continue
 		}
 		if !strings.Contains(line[i:], "EXITED") {
 			sessions = append(sessions, line[:i])
 		}
 	}
 	return sessions, nil
+}
+
+func zellijSessions() ([]string, error) {
+	out, err := zellijOutput("", "list-sessions", "--no-formatting")
+	if err != nil {
+		return nil, err
+	}
+	return parseZellijSessions(out, true)
 }
 
 var _ EndpointOpener = zellij{}
@@ -163,7 +171,7 @@ func (z zellij) OpenWithEndpoint(dir, title, command, sessionID, target, endpoin
 
 func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
 	if parent.Instance != "" {
-		return fmt.Errorf("location belongs to another multiplexer instance %q", parent.Instance)
+		return fmt.Errorf("location belongs to another Client instance %q", parent.Instance)
 	}
 	if parent.SessionID == "" && parent.Session != "" && a.ExactTitle && parent.WindowID == "" {
 		return z.withOpenLock(a.Agent, func() error {
@@ -182,6 +190,25 @@ func (z zellij) LaunchInParent(parent Location, a AgentPlacement) error {
 	}
 	if parent.SessionID == "" || parent.SessionID != parent.Session || parent.WindowID != "" {
 		return errors.New("invalid Zellij session destination")
+	}
+	if a.CreateOnly {
+		panes, err := zellijPanes(parent.SessionID)
+		if err != nil {
+			return err
+		}
+		for _, pane := range panes {
+			if pane.TabName == a.Title {
+				return errClosedChanged
+			}
+		}
+		if a.Command == "" {
+			loc, err := z.createLocation(parent, a.Title)
+			if err != nil {
+				return err
+			}
+			_, err = z.FocusLocation(loc)
+			return err
+		}
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -210,11 +237,7 @@ func (zellij) withOpenLock(sessionID string, fn func() error) error {
 	if sessionID == "" || !strings.Contains(sessionID, "/") {
 		return fn()
 	}
-	lockPath := filepath.Join(axdir.State("locks"), "zellij-open-"+restoreAgentTag(sessionID)+".lock")
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return err
-	}
-	return axdir.WithLock(lockPath, fn)
+	return withEnsuredLock(filepath.Join(axdir.State("locks"), "zellij-open-"+restoreAgentTag(sessionID)+".lock"), fn)
 }
 
 func (z zellij) checkRemoteOpenAllowed(cfg config.Config, dir, sessionID, endpoint string, focus bool) error {
@@ -363,7 +386,9 @@ func (z zellij) Panes() []Pane {
 	return inv.Panes
 }
 
-func (z zellij) Inventory() (Inventory, error) {
+func (z zellij) Inventory() (Inventory, error) { return managedInventory(z) }
+
+func (z zellij) nativeInventory() (Inventory, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return Inventory{Scope: locationScope("zellij"), Windows: map[string]LocationRecord{}}, err
@@ -373,12 +398,12 @@ func (z zellij) Inventory() (Inventory, error) {
 
 func (zellij) inventoryWithConfigAndHosts(cfg config.Config, hosts []config.Host) (Inventory, error) {
 	inv := Inventory{Scope: locationScope("zellij"), Windows: map[string]LocationRecord{}}
+	harnesses := cfg.HarnessNames()
 	names, err := zellijSessions()
 	if err != nil {
 		axlog.Printf("zellij sessions: %v", err)
 		return inv, err
 	}
-	harnesses := cfg.HarnessNames()
 	var panes []Pane
 	var firstErr error
 	for _, name := range names {
@@ -403,6 +428,12 @@ func (zellij) inventoryWithConfigAndHosts(cfg config.Config, hosts []config.Host
 			start := p.Start
 			if start == "" {
 				start = p.Command
+			} else if script, ok := zellijDashCScript(start); ok {
+				// Zellij flattens the shell's -c argument. Only unwrap an
+				// exact literal exec confirmed by the running command.
+				if argv, ok := shell.DirectLiteralCommand(script); ok && len(argv) > 1 && argv[0] == "exec" && strings.Join(argv[1:], " ") == p.Command {
+					start = script
+				}
 			}
 			tag := ""
 			if strings.HasPrefix(p.Title, "ax-session:") {
@@ -428,11 +459,15 @@ func (zellij) inventoryWithConfigAndHosts(cfg config.Config, hosts []config.Host
 					inv.unverifiedTags[tag] = true
 					pane.markUnverified(tag)
 				}
+			} else if cand := paneCandidateHarness(pane, nil, harnesses, cfg.Harnesses); cand != "" && isNonInteractivePaneStart(pane, cand, cfg.Harnesses) {
+				pane.fgRejected = true
+				pane.SessionID = ""
+				pane.Tag = ""
 			}
 			panes = append(panes, pane)
 		}
 	}
-	inv.Finalize(panes, harnesses, cfg.Harnesses)
+	inv.FinalizeForConfig(panes, cfg)
 	inv.Complete = firstErr == nil
 	return inv, firstErr
 }
@@ -452,7 +487,7 @@ func zellijDashCScript(raw string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if strings.TrimSuffix(strings.ToLower(filepath.Base(first)), ".exe") != "sh" {
+	if normalizeExecBase(first) != "sh" {
 		return "", false
 	}
 	flag, script, ok := cutShellSpace(rest)
@@ -535,8 +570,12 @@ func zellijTextMatchesExecTransport(raw string, execFields []string, h config.Ho
 }
 
 func zellijPaneMatchesRemoteTransportStatus(pane Pane, rawCmd, rawStart, agent string, hosts []config.Host) (bool, bool, string) {
-	hostName, remoteID, isRem := strings.Cut(agent, "/")
-	if !isRem || hostName == "" || remoteID == "" {
+	hostName, remoteID, isRem := splitRemoteAgent(agent)
+	if !isRem {
+		return false, false, ""
+	}
+	h, found := findHost(hosts, hostName)
+	if !found {
 		return false, false, ""
 	}
 	rawCmd = strings.TrimSpace(rawCmd)
@@ -550,142 +589,113 @@ func zellijPaneMatchesRemoteTransportStatus(pane Pane, rawCmd, rawStart, agent s
 			cmdArgs = strings.Fields(rawCmd)
 		}
 	}
-	for _, h := range hosts {
-		if h.Name != hostName {
-			continue
-		}
-		fields, _, err := h.TransportFields(true)
-		if err != nil || len(fields) == 0 {
+	fields, _, err := h.TransportFields(true)
+	if err != nil || len(fields) == 0 {
+		return false, false, ""
+	}
+	wd, wdErr := os.Getwd()
+	envRes := shell.ParseEnvPrefix(fields, wd)
+	if !envRes.OK {
+		if rawCmd == "" && rawStart == "" {
 			return false, false, ""
 		}
-		expanded, usedEnv, splitOK := expandEnvSplitStringWithMeta(fields)
-		if !splitOK {
-			if rawCmd == "" && rawStart == "" {
-				return false, false, ""
-			}
-			if len(cmdArgs) > 0 {
-				gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(cmdArgs[0])), ".exe")
-				if gotBin == "sh" {
-					src := rawStart
-					if len(cmdArgs) > 1 {
-						src = rawCmd
-					}
-					if _, isDashC := zellijDashCScript(src); !isDashC {
-						return false, false, ""
-					}
-				} else if isInteractiveShell(gotBin) {
+		if len(cmdArgs) > 0 {
+			gotBin := normalizeExecBase(cmdArgs[0])
+			if gotBin == "sh" {
+				src := rawStart
+				if len(cmdArgs) > 1 {
+					src = rawCmd
+				}
+				if _, isDashC := zellijDashCScript(src); !isDashC {
 					return false, false, ""
 				}
+			} else if isInteractiveShell(gotBin) {
+				return false, false, ""
 			}
-			return false, true, ""
 		}
-		execFields := unwrapEnvFieldsExpanded(expanded)
-		if len(execFields) == 0 {
+		return false, true, ""
+	}
+	expanded, usedEnv, execFields, argv0 := envRes.Expanded, envRes.UsedDynamicEnv, envRes.ExecFields, envRes.Argv0Override
+	if len(execFields) == 0 {
+		return false, false, ""
+	}
+	wantBin := normalizeExecBase(execFields[0])
+	cmdMatchesHead := func(gotBin string) bool {
+		return gotBin == wantBin ||
+			(argv0 != "" && gotBin == normalizeExecBase(argv0)) ||
+			(envRes.HasEnvPrefix && isEnvBinaryName(gotBin))
+	}
+	verifyRaw := rawStart
+	needEnvStartAlso := false
+	if len(cmdArgs) == 0 {
+		if rawStart == "" {
 			return false, false, ""
 		}
-		argv0 := envArgv0Override(fields)
-		wantBin := strings.TrimSuffix(strings.ToLower(filepath.Base(execFields[0])), ".exe")
-		cmdMatchesHead := func(tok string) bool {
-			gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(tok))), ".exe")
-			return gotBin == wantBin ||
-				(argv0 != "" && gotBin == strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")) ||
-				(hasEnvWrapper(fields) && isEnvBinaryName(gotBin))
+	} else {
+		gotBin := normalizeExecBase(cmdArgs[0])
+		hasArgs := len(cmdArgs) > 1
+		if hasArgs {
+			verifyRaw = rawCmd
 		}
-		verifyRaw := ""
-		needEnvStartAlso := false
 		switch {
-		case len(cmdArgs) == 0:
+		case gotBin == "sh":
+			if _, isDashC := zellijDashCScript(verifyRaw); !isDashC {
+				return false, false, ""
+			}
+		case isInteractiveShell(gotBin), !cmdMatchesHead(gotBin):
+			return false, false, ""
+		case !hasArgs:
 			if rawStart == "" {
-				return false, false, ""
-			}
-			verifyRaw = rawStart
-		case len(cmdArgs) == 1:
-			gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(cmdArgs[0])), ".exe")
-			if gotBin == "sh" {
-				if _, isDashC := zellijDashCScript(rawStart); !isDashC {
-					return false, false, ""
-				}
-				verifyRaw = rawStart
-			} else if isInteractiveShell(gotBin) {
-				return false, false, ""
-			} else {
-				if !cmdMatchesHead(cmdArgs[0]) {
-					return false, false, ""
-				}
-				if rawStart == "" {
-					return false, true, ""
-				}
-				verifyRaw = rawStart
-			}
-		default:
-			gotBin := strings.TrimSuffix(strings.ToLower(filepath.Base(cmdArgs[0])), ".exe")
-			if gotBin == "sh" {
-				if _, isDashC := zellijDashCScript(rawCmd); !isDashC {
-					return false, false, ""
-				}
-				verifyRaw = rawCmd
-			} else if isInteractiveShell(gotBin) {
-				return false, false, ""
-			} else {
-				if !cmdMatchesHead(cmdArgs[0]) {
-					return false, false, ""
-				}
-				verifyRaw = rawCmd
-				if hasEnvWrapper(fields) && !isEnvBinaryName(gotBin) {
-					needEnvStartAlso = true
-				}
-			}
-		}
-		relEnv := transportHasRelativeEnv(fields, execFields)
-		relArg := transportHasRelativeArg(execFields)
-		relWD := ""
-		missingRelCwd := false
-		if relEnv || relArg {
-			wd, wdErr := os.Getwd()
-			if wdErr != nil || wd == "" || pane.Cwd == "" {
-				missingRelCwd = true
-			} else {
-				relWD = effectiveTransportWD(fields, execFields, wd)
-				if relWD == "" || !sameCleanDir(pane.Cwd, relWD) {
-					return false, false, ""
-				}
-			}
-		}
-		checkMatch := func(wd string, allowRel bool) (bool, bool) {
-			if needEnvStartAlso {
-				if !zellijTextMatchesExecTransport(verifyRaw, execFields, h, remoteID, wd, argv0, allowRel) {
-					return false, false
-				}
-				if rawStart == "" {
-					return false, true
-				}
-				return zellijTextMatchesTransport(rawStart, fields, expanded, execFields, usedEnv, h, remoteID, wd, allowRel)
-			}
-			return zellijTextMatchesTransport(verifyRaw, fields, expanded, execFields, usedEnv, h, remoteID, wd, allowRel)
-		}
-		if missingRelCwd {
-			m, u := checkMatch("", true)
-			if m || u {
 				return false, true, ""
 			}
-			return false, false, ""
+		case envRes.HasEnvPrefix && !isEnvBinaryName(gotBin):
+			needEnvStartAlso = true
 		}
-		m, u := checkMatch(relWD, relEnv || relArg)
-		if m {
-			return true, false, wantBin
-		}
-		return false, u, ""
 	}
-	return false, false, ""
+	relEnv := envRes.HasRelativeEnv
+	relArg := transportHasRelativeArg(execFields)
+	relWD := ""
+	missingRelCwd := false
+	if relEnv || relArg {
+		if wdErr != nil || wd == "" || pane.Cwd == "" {
+			missingRelCwd = true
+		} else {
+			relWD = envRes.EffectiveWD
+			if relWD == "" || !sameCleanDir(pane.Cwd, relWD) {
+				return false, false, ""
+			}
+		}
+	}
+	checkMatch := func(wd string, allowRel bool) (bool, bool) {
+		if needEnvStartAlso {
+			if !zellijTextMatchesExecTransport(verifyRaw, execFields, h, remoteID, wd, argv0, allowRel) {
+				return false, false
+			}
+			if rawStart == "" {
+				return false, true
+			}
+			return zellijTextMatchesTransport(rawStart, fields, expanded, execFields, usedEnv, h, remoteID, wd, allowRel)
+		}
+		return zellijTextMatchesTransport(verifyRaw, fields, expanded, execFields, usedEnv, h, remoteID, wd, allowRel)
+	}
+	if missingRelCwd {
+		m, u := checkMatch("", true)
+		return false, m || u, ""
+	}
+	m, u := checkMatch(relWD, relEnv || relArg)
+	if m {
+		return true, false, wantBin
+	}
+	return false, u, ""
 }
 
 func splitZellijTarget(target string) (string, string, error) {
 	i := strings.LastIndex(target, "/terminal_")
 	if i <= 0 {
-		return "", "", fmt.Errorf("invalid zellij pane target %q", target)
+		return "", "", fmt.Errorf("invalid zellij pane Location %q", target)
 	}
 	if n, err := strconv.Atoi(target[i+len("/terminal_"):]); err != nil || n < 0 {
-		return "", "", fmt.Errorf("invalid zellij pane target %q", target)
+		return "", "", fmt.Errorf("invalid zellij pane Location %q", target)
 	}
 	return target[:i], target[i+1:], nil
 }
@@ -713,7 +723,7 @@ func focusZellijPane(owner, pane string) error {
 
 func zellijLocationPane(dst Location) (zellijPane, error) {
 	if dst.Instance != "" {
-		return zellijPane{}, fmt.Errorf("location belongs to another multiplexer instance %q", dst.Instance)
+		return zellijPane{}, fmt.Errorf("location belongs to another Client instance %q", dst.Instance)
 	}
 	if os.Getenv("ZELLIJ_SESSION_NAME") == "" || dst.SessionID == "" || dst.WindowID == "" {
 		return zellijPane{}, fmt.Errorf("missing Zellij session or tab")

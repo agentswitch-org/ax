@@ -42,7 +42,9 @@ const (
 	CollapseAll     Action = "collapse_all"
 	ExpandAll       Action = "expand_all"
 	Filter          Action = "filter"
+	Filters         Action = "filters"
 	Search          Action = "search"
+	Query           Action = "query"
 	Mark            Action = "mark"
 	Visual          Action = "visual"
 	Label           Action = "label"
@@ -53,6 +55,7 @@ const (
 	Columns         Action = "columns"
 	Locations       Action = "locations"
 	FocusLocations  Action = "focus_locations"
+	GoToTarget      Action = "go_to_target"
 	FocusSessions   Action = "focus_sessions"
 	Layout          Action = "layout"
 	ToggleClosed    Action = "toggle_closed"
@@ -83,6 +86,7 @@ var Defs = []Def{
 	{Locations, "view", "show or hide Locations", []string{"B"}},
 	{FocusSessions, "view", "focus Sessions", nil},
 	{FocusLocations, "view", "go to location", []string{"H"}},
+	{GoToTarget, "view", "go to Location of highlighted Session", []string{"L"}},
 	{Layout, "view", "toggle stacked / side-by-side panes", []string{"|"}},
 
 	{ResetView, "view", "reset to unarchived top-level Sessions and expand groups", []string{"ctrl-r"}},
@@ -116,35 +120,37 @@ var Defs = []Def{
 	{CollapseAll, "view", "collapse every group", []string{"-"}},
 	{ExpandAll, "view", "expand every group", []string{"="}},
 	{Filter, "search", "filter across every column as you type", []string{"i"}},
+	{Filters, "view", "toggle filters, presets, and AXQL views", []string{"f"}},
 	{FilterColumn, "search", "filter only the selected column as you type", []string{"I"}},
 	{Jump, "search", "find and open a session across all filters", nil},
 	{JumpOrigin, "move", "reveal the origin or last opened Session", []string{"."}},
 	{Yank, "session", "copy selected Session IDs or the highlighted ID", []string{"y"}},
 	{YankOrigin, "session", "copy the origin or last opened Session ID", []string{"Y"}},
 	{Search, "search", "search the transcript text", []string{"/"}},
+	{Query, "search", "switch AX / AXQL (navigation, results, free NORMAL keys)", []string{";"}},
 	{Mark, "session", "mark or unmark one session and move down", []string{"V"}},
 	{Visual, "session", "visual: j/k or J/K extend; repeat to mark", []string{"v"}},
-	{Label, "session", "tag or untag the selected sessions", []string{"T"}},
+	{Label, "session", "edit tags; p sets or clears the project", []string{"T"}},
 	{Rename, "session", "rename the focused session", []string{"R"}},
 	{ToggleArchived, "session", "archive or unarchive immediately without stopping sessions", []string{"D"}},
-	{Move, "session", "move selected sessions to a target", []string{"M"}},
+	{Move, "session", "managed: prefer attached Location; otherwise move to Location", []string{"M"}},
 	{ToggleClosed, "view", "show or hide closed Locations and their Session history", []string{"o"}},
 	{TogglePanes, "view", "show or hide live non-agent panes", []string{"p"}},
-	{MuxFilter, "view", "cycle active multiplexer filter", []string{"X"}},
-	{OpenWin, "session", "reopen a target for the selected session and attach it", []string{"O"}},
-	{Open, "session", "resume the session with no extra flags", nil},
-	{OpenArgs, "session", "resume the session with configured flags", []string{"E"}},
-	{Kill, "session", "stop the selected sessions", []string{"x"}},
+	{MuxFilter, "view", "cycle active Client filter", []string{"X"}},
+	{OpenWin, "session", "reopen stopped Session's Location in background", []string{"O"}},
+	{Open, "session", "join managed run or open without flags", nil},
+	{OpenArgs, "session", "join managed run or resume with flags", []string{"E"}},
+	{Kill, "session", "stop confirmed live sessions and archive selection", []string{"x"}},
 	{Permissions, "session", "toggle YOLO on the highlighted Session", []string{"U"}},
 	{Fork, "session", "fork Session to any host, harness, or model", []string{"F"}},
-	{Restore, "session", "restore dead sessions into resurrected targets", []string{"r"}},
+	{Restore, "session", "restore dead sessions into resurrected locations", []string{"r"}},
 	{Backups, "view", "explore and restore session backups", []string{"W"}},
 
 	{New, "session", "start a new session with no extra flags", []string{"c"}},
 	{NewArgs, "session", "start a new session with configured flags", []string{"C"}},
 	{Bind, "session", "leader key: run a configured [[bind]] command", []string{"`"}},
 	{Quit, "quit", "quit the picker", []string{"q"}},
-	{MuxBindings, "view", "multiplexer keybindings", []string{"P"}},
+	{MuxBindings, "view", "Client keybindings", []string{"P"}},
 	{Help, "quit", "show this help screen", []string{"?"}},
 }
 

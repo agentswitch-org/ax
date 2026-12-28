@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/creack/pty"
@@ -140,6 +142,25 @@ func TestZellijPanesRejectStaleIdentity(t *testing.T) {
 	}
 }
 
+func TestZellijRenamedExecRequiresRunningCommand(t *testing.T) {
+	_, file := fakeZellij(t)
+	const start = `/bin/sh -c exec '/bin/claude' '--resume' 'chat'`
+	for _, tc := range []struct {
+		command, start string
+		match          bool
+	}{
+		{"/bin/claude --resume chat", start, true},
+		{"/bin/claude --resume other", start, false},
+		{"/bin/cat", start, false},
+		{"/bin/claude --resume chat", start + "; exit", false},
+	} {
+		writeZellijPanes(t, file, []zellijPane{{ID: 7, Title: "renamed", Command: tc.command, Start: tc.start}})
+		if _, ok := SessionPane((zellij{}).Panes(), "chat"); ok != tc.match {
+			t.Fatalf("command=%q start=%q: matched=%t", tc.command, tc.start, ok)
+		}
+	}
+}
+
 func TestZellijFocusUsesSessionAndPane(t *testing.T) {
 	log, _ := fakeZellij(t)
 	for _, target := range []string{"fixture/terminal_7", "other session/terminal_7"} {
@@ -235,6 +256,20 @@ func TestZellijPreservesSavedSession(t *testing.T) {
 	}
 }
 
+func TestClosedLaunchZellijRefusesDuplicateTab(t *testing.T) {
+	log, _ := fakeZellij(t)
+	parent := Location{SessionID: "fixture", Session: "fixture"}
+	for _, command := range []string{"", "fixture"} {
+		err := (zellij{}).LaunchInParent(parent, AgentPlacement{Title: "renamed tab", Command: command, ExactTitle: true, CreateOnly: true})
+		if err != errClosedChanged {
+			t.Fatalf("duplicate tab for %q: %v", command, err)
+		}
+	}
+	if calls := readFile(t, log); strings.Contains(calls, "<new-tab>") {
+		t.Fatalf("created duplicate tab: %s", calls)
+	}
+}
+
 func TestZellijLaunchInParentUsesExactNativeName(t *testing.T) {
 	log, _ := fakeZellij(t)
 	t.Setenv("ZELLIJ_SESSION_NAME", "caller")
@@ -271,7 +306,7 @@ func TestTailLines(t *testing.T) {
 }
 
 func TestZellijHarnessProcess(t *testing.T) {
-	if os.Getenv("AX_ZELLIJ_HARNESS") != "1" {
+	if os.Getenv("AX_TEST_ZELLIJ_HARNESS") != "1" {
 		return
 	}
 	if _, err := term.MakeRaw(int(os.Stdin.Fd())); err != nil {
@@ -315,7 +350,7 @@ func TestZellijNativeIntegration(t *testing.T) {
 	for key, value := range map[string]string{
 		"HOME": root, "XDG_CONFIG_HOME": root + "/config", "XDG_CACHE_HOME": root + "/cache", "XDG_STATE_HOME": root + "/state",
 		"ZELLIJ_SOCKET_DIR": root + "/s", "ZELLIJ_CONFIG_FILE": root + "/zellij.kdl", "AX_CONFIG": root + "/ax.toml",
-		"ZELLIJ": "", "ZELLIJ_SESSION_NAME": "", "ZELLIJ_PANE_ID": "", "TMUX": "", "AX_ZELLIJ_HARNESS": "1",
+		"ZELLIJ": "", "ZELLIJ_SESSION_NAME": "", "ZELLIJ_PANE_ID": "", "TMUX": "", "AX_TEST_ZELLIJ_HARNESS": "1",
 	} {
 		t.Setenv(key, value)
 	}
@@ -328,7 +363,7 @@ func TestZellijNativeIntegration(t *testing.T) {
 	const chatID = "11111111-2222-4333-8444-555555555555"
 	if candidate != "" {
 		files["zellij.kdl"] += fmt.Sprintf("keybinds {\n shared_except \"locked\" {\n bind \"Alt a\" {\n Run %q \"pick\" { floating true; close_on_exit true; }\n }\n bind \"Alt A\" {\n Run %q \"new\" { floating true; close_on_exit true; }\n }\n }\n}\n", candidate, candidate)
-		files["ax.toml"] += fmt.Sprintf("[[harness]]\nname='claude'\nresume_argv=[%q,'-test.run=^TestZellijHarnessProcess$','resume','{id}']\n", os.Args[0])
+		files["ax.toml"] += fmt.Sprintf("[[harness]]\nname='claude'\nresume_argv=%s\n", fixtureArgv(t, os.Args[0], "-test.run=^TestZellijHarnessProcess$", "resume", "{id}"))
 		store := filepath.Join(root, ".claude", "projects", "fixture")
 		if err := os.MkdirAll(store, 0700); err != nil {
 			t.Fatal(err)
@@ -345,7 +380,9 @@ func TestZellijNativeIntegration(t *testing.T) {
 	}
 	client := exec.Command(binary, "--new-session-with-layout", root+"/layout.kdl", "--session", "fixture")
 	client.Env = append(os.Environ(), "TERM=xterm-256color")
-	terminal, err := pty.StartWithSize(client, &pty.Winsize{Rows: 40, Cols: 120})
+	// Zellij's floating picker gets only half the terminal width; leave
+	// enough room for the Session count as well as the Locations sidebar.
+	terminal, err := pty.StartWithSize(client, &pty.Winsize{Rows: 40, Cols: 260})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +419,9 @@ func TestZellijNativeIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	z := zellij{}
-	command := "exec " + shell.QuotePosix(os.Args[0]) + " -test.run=^TestZellijHarnessProcess$ resume chat"
+	// A custom harness (unlike Codex) uses an explicit resume flag. The
+	// positional argument ends Go's own test flag parsing.
+	command := "exec " + shell.QuotePosix(os.Args[0]) + " '-test.run=^TestZellijHarnessProcess$' fixture --resume chat"
 	run := func(owner string, args ...string) string {
 		t.Helper()
 		out, err := zellijOutput(owner, args...)
@@ -603,6 +642,8 @@ func TestZellijNativeIntegration(t *testing.T) {
 			return picker
 		}
 		var target string
+		var first broker.Info
+		var initialTab int
 		for i := 0; i < 2; i++ {
 			picker := openShortcut("a", "pick", "native picker fixture")
 			if i == 0 {
@@ -618,14 +659,17 @@ func TestZellijNativeIntegration(t *testing.T) {
 						return strings.Contains(run("fixture", "action", "dump-screen", "--pane-id", picker), want)
 					})
 				}
-				initialTab := activeTab()
-				keys("H")
+				initialTab = activeTab()
+				keys("p", "H") // Exclude background shells from the Live Locations filter.
 				frameContains("t new Zellij session")
 				keys("t")
 				frameContains("New Zellij session ")
 				run("fixture", "action", "write-chars", "--pane-id", picker, "sidebar")
 				keys("Enter")
-				frameContains("› ▦ sidebar")
+				await(func() bool {
+					frame := run("fixture", "action", "dump-screen", "--pane-id", picker)
+					return strings.Contains(frame, "› ▾ sidebar") || strings.Contains(frame, "› ▦ sidebar")
+				})
 				keys("i", "f", "i", "x", "t", "u", "r", "e", "Enter", "H", "Esc")
 				frameContains("t new tab in fixture")
 				keys("t")
@@ -646,33 +690,63 @@ func TestZellijNativeIntegration(t *testing.T) {
 
 				run("fixture", "action", "send-keys", "--pane-id", picker, "H", "Down")
 				await(func() bool {
-					return strings.Contains(run("fixture", "action", "dump-screen", "--pane-id", picker), "0/1 sessions")
+					frame := run("fixture", "action", "dump-screen", "--pane-id", picker)
+					return strings.Contains(frame, "› Live Locations") && strings.Contains(frame, "0/1 sessions") && !strings.Contains(frame, "native picker fixture")
 				})
 				run("fixture", "action", "send-keys", "--pane-id", picker, "Up", "Enter")
+				frameContains("native picker fixture")
 			}
 			run("fixture", "action", "send-keys", "--pane-id", picker, "Down", "Enter")
-			await(func() bool {
-				p, ok := SessionPane(z.Panes(), chatID)
-				if !ok {
-					return false
-				}
-				if target != "" && p.Target() != target {
-					t.Fatal("warm selection duplicated the harness")
-				}
-				target = p.Target()
-				return strings.Contains(z.PaneTail(chatID, 20), "READY")
-			})
+			if i == 0 {
+				await(func() bool {
+					p, ok := SessionPane(z.Panes(), chatID)
+					if !ok || !p.Managed || !p.SessionVerified {
+						return false
+					}
+					info, ok := broker.Lookup(chatID)
+					if !ok || len(info.Clients) != 1 {
+						return false
+					}
+					target = p.Target()
+					first = info
+					return strings.Contains(z.PaneTail(chatID, 20), "READY")
+				})
+			} else {
+				// Selecting an already-open managed Session from a Zellij floating
+				// popup focuses the existing active pane/tab with zero duplicate viewers.
+				await(func() bool {
+					cur, ok := broker.Lookup(chatID)
+					if !ok || !sameViewerRun(first, cur) || !slices.Equal(cur.Clients, first.Clients) {
+						return false
+					}
+					p, ok := SessionPane(z.Panes(), chatID)
+					if !ok || !p.Managed || !p.SessionVerified {
+						return false
+					}
+					return p.Target() == target
+				})
+			}
 			await(func() bool {
 				rows, err := zellijPanes("fixture")
 				if err != nil {
 					return false
 				}
+				_, targetPane, _ := splitZellijTarget(target)
+				focused := false
 				for _, p := range rows {
-					if !p.Plugin && "terminal_"+strconv.Itoa(p.ID) == picker {
+					if p.Plugin {
+						continue
+					}
+					if "terminal_"+strconv.Itoa(p.ID) == picker {
 						return false
 					}
+					focused = focused || p.Focused && "terminal_"+strconv.Itoa(p.ID) == targetPane
 				}
-				return true
+				return focused
+			})
+			await(func() bool {
+				cur, ok := broker.Lookup(chatID)
+				return ok && sameViewerRun(first, cur) && slices.Equal(cur.Clients, first.Clients)
 			})
 			count := 0
 			for _, p := range z.Panes() {
@@ -684,7 +758,32 @@ func TestZellijNativeIntegration(t *testing.T) {
 				t.Fatalf("picker created %d harness panes for one session", count)
 			}
 		}
-		chooser := openShortcut("A", "new", "harness")
+		// Direct inline `ax pick` from a fresh tiled split in another tab MUST also
+		// focus the already-open target pane with zero duplicate viewers.
+		run("fixture", "action", "go-to-tab-by-id", strconv.Itoa(initialTab))
+		splitPane := run("fixture", "action", "new-pane", "--direction", "right", "--", "/bin/bash", "--noprofile", "--norc")
+		run("fixture", "action", "write-chars", "--pane-id", splitPane, shell.Quote(candidate)+" pick\n")
+		await(func() bool {
+			return strings.Contains(run("fixture", "action", "dump-screen", "--pane-id", splitPane), "native picker fixture")
+		})
+		run("fixture", "action", "send-keys", "--pane-id", splitPane, "Down", "Enter")
+		await(func() bool {
+			rows, err := zellijPanes("fixture")
+			if err != nil {
+				return false
+			}
+			_, targetPane, _ := splitZellijTarget(target)
+			for _, p := range rows {
+				if !p.Plugin && p.Focused && "terminal_"+strconv.Itoa(p.ID) == targetPane {
+					return true
+				}
+			}
+			return false
+		})
+		if cur, ok := broker.Lookup(chatID); !ok || !sameViewerRun(first, cur) || !slices.Equal(cur.Clients, first.Clients) {
+			t.Fatalf("tiled split direct pick duplicated viewer: want %+v got %+v", first.Clients, cur)
+		}
+		chooser := openShortcut("A", "new", "Harness ❯")
 		run("fixture", "action", "send-keys", "--pane-id", chooser, "i")
 		await(func() bool {
 			return strings.Contains(run("fixture", "action", "dump-screen", "--pane-id", chooser), "INSERT")
@@ -716,7 +815,7 @@ func TestZellijNativeIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		await(func() bool { _, ok := SessionPane(z.Panes(), chatID); return !ok })
-		t.Log("native bindings opened both choosers; cold and warm selection resumed one harness, and cancel returned focus")
+		t.Log("native bindings opened both choosers; cold selection resumed one harness, warm selection joined in place and detached cleanly, and cancel returned focus")
 	}
 	if err := z.Open(project, "agent", command, "chat", "other", false); err != nil {
 		rows, _ := zellijPanes("other")

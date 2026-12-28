@@ -5,9 +5,19 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/agentswitch-org/ax/internal/broker"
+	"github.com/agentswitch-org/ax/internal/testcmd"
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "__ax_supervise" {
+		if err := testcmd.RunOwned(broker.Serve); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	root, err := os.MkdirTemp("", "ax-finder-tests-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

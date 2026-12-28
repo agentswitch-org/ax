@@ -10,6 +10,10 @@ const SchemaVersion = 9
 
 const MinSchemaVersion = 1
 
+// AXQLSchemaVersion is independent of inventory compatibility. Version 2
+// uses canonical, host-qualified SQL identities for reads and writes.
+const AXQLSchemaVersion = 2
+
 type Report struct {
 	SchemaVersion int         `json:"schema_version"`
 	NodeID        string      `json:"node_id,omitempty"`
@@ -39,26 +43,42 @@ type Location struct {
 }
 
 type Capability struct {
-	AxVersion     string   `json:"ax_version,omitempty"`
-	WireVersion   int      `json:"wire_version,omitempty"`
-	Harnesses     []string `json:"harnesses,omitempty"`
-	OS            string   `json:"os,omitempty"`
-	Shell         string   `json:"shell,omitempty"`
-	Mux           string   `json:"mux,omitempty"`
-	Headless      bool     `json:"headless,omitempty"`
-	LocalFork     bool     `json:"local_fork,omitempty"`
-	TernLocations bool     `json:"tern_locations,omitempty"`
+	AxVersion       string   `json:"ax_version,omitempty"`
+	WireVersion     int      `json:"wire_version,omitempty"`
+	Harnesses       []string `json:"harnesses,omitempty"`
+	OS              string   `json:"os,omitempty"`
+	Shell           string   `json:"shell,omitempty"`
+	Mux             string   `json:"mux,omitempty"`
+	Headless        bool     `json:"headless,omitempty"`
+	LocalFork       bool     `json:"local_fork,omitempty"`
+	StrictFork      bool     `json:"strict_fork,omitempty"`
+	AgentFeed       bool     `json:"agent_feed,omitempty"`
+	StageDraft      bool     `json:"stage_draft,omitempty"`
+	TernLocations   bool     `json:"tern_locations,omitempty"`
+	RexLocations    bool     `json:"rex_locations,omitempty"`
+	RemoteLocations bool     `json:"remote_locations,omitempty"`
+	RemoteAXQL      bool     `json:"remote_axql,omitempty"`
+	AXQLSchema      int      `json:"axql_schema,omitempty"`
+	PeerScopes      []string `json:"peer_scopes,omitempty"`
 }
 
 type Session struct {
 	session.Details
 	state.Runtime
-	Format     string    `json:"format,omitempty"`
-	Lifecycle  string    `json:"lifecycle,omitempty"`
-	Ephemeral  bool      `json:"ephemeral,omitempty"`
-	IdleSince  time.Time `json:"idle_since,omitzero"`
-	LastOpened time.Time `json:"last_opened,omitzero"`
+	Managed         bool      `json:"managed,omitempty"`
+	ManagedLaunchID string    `json:"managed_launch_id,omitempty"`
+	ObservedOnly    bool      `json:"observed_only,omitempty"`
+	LocationKeys    []string  `json:"location_keys,omitempty"`
+	Format          string    `json:"format,omitempty"`
+	Lifecycle       string    `json:"lifecycle,omitempty"`
+	Ephemeral       bool      `json:"ephemeral,omitempty"`
+	IdleSince       time.Time `json:"idle_since,omitzero"`
+	LastOpened      time.Time `json:"last_opened,omitzero"`
 	// ViewPaneID is a native handle corroborated by this observation only.
 	// Never use it to dispatch an action or populate a launch alias.
 	ViewPaneID string `json:"view_pane_id,omitempty"`
+
+	PreferredLocationKey string `json:"preferred_location_key,omitempty"`
+	// Only in a one-hop popup probe. An empty array proves support; absence does not.
+	PopupSources *[]string `json:"popup_sources,omitempty"`
 }

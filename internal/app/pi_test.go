@@ -26,7 +26,12 @@ func TestExecPiLaunchPreservesServiceIdentity(t *testing.T) {
 	execNativeFn = func(got string, plan nativeCommand) error {
 		calls++
 		want := []string{"pi", "--session-id", id, "--extension", filepath.Join(os.Getenv("XDG_STATE_HOME"), "ax", "pi-tui", "route.ts"), "--model", "test model", "-e", "user.ts"}
-		if got != id || !slices.Equal(plan.Argv, want) {
+		argv := plannedArgv(t, plan, true)
+		if plan.Managed() {
+			// The supervised child installs the extension, never the viewer.
+			want = slices.Delete(want, 3, 5)
+		}
+		if got != id || !slices.Equal(argv, want) {
 			t.Fatalf("Pi launch = %q %q, want %q %q", got, plan.Argv, id, want)
 		}
 		return nil
@@ -86,5 +91,10 @@ func TestPreparePiRoute(t *testing.T) {
 	t.Setenv("TERN_PANE_SOCKET", filepath.Join(root, "daemon.sock"))
 	if got := prepare("pi", "--session-id", "new"); !slices.Equal(got, []string{"pi", "--session-id", "new", "--extension", path}) {
 		t.Fatalf("Tern Pi route = %q", got)
+	}
+	t.Setenv("TERM_PROGRAM", "rex")
+	t.Setenv("REX_BLOCK", "block:12345678-1234-4321-9876-000000000001")
+	if got := prepare("pi", "--session-id", "new"); !slices.Equal(got, []string{"pi", "--session-id", "new", "--extension", path}) {
+		t.Fatalf("Rex Pi route = %q", got)
 	}
 }

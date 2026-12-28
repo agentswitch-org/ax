@@ -35,7 +35,19 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - README.md
+      - API.md
+      - AXQL.md
+      - ADAPTERS.md
       - CHANGELOG.md
+      - examples/session-watch.mjs
+      - examples/query-inventory.mjs
+      - internal/serve/ui/js/LICENSE
+      - internal/serve/ui/js/README.md
+      - internal/serve/ui/js/package.json
+      - internal/serve/ui/js/sdk.js
+      - internal/serve/ui/js/client-api.js
+      - internal/serve/ui/js/query-client.js
+      - integrations/zsh/ax.zsh
       - config.example.toml
       - man/ax.1
       - integrations/tmux/ax.tmux
@@ -62,6 +74,30 @@ nfpms:
     contents:
       - src: README.md
         dst: /usr/share/doc/ax/README.md
+      - src: API.md
+        dst: /usr/share/doc/ax/API.md
+      - src: AXQL.md
+        dst: /usr/share/doc/ax/AXQL.md
+      - src: ADAPTERS.md
+        dst: /usr/share/doc/ax/ADAPTERS.md
+      - src: examples/session-watch.mjs
+        dst: /usr/share/doc/ax/examples/session-watch.mjs
+      - src: examples/query-inventory.mjs
+        dst: /usr/share/doc/ax/examples/query-inventory.mjs
+      - src: internal/serve/ui/js/README.md
+        dst: /usr/share/doc/ax/internal/serve/ui/js/README.md
+      - src: internal/serve/ui/js/LICENSE
+        dst: /usr/share/doc/ax/internal/serve/ui/js/LICENSE
+      - src: internal/serve/ui/js/package.json
+        dst: /usr/share/doc/ax/internal/serve/ui/js/package.json
+      - src: internal/serve/ui/js/sdk.js
+        dst: /usr/share/doc/ax/internal/serve/ui/js/sdk.js
+      - src: internal/serve/ui/js/client-api.js
+        dst: /usr/share/doc/ax/internal/serve/ui/js/client-api.js
+      - src: internal/serve/ui/js/query-client.js
+        dst: /usr/share/doc/ax/internal/serve/ui/js/query-client.js
+      - src: integrations/zsh/ax.zsh
+        dst: /usr/share/doc/ax/integrations/zsh/ax.zsh
       - src: man/ax.1
         dst: /usr/share/man/man1/ax.1
       - src: LICENSE

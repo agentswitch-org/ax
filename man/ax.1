@@ -1,4 +1,4 @@
-.TH ax 1 "2026-12-22" "AgentSwitch" "User Commands"
+.TH ax 1 "2026-12-28" "AgentSwitch" "User Commands"
 .SH NAME
 ax \- Layer 3 session control plane for command-line coding agents
 .SH SYNOPSIS
@@ -10,20 +10,349 @@ ax \- Layer 3 session control plane for command-line coding agents
 (AgentSwitch) indexes, searches, previews, resumes, moves, and converts
 coding-agent Sessions across harnesses (Claude Code, Codex, pi, Oh My Pi (omp), OpenCode,
 Grok Build, AntiGravity CLI, and external JSON-RPC plugins) while delegating
-panes, splits, and persistence to your host terminal multiplexer (tmux, Zellij, Tern,
-Herdr TUI, Herdr Desktop, or external mux plugins).
+panes, splits, and navigation to your terminal Client (tmux, Zellij, Tern, Rex,
+Herdr TUI, Herdr Desktop, or external Client plugins).
 .PP
 Running
 .B ax
 with no arguments opens the interactive Session and Location switcher.
+.SH MANAGED SESSIONS
+On macOS and Linux, new interactive launches and resumes of stopped Sessions
+use a per-Session supervisor or fail with an error.
+This includes the picker, Web and detached starts.
+Direct interactive commands require terminal input and output.
+Without a terminal, use
+.B ax new --detach --dir DIR HARNESS
+or
+.BR "ax attach --detach ID" .
+The supervisor owns the native agent and its terminal on the original host.
+Local viewers connect through a private socket under the same user account.
+No Client or network service is required.
+Print mode, noninteractive commands and unsupported platforms use native execution.
+.PP
+For example, run
+.B ax codex
+with Codex installed.
+Press
+.B Ctrl+]
+to detach, then use
+.B ax list --json
+to find the live Session ID.
+Run
+.B ax attach ID
+in another terminal to stay inline there, even inside a Client or split.
+Press Enter or E on one live managed Session in a launcher popup or direct
+.B ax
+/
+.BR "ax pick" .
+With the calling Client enabled, AgentSwitch focuses an already-open verified
+pane or tab in this client first, even from a split, never creating a duplicate
+or affecting another client (selecting the Session under a popup closes it;
+existing duplicates stay open).
+Reuse prefers the current pane/tab and calling parent, and can cross reachable
+parents within the same client where safe:
+in tmux, unattached, ungrouped, unlinked ordinary sessions on the same server
+when the caller owns a verified sole attached client;
+in Tern, other projects (sessions) in the same Tern window;
+in Rex, other sessions on the same local server for the verified invoking app
+when no other app is attached and Remote Control allows switching;
+in Herdr/Zellij, other workspaces/spaces or unattached sessions in the same
+local instance.
+Outside that scope (another terminal, tmux server, Tern window, Rex app,
+shared session or unverified peer), reuse does not apply.
+.PP
+Only if unopened here (the calling parent is the default for creation, not a
+reuse ceiling): a verified split (at least two live tiled panes/blocks) uses
+the exact calling pane: tmux, Tern and Rex popups use cooperative idle zsh
+handoff via
+.I integrations/zsh/ax.zsh
+(see SHELL SETUP AND LAUNCH), while direct
+.B ax
+/
+.B ax pick
+joins inline in supported tiled splits; an unsplit caller (or Herdr/Zellij
+floating popup) opens a new window or tab in the calling parent (tmux session,
+Tern project/session, Rex folder/session, Herdr workspace/space, Zellij
+session), including supported stopped local history in tmux, Tern and Rex
+(direct Herdr/Zellij splits resume inline).
+On unconfirmed handoff or focus, inspect the split or windows before retrying.
+Ctrl+] detaches just this connection.
+Batch and background opens (O) skip live managed Sessions; explicit
+destinations (c/C on a concrete or parent Location, --target, M on stopped
+history, restore) use that destination.
+In the Herdr TUI picker, Enter on one stopped Session resumes it and switches
+to its tab. If switching fails, reopen the picker and visit the live Session.
+One Session can have several concrete Locations or none.
+The Location column and
+.B L
+(Go to Location) prefer the first verified viewer's concrete Location.
+Joining, typing or scrolling elsewhere does not change it or auto-move clients.
+Use M (Prefer Location) in Sessions to prefer an existing attachment of this run.
+If that Location is unavailable, the picker shows another verified viewer
+or no Location.
+Check
+.B ax inspect ID --json
+for location_keys and, when verified, preferred_location_key.
+These are display hints, not input routes.
+.PP
+AgentSwitch owns a single PTY per run. Each client keeps its own view,
+scrolling and detach; all share the PTY, input, unsent native prompt and active
+terminal grid. Coordinate before typing.
+Switching focus or clicking between terminals does not resize the harness.
+Typing in a different terminal fits the shared grid to that terminal.
+Resizing or zooming the active terminal updates the grid.
+Joining, scrolling and background resizes do not take over the grid.
+This behavior requires an updated supervisor.
+Background terminals wrap ordinary streamed text at their own width.
+Cursor-positioned and full-screen interfaces keep the active layout;
+a narrow pane can crop the right side.
+For a scrolling main-screen chat, a taller terminal can show earlier
+rows above the live conversation without moving the shared prompt.
+Supported terminals can redisplay visible inline Kitty and Sixel images on
+reconnect (512 KiB each, 1 MiB total). AX scrollback is text only.
+Harness mouse tracking and encoding are mirrored only on the live foreground
+viewer; passive views, scrollback and non-tracking harnesses keep mouse
+reporting off so plain drag selection and link clicks work natively.
+Clipboard requests go only to the active terminal, never to replay.
+If an older connection still captures drags, detach with Ctrl-] and reconnect
+with the updated
+.B ax attach ID
+without restarting the harness. The wheel toggle requires a modern supervisor.
+There is no automatic restart: old supervisors need a saved restart, and
+updated
+.I ax.zsh
+hooks require a new interactive zsh shell.
+Closing the last viewer or stopping
+.B ax serve
+does not stop the agent.
+.PP
+In a direct local Tern pane (not SSH and not nested inside another multiplexer),
+attaching or starting a managed Session verifies Tern Surface Protocol (TSP)
+capabilities and opens AgentSwitch's native rich chat surface by default
+(\fBtern_native_chat = true\fR).
+AgentSwitch remains the sole harness owner on one PTY; simultaneous tmux, Rex,
+iTerm2 and Web clients keep their unmodified terminal views without resize
+interference or TSP output on the shared PTY.
+Native rich chat renders styled turns, thinking sections, tool cards,
+structured edit diffs and live streaming where structured data exists, with an
+independent local composer draft (\fBEnter\fR submits through a guarded
+ID/run/sequence/readiness check, \fBShift+Enter\fR inserts a newline,
+\fBCtrl+T\fR suspends rich chat and opens the real PTY terminal inline for
+approvals or slash/shell commands, \fBCtrl-S a\fR switches inline to another
+live local managed Session, and \fBCtrl+]\fR returns from Terminal or detaches
+rich chat).
+An unsent composer draft blocks switching Sessions (including from Terminal)
+and detaching from rich chat. Send it or copy and clear it first.
+Ctrl+C clears the draft when idle or ended, but interrupts a working harness.
+Program Resume registers the verified Session even while idle.
+SIGHUP and SIGTERM retain the same-run viewer record; deliberate detach
+clears it. Drafts exist only in memory and do not survive shutdown.
+History in the live surface is bounded; use
+.B ax read ID
+for older turns.
+Unsupported terminals, remote/nested panes, TSP errors,
+\fBtern_native_chat = false\fR, \fBTERN_TSP=0\fR or
+\fBAX_TERN_NATIVE_CHAT=0\fR fall back safely to the plain PTY viewer without
+modifying Tern user settings.
+.PP
+Separate from the Client shortcut that opens the picker, pressing Ctrl-S then a inside an already
+attached managed viewer opens a viewer-only picker (unless a native Client binding
+intercepts first). Enter or E on one live local managed Session switches only
+this viewer inline; Ctrl-C cancels. Ctrl-S twice sends one Ctrl-S to the
+harness. Pressing Ctrl-S then w toggles opt-in per-terminal AX wheel capture
+(off by default so native drag selection, link clicks and terminal scrollback
+work; yields to harness mouse tracking on live foreground).
+.PP
+Use Shift-PageUp and Shift-PageDown (or the mouse wheel after toggling Ctrl-S w
+on this terminal) to browse up to 2,000 scrolled rows in this terminal. Scroll
+to the bottom, press Shift-End or enlarge the viewer until the snapshot fits to
+return live. Typing returns live and edits the shared prompt. The terminal or
+Client may reserve these gestures.
+.PP
+Reattaching does not upgrade a running supervisor. Older supervisors may pass
+scroll keys to the harness instead. Inspect running local supervisors with
+.B ax supervisor status
+(which reports attested version metadata or explicit
+.B unknown
+for legacy supervisors without guessing). For supported, idle, saved local
+Sessions on an updated supervisor, preview a guarded cold-resume upgrade with
+.B ax supervisor upgrade ID --run-id RUN_ID
+and confirm with the returned
+.B --confirm TOKEN
+to stop and resume the same Session onto the installed binary while preserving
+verified arguments, modes, history and identity (attached viewers disconnect
+and must reattach with
+.BR "ax attach ID" ).
+For legacy supervisors or any run where automated upgrade is refused, finish
+the turn, copy any unsent draft, confirm the harness saved resumable history
+and quit normally. Verify the same ID is stopped in
+.BR "ax list --all --json" ,
+then run
+.B ax attach ID
+once with the updated
+.B ax
+binary. Verify the same Session ID and a new run_id.
+.PP
+A full output buffer or a 15-second stall writing to an attached viewer
+or confirming input disconnects only that viewer. Idle time does not count.
+Check the live Session ID, reattach with
+.BR "ax attach ID" ,
+and check whether the last input arrived before repeating it.
+.PP
+For an SSH peer, use
+.B ax list --federated --json
+and
+.BR "ax attach HOST/ID" .
+Explicit
+.B ax attach HOST/ID
+always stays inline here. Popup and direct
+.B ax
+/
+.B ax pick
+visits follow the same reuse-first and calling-pane/parent rules above using a
+direct SSH transport (no relative path or raw_argv); the agent stays on the
+peer. Managed reuse verifies host, node, Session, run and what each SSH
+connection currently shows (following Ctrl-S a), requiring both hosts and the
+supervisor updated; for older runs use inline
+.BR "ax attach HOST/ID" .
+Direct Zellij and external pickers omit peer reuse. Inspect any split or new
+tab before retrying.
+After a conversation switch such as /new or /resume, check the ID again.
+An attached terminal follows the running harness. A Web terminal disconnects
+when AgentSwitch detects a different Session or loses track of the current one.
+If ownership is unclear, refresh the list rather than starting a duplicate
+or trying to stop the agent by its previous ID.
+A restored viewer cannot join a replacement run. If its run is unavailable,
+check the Session in
+.B ax list --all --json
+before attaching again.
+.PP
+AgentSwitch cannot take over an existing unmanaged terminal.
+For Claude Code, Codex, Pi, OMP, OpenCode, Grok and Antigravity CLI,
+match the harness, directory and full Session ID on the original host and
+user account with
+.BR "ax list --all --json" .
+Finish the turn, copy unsent drafts and confirm resumable history before
+quitting the agent normally. Verify exit in the original terminal even
+if the row looks dormant. A journal observation or writer lock does not
+grant terminal access. If the writer is uncertain, do not start another copy.
+Run
+.B ax attach ID
+and verify managed and run_id with
+.BR "ax inspect ID --json" .
+This resumes the native ID in its saved directory with its existing transcript,
+without importing or forking. Later attaches join the same run.
+Check
+.B ax config stores
+for missing or duplicate histories. For Claude Code or OMP subagents,
+open the main Session. For a moved OMP Session, use the destination copy.
+Only history saved by the harness can be resumed after exit or reboot.
+.PP
+With OMP installed,
+.B ax omp list
+starts an interactive Session with the prompt "list".
+Managed OMP uses its text interface so all viewers share the same screen.
+After a Tern restart, check
+.B ax inspect ID --json
+and use
+.B ax attach ID
+to rejoin a surviving managed run.
+A native
+.B omp --restore
+started by Tern is not an AgentSwitch viewer, even with the extension.
+Exit it before resuming saved history through AgentSwitch.
+.SH SHELL SETUP AND LAUNCH
+Install ax and your harness on PATH on the agent host.
+Shell functions are optional. Check that
+.B ax help
+lists
+.BR --wrap .
+Add one example after existing aliases and functions, then open a new shell.
+On macOS or Linux with zsh, source the file from a matching checkout
+in ~/.zshrc (replace /path/to/ax), then open a new interactive zsh shell:
+.PP
+.nf
+source "/path/to/ax/integrations/zsh/ax.zsh"
+.fi
+.PP
+This covers claude, codex, omp, pi, agy, grok and opencode, and enables
+opt-in cooperative idle-prompt split handoff for tmux, Tern and Rex popups.
+Handoff requires interactive zsh with zle, standard zsh socket/system/files
+modules, and ax on PATH supporting --wrap and __ax_handoff_dir.
+It accepts fixed AX-only actions over a private per-user Unix socket only
+while the prompt is completely blank and idle (no unsent draft, running job,
+active search or region). Busy prompts, non-zsh shells (Bash, fish,
+PowerShell) or unhooked splits safely fall back to opening a new window or tab
+in the calling parent. Set AX_SPLIT_HANDOFF=0 before sourcing to disable
+split handoff while keeping wrappers. On a stale split or post-commit error,
+AgentSwitch fails closed without retrying; inspect the split first.
+Existing shells need a new zsh session to load updated hooks.
+For Linux Bash in ~/.bashrc or Windows PowerShell in $PROFILE, repeat
+the example for each desired harness, replacing every occurrence of codex.
+Existing aliases and functions are left alone.
+.PP
+.nf
+if [[ $- == *i* && $(type -t codex) == file ]]; then
+  function codex { command ax --wrap codex "$@"; }
+fi
+.fi
+.PP
+.nf
+if (-not (Get-Command codex -CommandType Alias,Function,Cmdlet -ErrorAction Ignore)) {
+    function codex {
+        if ($MyInvocation.ExpectingInput) { $input | ax.exe --wrap codex @args }
+        else { ax.exe --wrap codex @args }
+    }
+}
+.fi
+.PP
+Utilities, print modes and redirected input or output run natively.
+Remove the snippet and open a new shell to disable it.
+Windows has no local supervisor. For managed Sessions in WSL,
+install both Linux binaries inside the distribution and run ax there.
+.PP
+Start with
+.B ax codex
+or bind a terminal shortcut to
+.B ax pick
+and press c for New session. In Web, run
+.B ax serve
+and open the printed private URL with write access. Choose New, then Launch.
+On macOS and Linux, match the harness and directory in
+.B ax list --json
+and use the full ID with
+.BR "ax inspect ID --json" .
+A supervised Session has live state, managed true and a nonempty run_id.
+.PP
+To start fresh at a saved local Location, press H in the picker and o if
+closed rows are hidden. Select a closed window or tab and press c or C.
+Choose a harness and directory. AX recreates the path on launch without
+resuming the previous Session. Select a parent to name a new window or tab.
+The Client must be available and the saved destination unambiguous.
+.PP
+Use a full local Session ID from
+.B ax list --all --json
+with claude --resume, codex resume, omp --resume, pi --session,
+agy --conversation, grok --resume or opencode --session.
+Verified history uses
+.BR "ax attach ID" ;
+OMP --restore resumes history without restarting interrupted work.
+Pi and OMP also accept unique prefixes and indexed transcript paths.
+Continuation (--continue or codex resume --last) requires exactly one
+non-archived main Session of that harness in the current directory.
+On ambiguity use the picker. Extra launch flags cannot change a running Session.
 .SH COMMANDS
 .TP
 .B ax
-Open the interactive Session and Location view. Live non-agent mux panes
+Open the interactive Session and Location view. Live non-agent panes
 (such as shells or editors) appear in subdued styling alongside agent Sessions
-so they can be grouped by Target and focused with Enter; press
+so they can be grouped by concrete Location and focused with Enter; press
 .B p
-to toggle showing or hiding them (customizable via
+to toggle showing or hiding them, or to choose a Panes preset when
+.B [[picker.panes]]
+or
+.B default_panes
+is configured (customizable via
 .B toggle_panes
 under
 .B [keys]
@@ -31,35 +360,411 @@ in
 .IR config.toml ).
 Non-agent panes are never treated as agent Sessions and are omitted from
 .BR "ax list" .
-Live includes idle running agents. All and Live hide delegated workers and
-native subagents. Press
+This includes one-shot commands such as
+.BR "agy --prompt" .
+If Pi and OMP share a UUID, check the live pane's harness and Location in
+.B ax list --all --json
+rather than resuming a saved copy by ID.
+Live includes idle running agents. The terminal picker and desktop Web
+normally open on Live Locations with State set to All + subagents.
+Phones start on Live + subagents. These views include running workers
+but not archived Sessions. A restored terminal Location takes precedence.
+For the terminal picker and desktop Web, set
+.B default_location = \(dqall\(dq
+in config.toml to start on All Locations with Top-level instead.
+Switching between All Locations and Live Locations starts at the top of
+the current sort. With Updated descending, newest activity comes first
+within each group. Press
 .B t
-for Live + subagents, All + subagents or Subagents.
+in Sessions and choose Top-level or Live top-level to hide workers.
+Press
+.B f
+(rebindable via
+.B filters
+under
+.BR [keys] ,
+or click
+.B Filters
+on the Sessions toolbar) in Sessions or Locations to open the unified
+.B Filters & Presets
+menu for Session Filters, Location State, Location Filters, Panes presets, and
+.B AXQL views
+(Space or Enter toggles or opens;
+.B c
+or
+.B x
+clears active filters; Esc or q closes).
+Choosing
+.B AXQL views
+opens built-in
+.RB ( sessions_live ,
+.BR sessions_needs_you ,
+.BR locations_live ,
+.BR hosts_overview )
+or configured
+.B [[picker.view]]
+read-only SELECT views directly in the shared typed grid without disturbing any
+.B AXQL
+draft.
+While viewing AXQL results, press
+.B f
+for
+.B AXQL View Controls
+to switch views, override
+.BR "Host Scope" ,
+toggle compatible entity State/Panes/Filter/Group presets (including
+.B target = \(dqhosts\(dq
+presets on
+.B hosts
+and
+.B host_summary
+views), clear view refinements with
+.B c
+or
+.BR x ,
+or return to Sessions.
+Active filters in the same
+.B set
+combine with OR; distinct sets and unset filters combine with AND, and AND
+with the active State and Host/Client/Location scopes.
+Fresh named-view activation starts from the picker's active Host filter
+.RB ( m )
+and never silently broadens past it.
+Press
+.B b
+to cycle Session or Location groups (including named multi-field
+.B [[picker.group]]
+presets using ordered scalar keys without collapsing detail rows; folded
+Session groups still surface Needs you alerts, and Location groups partition
+concrete Locations by each child's own tuple while preserving parent ancestry).
+.PP
+Customize defaults and read-only AXQL presets under
+.B [picker]
+in
+.I ~/.config/ax/config.toml
+.RB ( default_state ,
+.BR default_group ,
+.BR default_panes ,
+.BR default_location_state ,
+.BR default_location_group ,
+.BR default_filters ,
+.BR default_view ,
+and ordered
+.BR [[picker.state]] ,
+.BR [[picker.filter]] ,
+.BR [[picker.group]] ,
+.BR [[picker.panes]] ,
+and
+.B [[picker.view]]
+tables).
+Omitting
+.B [picker]
+leaves default picker behavior unchanged.
+Saved
+.I queries/*.axql
+files can hold multiple statements. Load a script in the AXQL worksheet
+and select the statements to run.
+.B ax query --saved NAME
+accepts only one statement.
+.B [[picker.view]]
+entries are single read-only SELECT views opened via
+.B f
+->
+.B AXQL views
+or
+.BR default_view .
+Non-transcript presets and views evaluate read-only in memory, respect AXQL
+limits and
+.BR [axql].max_result_rows ,
+keep
+.B panes
+strictly picker-local and local-only (process basename only, never command
+arguments, never exposed on
+.BR "ax query" ,
+HTTP, or MCP), fail closed on invalid expressions, and resolve disabled
+built-ins through enabled defaults.
+Transcript-backed named views
+.RB ( messages
+or
+.BR session_activity )
+read local or one explicit peer (never All hosts), never auto-run on startup
+even as
+.BR default_view ,
+run only on explicit
+.B f
+->
+.B AXQL views
+activation via the authorized AXQL service, and disallow per-view filter,
+state, and grouping overlays.
+Applying a Session-owning named view as a live filter
+.RB ( a )
+is disabled while a Client scope
+.RB ( X ),
+view filter/state refinement
+.RB ( f ),
+or
+.B panes
+source is active (preserving Client scope on refresh; clear that scope and reopen
+the view, clear refinements with
+.BR c ,
+or press Enter directly).
+Press
+.B Esc
+or
+.B q
+to exit named-view results back to Sessions,
+.B Enter
+on a concrete Location to reveal Sessions hidden by active filters or custom
+State,
+.B Ctrl-R
+to reset active filters and state, or launch with
+.B AX_CONFIG=/dev/null ax
+while repairing
+.IR config.toml .
 In Sessions,
 .B D
 immediately hides the selection without stopping it. Choose Archived and
 press D again to undo. A pane-only archive is scoped to the observed owner.
 .PP
+In the terminal picker, highlight a Session and press
+.B L
+(Go to Location) to reveal its Location in Locations without visiting or moving
+the Session.
+This keeps the Session search. If there is no unique live concrete Location in
+the current Host and Client scope, the selection stays put. Use
+.B H
+to browse Locations or
+.B l
+to return to Sessions. Rebind via the existing
+.B go_to_target
+key under
+.B [keys]
+in
+.IR config.toml .
+.PP
+In Sessions, press
+.B T
+then
+.B p
+to set a project on selected local Sessions. Enter a name such as
+.B lab:software
+to save the project=lab:software label, or clear the field with Ctrl-U
+and press Enter to remove it. Esc cancels the prompt or leaves the tag editor.
+Use b in Sessions to group by Project.
+.PP
+Client is the terminal type, such as tmux, Tern or Rex. With multiple Clients,
+press X to filter by type, or b to group by Client. Choose All to clear the
+Client filter. The configuration keys mux and muxes and the AXQL column mux
+are unchanged. Only AgentSwitch owns a managed Session.
+.PP
+Press H and choose a name under Projects or a connection under Clients.
+Enter shows matching live and saved Sessions. The preview shows the distinct
+client count, last visit and last activity when recorded. Local managed
+Session history includes disconnected clients and does not prove ownership
+or a current connection. These sections appear only with data and are
+filters, not concrete Locations. Press H then g to return to All Locations.
+.PP
 In either list, press
 .B m
 and confirm a configured SSH peer with Enter to browse All Locations, including
-saved Sessions without a live Target. This clears Mux and Location filters but
+saved Sessions without a live Location. This clears Client and Location filters but
 keeps State and the Session search. Esc on the Host list cancels.
 The Host count includes hidden Sessions. From All Locations, press Enter to
 focus Sessions, then
 .B t
 for Archived or All + subagents. Choose Host All to remove the host filter.
+.PP
+In Sessions or Locations, press
+.B ;
+(rebindable via
+.B query
+under
+.B [keys]
+in
+.IR config.toml )
+or click the AX / AXQL header to switch modes. AX shows configured Session
+columns; AXQL shows the query projection. Switching does not run a query or
+apply a filter. A semicolon in INSERT is ordinary SQL. The editor opens across
+the top third of the main picker area to the right of the Locations sidebar
+(never covering it), keeping a stable height (~1/3 of the viewport with a
+minimum of 6 rows when space allows, adapting down to 40x12) with live
+syntax highlighting in Neovim and the built-in editor.
+The header names the active editor.
+Under
+.B [axql]
+the default
+.B editor = "auto"
+checks nvim (0.10+), vim, vi and nano in order.
+AX searches PATH, mise shims and common install directories for each.
+Select one name explicitly or choose builtin to skip discovery.
+On failure check PATH and editor startup files; AX falls back to builtin.
+Neovim loads your config, mappings and plugins only when opened.
+.PP
+On Unix, Vim, vi and nano run inline and own the keys until exit.
+Use Esc and :wq in Vim or vi, or Ctrl-O, Enter, Ctrl-X in nano (including macOS Pico).
+AX reads only the saved file after successful exit.
+Review in builtin, then press Ctrl-R at the desired statement or i to reopen.
+Opening a PTY editor cancels pending approvals. Saving never runs SQL.
+.PP
+In Neovim or builtin INSERT, press
+.B Tab
+for AXQL completion,
+.B Ctrl-N
+/
+.B Ctrl-P
+to cycle the bounded suggestions list,
+.B Enter
+or
+.B Ctrl-J
+to insert a newline (bracketed multiline paste is preserved and never executes),
+.B Ctrl-O
+/
+.B Ctrl-S
+to load or save
+.B .axql
+files, and
+.B Shift+Enter
+(CSI-u/Kitty or modifyOtherKeys) or
+.B Ctrl-R
+(fallback) to run the complete statement at the cursor from any line (including
+multiline queries, standalone
+.B ;
+lines, same-line multiple queries, and an omitted final
+.BR ; ).
+Running moves focus to results. Press
+.B e
+to hide or show the editor without leaving results, or
+.B ;
+to return to AX without applying a filter.
+Press Esc for NORMAL, then v or V for VISUAL.
+.B Shift+Enter
+or
+.B Ctrl-R
+runs only the selected text, up to 32 statements in document order.
+In Neovim, NORMAL Tab focuses results. Esc, semicolon and q remain native.
+Use
+.B :w
+to save only the private draft,
+.B :wq
+to save and close,
+.B :q
+to close an unchanged worksheet or
+.B :q!
+to discard unsaved edits. Save or discard before loading another query.
+In the built-in editor, Esc from NORMAL focuses results or closes the editor;
+.B Ctrl-X
+opens a private copy in the external editor selected as for
+.BR "ax query --edit" .
+Save and exit to return without executing or replacing a named query.
+Edited worksheet drafts persist automatically
+across hiding
+.BR AXQL ,
+visiting Sessions, or quitting in
+.I ~/.local/state/ax/axql-draft.json
+(or under
+.BR XDG_STATE_HOME ,
+mode 0600, separate from
+.I config.toml
+and saved
+.I queries/*.axql
+files) and restore exact multiline text and cursor on reopen without executing
+(no per-key disk I/O; intentional empty clears persist; untouched or older
+simultaneous pickers never clobber newer drafts).
+.PP
+.BR J / K
+move down/up among the visible worksheet, results and detail without wrapping.
+Use Normal mode in the built-in editor and Neovim. In Neovim this replaces
+join and lookup only in the AXQL buffer. Vim, vi and nano own keys until exit.
+From results use Ctrl-D/Ctrl-U to scroll detail instead of J/K.
+.PP
+In results, hjkl moves by cell, 0/$ goes to the first/last column, g/G to the
+first/last data row on this page, and d/u moves by half-pages.
+.B v
+selects a rectangle on this page;
+.B V
+selects columns across all pages of the active SELECT (extend with h/l;
+row limits and a 4 MiB copy cap apply).
+.B y
+copies a cell or selection with tabs between columns and newlines between rows.
+On pending writes, y without a selection opens review; visual y only copies.
+In detail use hjkl, 0/$ and g/G to move through rendered text, v for characters,
+V for lines and y to copy. Esc clears either selection.
+Toggle stacked or side-by-side preview with
+.BR | ,
+switch ordered result sets with
+.BR { / } ,
+page the active result with
+.BR [ / ]
+.RB ( p / n ,
+.BR PgUp / PgDn ),
+refresh only the active result with
+.B r
+.RB ( Shift+Enter / Ctrl-R ),
+save only the active SQL with
+.BR s ,
+load with
+.BR o ,
+return to the full draft in
+.B INSERT
+with
+.BR i ,
+.B /
+or
+.BR Tab ,
+open an exact Session-owning row with
+.B Enter
+(or double-click; uses
+.B session_keys
+only, never column names). Press
+.B a
+to filter AX by the active result across pages. Session owners filter Sessions;
+Locations filter the tree with ancestors for context; Hosts limit both pickers.
+Session filters refresh; Location and Host filters retain the selected identities.
+Grouped, DISTINCT and aggregate results cannot be applied. Click a filter or press
+.B Esc
+in AX to restore the previous view. For writes, clear any selection, review the preview and press
+.B y
+then confirm yes to approve only that statement (cancelling or errors stop the
+remaining queue without replaying earlier writes), or back out to native
+Sessions with
+.BR Esc ,
+.B q
+or
+.BR Ctrl-C
+(restoring native cursor, marks, filters, grouping, sorting, columns, and
+preview). Session-bearing results with authorized local or peer
+.B session_keys
+lazily show the same live or transcript preview as the native picker; verified
+local
+.B messages
+rows lazily show exact message content without overfetch or unauthorized remote
+history; unavailable, remote-message, non-Session, aggregated, and mutation rows
+safely display sanitized row detail (on 40x12, hide the editor with
+.B e
+to view results alongside preview).
 .TP
 .BI "ax new" " [--with-args] [--detach --dir PATH [--parent ID] [--host HOST] [--model MODEL]"
 .BI "" " [--yolo] [--target TARGET] [--location-json JSON] [--json]] [HARNESS]"
-Start a new native coding-agent Session in a chosen directory and Target. With
+Start a new native coding-agent Session in a chosen directory and concrete
+Location. With
 .B --detach
-it launches non-interactively in the multiplexer (locally or on a configured
-remote peer) and prints the new Session ID (or JSON with
+it starts the agent without attaching the calling terminal (locally or on a
+configured remote peer) and prints the new Session ID (or JSON with
 .BR --json ).
+For example, ax new --detach --dir "$PWD" --json codex starts Codex in
+the current directory. With no Client available, a managed agent runs headless.
+A shell or an explicit concrete Location requires a Client.
+With multiple Clients enabled, foreground launches and resumes prefer the
+active calling Client unless you choose a destination.
+In config.toml, mux_group names a label key: for example,
+.B mux_group = \(dqteam\(dq
+uses review for a Session labeled team=review. Unset, off or a missing
+label means no group. New Sessions can derive project from the Git
+repository or directory. A local fork can use the source label for
+placement without copying it.
 Use
 .BI --parent " ID"
-for a delegated launch. AX adds the
+for a delegated launch. AgentSwitch adds the
 .B ax.parent
 label with the coordinator's full Session ID. Omit it for ordinary launches.
 Set tag_delegates = false under [advanced] in config.toml to disable tagging.
@@ -67,43 +772,394 @@ If labeling fails after launch, verify the printed identity and repair the
 label with ax tag rather than launching twice.
 .TP
 .BI "ax " "HARNESS [ARGS...]"
-Launch a configured harness directly in the current terminal while recording
-live ownership.
+Launch a configured harness in the current terminal.
 .TP
 .BI "ax attach" " [--detach] [--host HOST] [HOST/]ID [--args FLAGS] [--yolo]"
-.BI "" " [--restore-target]"
-Focus a running Session pane or resume a saved Session in its native CLI.
+Always stay inline in this terminal for a live managed Session, even inside
+a Client or split (unlike picker reuse-first/split/parent routing).
+Pass one ID at a time. A pane or process reference is not saved history.
+For an unmanaged Session, visit its verified native pane where supported.
+For a stopped Session, resume saved history in its native CLI.
+Use the Session ID here rather than passing a native resume selector
+to a new launch. If the harness still has the Session open, return to
+its terminal or close it before retrying.
 Pass
 .B --detach
-to resume non-interactively in the background multiplexer.
+to resume without attaching this terminal. On an already live managed run,
+plain detached attach does not open or steer a client.
+Noninteractive focus requests refuse managed Sessions.
+Only the detached form accepts
+.B --restore-target
+to request the saved concrete Location.
 .TP
 .BI "ax current" " [--last] [--yank] [--json]"
-Print the verified Session ID in the calling pane.
+Print the verified Session ID for the calling agent or pane.
+A tool inside a managed agent does not need an attached viewer.
+For automation require source origin and live true; never substitute
+the last opened Session for a missing or ambiguous origin.
 .B --last
 falls back to the last opened Session.
 .B --yank
 also copies the ID to the clipboard. The JSON source is origin or last_opened.
+The Tern Copy Session ID shortcut requires stable focus and uses the last
+opened Session only at a verified shell prompt. After updating, regenerate
+the plugin with ax bindings launcher tern.
 .TP
 .BI "ax list" " [--all] [--archived] [--group NAME] [--federated] [--json]"
 List local Sessions (add
 .B --federated
 to include configured 1-hop SSH peers).
+In JSON, pane- references identify unlinked foreground agents and proc-run-
+references identify live managed processes without a confirmed conversation.
+Neither is a resumable Session ID. An observed_only row grants no input.
+A matching directory, title or start time does not link a pane to saved history.
+Visit the live row instead. If ownership cannot be verified, quit the agent
+in its original terminal.
+Check capabilities with
+.B ax inspect ID --json
+before acting.
 .TP
 .BI "ax search" " QUERY [--json]"
 Full-text search across saved transcripts.
 .TP
+.BI "ax query" " [QUERY | -f FILE | --saved NAME | --list | --edit NAME] [--host NAME | --local]"
+.BI "" " [--format table|json|csv] [--page-size N] [--cursor TOKEN | --all-pages]"
+.BI "" " [--confirm TOKEN]"
+Run AgentSwitch Query Language (AXQL) statements against authorized snapshots of core
+tables
+.BR sessions ,
+.BR locations ,
+.BR hosts ,
+.BR messages ,
+and
+.B session_locations
+(one row per verified live attachment, zero when detached), plus built-in
+read-only views
+.BR session_activity ,
+.BR location_occupancy ,
+and
+.BR host_summary .
+.B SELECT DISTINCT
+returns unique projected rows before paging. Order by a projected column
+or expression. These rows cannot open a Session.
+AXQL embeds read-only SQLite. Use one SELECT, including WITH, joins,
+subqueries, UNION, CASE, JSON, GROUP BY, aggregates and window functions.
+AXQL adds AGO, UTC durations, ILIKE, bare patterns and QUALIFY.
+No database path, ATTACH, PRAGMA, extension loading or raw SQL writes.
+AX lifecycle commands require separate previews and confirmations.
+Generic results (\fBentity: query\fR) have no AX identity, even if a projected
+column is named key. Inspect each cell of an \fBunknown\fR column; its type
+can vary by row.
+.PP
+In LIKE and ILIKE, quoted % matches any length and _ matches one character.
+Use \fBname = 'a_b'\fR for literal text or
+\fBname LIKE 'a!_%' ESCAPE '!'\fR for a literal underscore before a wildcard.
+Bare \fBLIKE %term%\fR uses backslash escapes.
+Review old queries before use: AX blocks ambiguous patterns in saved files,
+regular files redirected to stdin, old drafts and enabled picker presets.
+Rewrite the comparison or prefix the reviewed SQL with
+.B /* ax:sqlite */
+and save again. Check pipes, scripts and API requests separately.
+Pre-release field names (\fBsessions.target\fR, \fBlocations.target\fR,
+\fBlocations.is_target\fR, and \fBsessions.last_*\fR) have no aliases; use
+\fBsessions.location\fR, \fBlocations.path\fR, \fBlocations.kind\fR
+(\fB'parent'\fR or \fB'concrete'\fR), and \fBsession_activity\fR, and update
+saved \fB.axql\fR files with \fB--list\fR and \fB--edit\fR.
+Every AXQL table and view has one id. Replace key with id in saved SQL;
+AX does not rewrite it. Session IDs include host/ on peer reads.
+Join messages.session_id and session_locations.session_id to sessions.id.
+Join location_id and preferred_location_id to locations.id. Views share the
+base table id. Use locations.parent_location_id for the parent Location;
+locations.parent_id is native. Sessions use parent_id for native subagents.
+Use the same host/id in a peer UPDATE as in SELECT; ON or the host option
+selects the peer. Check the preview before confirming. Remote writes and
+transcript queries require matching AXQL schemas on both hosts.
+To find the last prompt per Session without confusing it with later activity:
+.PP
+.nf
+ax query --local 'SELECT id, name, last_user_timestamp, last_user_message
+  FROM session_activity
+  WHERE last_user_timestamp IS NOT NULL
+  ORDER BY last_user_timestamp DESC LIMIT 20'
+.fi
+.PP
+Any query referencing
+.B messages
+or
+.B session_activity
+(including joins, subqueries and CTEs) requires
+.B transcript:read
+on scoped clients and stays local unless
+.B --host NAME
+targets one upgraded peer.
+Non-aggregated queries whose base (left) source is
+.BR sessions ,
+.BR messages ,
+.BR session_activity ,
+or
+.B session_locations
+emit
+.B session_keys
+for the unambiguous owning Session; grouped/aggregated queries (which may report
+\fBaggregated: true\fR) and non-Session tables/views omit \fBsession_keys\fR
+and are display-only (not actionable as Sessions).
+A user turn can be a delegated instruction. Filtering
+.B messages
+by
+.B origin = 'human'
+excludes messages without reliable attribution.
+By default, non-transcript queries inspect this host and reachable authorized
+peers. Unavailable peers contribute no Sessions, attachments, or Locations, and
+summary view counts (\fBlocation_occupancy\fR, \fBhost_summary\fR) reflect only
+visible rows in scope.
+.B ax query 'SELECT * FROM hosts;'
+also lists disconnected and removed machines since AX began recording verified
+contacts. Earlier registrations alone do not count. Contact times are UTC or
+NULL if unknown. History never supplies routing addresses.
+.B --local
+returns only the local host without contacting peers.
+.B --host NAME
+targets a single host (\fBlocal\fR or a configured Relay or SSH peer name); for
+remote
+.B CREATE LOCATION
+and
+.B UPDATE
+statements,
+.B --host NAME
+is equivalent to appending SQL
+.B ON '<host>'
+(conflicting hosts or combining a remote host with
+.B --local
+is rejected).
+Repeat
+.B --local
+or
+.B --host
+with
+.B --cursor
+or
+.BR --confirm .
+Row bounds default to 5,000 (\fBSELECT\fR), 500 (\fBUPDATE\fR or \fBDELETE\fR), and 20
+(placement) and can be configured under
+.B [axql]
+in
+.I config.toml
+(hard ceilings 100,000, 10,000, and 500).
+Pass an inline query (use
+.B --
+before queries beginning with a
+.B --
+comment), read a local file with
+.BR "-f FILE" " (" -
+reads stdin), run a saved query with
+.BR "--saved NAME" ,
+or pipe a query on stdin.
+Saved queries live privately under
+.I ~/.config/ax/queries/NAME.axql
+(or
+.I queries/
+beside
+.BR AX_CONFIG );
+pass names without the
+.B .axql
+extension.
+Inline queries,
+.B -f
+files, stdin, and saved
+.B .axql
+files are each bounded to 8 KiB (matching the AXQL engine limit).
+Symlinks and non-regular files are refused.
+Use
+.B --list
+to list saved query names and
+.B --edit NAME
+to create or edit a saved query atomically in your native editor
+.RB ( VISUAL ,
+then
+.BR EDITOR ,
+then
+.BR nvim ,
+.BR vim ,
+.BR vi ,
+.BR nano ;
+literal executable and arguments only, with no shell interpolation).
+Output defaults to
+.BR table ,
+with exact machine-readable
+.B json
+.RB ( --json
+shorthand) and RFC 4180
+.B csv
+formats.
+Use
+.B --page-size
+with
+.B --cursor
+to step across pages, or
+.B --all-pages
+to combine every page atomically into one output (writing one CSV header or one JSON document only after the final page succeeds; nothing is written to stdout on a mid-stream error).
+.PP
+.B CREATE LOCATION 'axql_test';
+previews creating a parent in the local Client.
+With multiple active Clients, qualify the name, for example
+.BR 'tmux::axql_test' .
+Placement requires a WHERE clause or ORDER BY with LIMIT, with at most 20 Sessions.
+After confirming creation, preview placement separately:
+.PP
+.EX
+ax query --local "UPDATE sessions SET location = 'axql_test' ORDER BY created_timestamp ASC LIMIT 5;"
+.EE
+.PP
+This selects by creation time, not recent activity. Archived Sessions are included.
+Placement can resume stopped harnesses in separate child concrete Locations.
+A live managed Session requires an existing attachment at the destination.
+Review the proposed actions and repeat the exact statement and scope with
+.B --confirm TOKEN
+only for an approved preview. Inspect actual Locations after any partial failure.
+.PP
+.B UPDATE sessions SET status = 'archived'|'closed' WHERE ...
+previews matched stopped saved Sessions by default
+.RB ( applied:
+0) without stopping harnesses, closing panes, or deleting transcripts.
+.B UPDATE sessions SET name/group/labels/archived = ... WHERE ...
+previews batch metadata edits on saved Sessions without stopping harnesses or
+touching transcripts (set
+.BR name ,
+.BR group ,
+or
+.B labels
+to
+.B NULL
+to clear; duplicate label keys with conflicting values,
+.BR "ORDER BY" ,
+.BR LIMIT ,
+and mixing with
+.B status
+or
+.B location
+are rejected; responses report
+.B unchanged
+alongside
+.BR total ).
+.B DELETE FROM sessions WHERE id = 'FULL_ID'
+and
+.B DELETE FROM locations WHERE id = 'EXACT_ID'
+preview removal of local AX records only. Use exact id literals
+with equality or IN. Only stopped saved Sessions and unused closed concrete
+Locations qualify. This never stops processes, closes windows or erases
+native transcripts. Use archive for routine cleanup.
+To apply any
+.BR "CREATE LOCATION" ,
+.B UPDATE
+or
+.B DELETE
+preview, re-run the same statement and host scope with the single-use
+.B --confirm TOKEN
+fingerprint from the preview.
+Remote writes via
+.B ON '<host>'
+or
+.B --host NAME
+require caller
+.B remote:write
+plus
+.B batch:write
+and the action's domain scope, honor the receiving peer's
+.B [peer_policy]
+intersected with caller scopes (strict 1-hop), and wrap the peer token in a
+node-ID-pinned
+.B axqlr1.
+confirmation envelope.
+Ineligible rows (including live rows for status archiving, native panes,
+observed-only rows, and ambiguous Sessions) are rejected fail-closed.
+If part of a confirmed batch fails after the token is consumed,
+.B ax query
+exits nonzero and reports the applied count and failed Session keys (and structured
+.B axql_partial
+JSON with
+.BR --format " json" );
+inspect state and re-run preview for any remaining Sessions.
+If a cursor or confirmation token expires or state changes, re-run from page 1 or re-run the preview.
+.TP
 .BI "ax preview" " [HOST/]ID"
 Print a formatted summary or live screen preview without focusing the pane.
+.TP
+.BI "ax inspect" " [--host HOST] [HOST/]ID [--json]"
+Check the Session identity, state, managed run, verified viewers and
+available actions without joining the terminal.
+The viewer count excludes Web connections.
+With an updated local supervisor,
+.B --json
+includes client_registry when available. Compare client_count (distinct clients
+across runs) with connected_count (currently attached). The clients list,
+creator when known, last_visit and last_interaction describe broker activity,
+not authorization. Client records and events omit pid and native location.
+Opaque IDs and transport kinds identify clients, not people or input routes.
+Events include a time and run_id. With a current supervisor, only a
+successful terminal stream join sets last_visit, even if a later Rex app
+switch fails. Only accepted input sets last_interaction.
+Focus, scrolling and preference changes set neither. Missing history
+means unknown. Reattaching does not upgrade a running supervisor.
+Events and drafts are HTTP capabilities, not CLI or MCP operations.
+Recheck after a conversation change or restart.
 .TP
 .BI "ax read" " [HOST/]ID [--since N] [--limit N] [--format json|text]"
 .BI "" " [--follow] [--timeout DUR]"
 Read normalized conversation turns from a Session transcript.
+Save the JSON cursor before sending.
+Read with
+.B --since N
+and no limit to catch fast replies without skipping earlier turns.
+Terminal screen text is not a saved assistant reply.
 .TP
-.BI "ax send" " [HOST/]ID [--stdin] [--no-enter] [--interrupt] [-- TEXT...]"
-Deliver input or Ctrl-C to a running Session through its multiplexer.
+.BI "ax send" " [--no-resume] [HOST/]ID [--stdin] [--no-enter] [--interrupt] [-- TEXT...]"
+Deliver input or Ctrl-C to a verified live Session.
+Managed Sessions do not need an attached pane.
+By default the text is submitted.
+.B --no-resume
+requires an already live Session. Older SSH peers reject this option rather than resuming a stopped Session.
+.B --no-enter
+stages text in the shared native prompt, not a private chat draft.
+.B --interrupt
+interrupts the agent for everyone.
+If delivery is uncertain, check the prompt and saved turns before retrying.
+.TP
+.BI "ax respond" " [HOST/]ID --run-id R --prompt-id P --challenge C"
+.BI "" " --choice once|reject [--json]"
+Answer a verified permission request only when
+.B ax inspect ID --json
+reports capabilities.respond.
+Review the action and resources first.
+Use run_id, prompt.id and prompt.challenge from the same inspection.
+Choose once to allow that request only, or reject to decline.
+This does not toggle permission mode.
+See AX_OPENCODE_RESPOND below.
+Use the native harness where unsupported.
+After a stale or uncertain reply, inspect again; never resend automatically.
 .TP
 .BI "ax permissions" " [--host HOST] [HOST/]ID on|off"
 Toggle YOLO permission bypass mode on a verified Session.
+A restart requires an unambiguous saved source and a usable resume command.
+For duplicate histories, use ax config stores on the agent host.
+For Claude Code, Codex or OpenCode under Node, the running script must
+match the configured file, not just its name.
+Before a managed restart, finish work, verify saved idle history and
+copy unsent text. A managed restart requires a ready foreground PTY
+with no detected draft and no new input during preflight. If the supervisor
+lacks these checks, quit normally and change permissions on stopped history.
+Clients disconnect. AgentSwitch does not respawn
+their terminals. Check the new run_id with
+.B ax inspect ID --json
+and explicitly rejoin from each desired terminal with
+.BR "ax attach ID" .
+With Oh My Pi (OMP 19.8.6), on and
+.B --yolo
+request --approval-mode=yolo; off requests --approval-mode=always-ask.
+Ordinary launches inherit OMP settings. The badge shows explicit bypass
+flags, including --auto-approve, not inherited policy.
+Use U in the picker or Y on Web. Changing a live OMP Session restarts it
+and requires saved history, a verified idle managed run and an empty editor.
+If refused, save and quit OMP normally before resuming the saved ID.
 .TP
 .BI "ax tag" " [HOST/]ID [--name NAME] [--group GROUP] [--add-label K=V]"
 .BI "" " [--rm-label K]"
@@ -136,53 +1192,285 @@ in the picker). Enter opens an archive but restores from the Session list.
 Use
 .B p
 to preview a Session instead.
+Close the explorer to see restored Sessions in the picker. Reopen it if
+the configured backup location changes while browsing.
 .TP
 .BI "ax backup verify" " FILE [--from STORE]"
-Check the manifest and Session digests. Stop on errors or reported omissions.
+Check each Session's SHA-256 digest, identity and summary against the manifest.
+This does not authenticate the archive. Stop on errors or reported omissions.
 .TP
 .BI "ax backup inspect" " FILE [--from STORE] [--session ID] [--json]"
-List Sessions in an archive or display one conversation.
+List Sessions from the manifest or check and display one conversation.
 .TP
 .BI "ax backup restore" " FILE [--from STORE] (--session ID | --all) [--dry-run]"
 Restore to local harness stores, not project files or running processes.
+A partial restore keeps successful writes. Check the results before retrying.
 Start with
 .B --dry-run
 to check the plan. Select linked children with their parent.
 Existing IDs are skipped by default;
 .B --on-conflict fork
-keeps both copies. Overwrite refuses active Sessions.
+keeps both copies. Restore keeps compatible IDs and assigns a new ID when
+the destination requires another format. Use
+.B --json
+to see the full restored_id after writing. A dry run does not reserve it.
+.B --on-conflict overwrite
+refuses incompatible IDs and active Sessions, including those still claimed
+during a conversation switch. Stop OMP before overwriting its journal. If AgentSwitch
+cannot rule out a writer, it refuses the overwrite even without omp on PATH.
+On macOS, keep OMP closed until restore finishes. Overwrite requires an
+atomic exchange at the same path. Otherwise use
+.BR "--on-conflict fork" .
+After an exchange, check the adjacent
+.B *.jsonl.ax-old-*
+file for late writes before resuming. This is the previous journal on
+success or the attempted replacement after rollback. The CLI reports
+its path (recovery_path in JSON). Protect both files until you have
+recovered any missing history. AgentSwitch does not delete recovery files.
 See
 .B ax backup --help
 for other selectors, directory remapping and conversion options.
 .TP
 .BI "ax kill" " [HOST/]ID..."
-Stop a running Session process and close its pane.
+Stop the agent for all viewers. To leave only your managed terminal viewer,
+press Ctrl+] instead.
 .TP
-.BI "ax move" " [--to TARGET] [--tag K=V] [--group GROUP] [ID...]"
-Move live Session windows into another multiplexer Target.
+.BI "ax move" " [--to NAME | --location-json JSON] [--tag K=V] [--run GROUP] [ID...]"
+On a live local managed Session, change only the display preference (Prefer
+Location).
+In Sessions press M and select a verified attached concrete Location of the
+same run.
+For several managed Sessions, select a concrete Location shared by all of them.
+No client is created, moved, focused or modified. This is not a visit.
+A parent or New Location is not an attachment. For a headless run or an
+additional Location, first run
+.B ax attach ID
+in the desired terminal and leave it attached. Enable the relevant Clients
+for discovery and refresh inventory.
+.PP
+For example,
+.B ax move ID --to tern::Review
+requires exactly one matching attached concrete Location in the Tern session
+Review.
+For an exact concrete Location pass instance, session_id and window_id from
+.B ax list --json
+as one JSON object to --location-json. If the address is missing, stale
+or ambiguous, inspect run_id, location_keys and preferred_location_key with
+.B ax inspect ID --json
+before retrying. In the picker, scroll Move failed with Up and Down.
+Esc returns without retrying. Only failed Sessions stay marked.
+Unmanaged panes (Move to Location) require --to within their own Client. Without
+explicit IDs the tag value or group supplies the default name. In tmux the
+unqualified prefix is ax-. Stopped Sessions and ambiguous matches are skipped.
+A partial failure exits nonzero. The older --group spelling also works.
 .TP
 .BI "ax convert" " ID --to HARNESS [--dir PATH] [--allow-loss] [--json]"
-Convert a Session's active branch into another harness format.
+Convert a Session's active branch into another harness format with a new
+destination ID, such as a UUID for Pi or OMP or a ses_ ID for OpenCode.
+.TP
+.BI "ax fork" " ID [--to HARNESS] [--to-host HOST] [--no-launch]"
+Copy a saved Session and launch the copy unless
+.B --no-launch
+is set. Forks require lossless conversion by default. Only an explicit
+.B allow_loss: true
+in HTTP or MCP permits conversion loss. An omitted or false value keeps
+the strict policy. If an older destination connector cannot enforce it,
+AX refuses before writing. Upgrade that connector before retrying.
 .TP
 .BI "ax serve" " [--listen ADDR] [--metrics-listen ADDR] [--unix PATH]"
 .BI "" " [--log-level error|info|debug] [--allow-remote] [--read-only]"
-.BI "" " [--no-terminal] [--no-ui]"
-Start the optional HTTP/SSE API and browser/mobile PWA viewport. Use
+.BI "" " [--scopes SCOPES] [--no-terminal] [--no-ui]"
+Start the optional HTTP/SSE API and browser/mobile PWA viewport.
+Restrict API permissions with
+.B --scopes SCOPES
+(comma-separated or repeatable; overrides
+.BR "[server].scopes" ),
+per-account
+.B [[server.user]].scopes
+and per-SSO-user
+.B [server.sso].user_scopes
+across the canonical scopes
+.RB ( read ,
+.BR transcript:read ,
+.BR metadata:write ,
+.BR session:interact ,
+.BR session:lifecycle ,
+.BR location:write ,
+.BR batch:write ,
+.BR remote:write ,
+or
+.B *
+/
+.BR all ;
+.B [server.sso].scopes
+remains OAuth2/OIDC provider scopes).
+Authenticated
+.BR /api/v1/health ,
+.BR /api/v1/auth ,
+and
+.B /api/v1/contract
+report the caller's effective
+.B scopes
+array.
+Peer mutations also require
+.B remote:write
+and honor the receiving peer's
+.B [peer_policy]
+(returning 403 on policy denial and 503 when offline).
+.B POST /api/v1/locations
+and
+.B POST /api/v1/locations/action
+accept an optional
+.B host
+field for 1-hop Relay and SSH peers, and
+.B POST /api/v1/query
+accepts optional
+.B host
+for remote AXQL.
+In Locations, Projects and Clients filter Sessions without moving them.
+Use Project in Session actions to set a saved local Session's project
+(write access required); submit a blank name to clear it.
+Clients shows local visit and interaction history. Reopen for current counts.
+The sidebar includes up to 32 client IDs per Session, not live connections.
+Go to Location (L by default; config key go_to_target) reveals the preferred
+live concrete Location without visiting.
+Web follows the initial native Session ID for a verified launch, not later
+conversation switches. A PTY resume refuses a competing start. Refresh
+and reopen the intended run. Whole-window tmux streams disconnect if
+pane membership changes.
+With write and terminal access, open a managed Session's PTY even without a
+Location.
+Use the Session, not Focus on host or a native stream of another client.
+Web Stop and permission changes require the selected managed run.
+Update the agent host and connector before the gateway; an older peer can
+show a Session without supporting these controls.
+If Web cannot verify live chat input, Retry checks again without sending the draft.
+M (Prefer Location) requires an existing local attachment to the same run.
+The HTTP move request requires preference_only true, run_id and an exact
+attached destination for a managed Session.
+Locations remain browsable, but AgentSwitch refuses native focus, rename,
+move, reorder, swap and close actions affecting a managed client's concrete
+Location, including rename or close of a containing parent. A tmux window
+containing a managed client cannot be streamed as a whole or have its layout
+changed.
+Web stores a random client ID in site storage for managed Session attribution.
+Clearing that storage resets the ID. Inspect on the agent host with
+.BR "ax inspect ID --json" .
+A client ID is not proof of a user's identity or authority.
+Use
 .B ax serve hash-password
 to generate a PBKDF2-SHA256 hash for
 .B [[server.user]]
 entries.
 .TP
-.BI "ax mcp" " [--read-only]"
-Serve AgentSwitch tools over Model Context Protocol stdio JSON-RPC.
+.BI "ax mcp" " [--read-only] [--scopes SCOPES]"
+Serve capability-scoped AgentSwitch tools over Model Context Protocol stdio
+JSON-RPC 2.0 (2024-11-05).
+Defaults come from
+.B [mcp]
+in
+.I config.toml
+(\fBread_only\fR and \fBscopes\fR);
+.B --scopes SCOPES
+(comma-separated or repeatable) overrides
+.BR [mcp] ,
+and
+.B --read-only
+always forces read-only mode.
+Read tools (\fBread\fR):
+.BR ax_list_sessions ,
+.BR ax_query_schema ,
+.BR ax_query ,
+.BR ax_search_transcripts ,
+.BR ax_inspect_session ,
+.BR ax_read_turns ,
+.BR ax_list_locations ,
+.BR ax_list_adapters ,
+and
+.BR ax_metrics .
+Scope-gated write tools:
+.BR ax_focus_session ,
+.BR ax_send_message ,
+and
+.B ax_respond
+(\fBsession:interact\fR);
+.B ax_update_metadata
+(\fBmetadata:write\fR);
+.BR ax_launch_session ,
+.BR ax_resume_session ,
+.BR ax_move_session ,
+.BR ax_fork_session ,
+and
+.B ax_kill_session
+(\fBsession:lifecycle\fR);
+.B ax_create_location
+and
+.B ax_change_location
+(\fBlocation:write\fR).
+Peer mutations additionally require
+.B remote:write
+and the receiving peer's
+.BR [peer_policy] .
+.PP
+Call
+.B ax_query_schema
+with {} to inspect the caller's authorized AXQL entities, fields,
+.B [axql]
+row bounds, and
+.BR support.scopes .
+.B ax_query
+accepts
+.B query
+plus optional
+.BR host ,
+.BR local_only ,
+.BR page_size
+(default 100, maximum 500),
+.BR cursor ,
+and (when granted
+.B batch:write
+plus the action's domain scope) a single-use
+.B confirm
+token from a preceding
+.BR "CREATE LOCATION" ,
+.B UPDATE
+or local
+.B DELETE
+preview.
+For example:
+.nf
+{"query":"SELECT id, status FROM sessions ORDER BY id LIMIT 10","local_only":true}
+.fi
+Omit local_only to include configured peers. Location keys and instances are
+opaque. The owner's private host history is excluded.
+Repeat the same query and scope with next_cursor as cursor; if stale, restart
+without cursor.
+.TP
+.BI "ax acp" " ID"
+Serve Agent Client Protocol v1 over stdio for one already live local
+managed Session. See SESSION CLIENTS below.
 .TP
 .BI "ax host" " register|deregister ..."
 Manage local host registry overrides for 1-hop SSH peers.
 .TP
-.BI "ax bindings" " status|apply|off"
-Inspect or translate observed multiplexer shortcuts across tmux, Herdr TUI,
-Herdr Desktop, and Zellij. Use ax bindings apply tmux tern to install the
-local Tern window plugin with translated shortcuts on macOS.
+.BI "ax bindings" " status [[FROM] TO] | apply FROM [TO] | launcher TO | on | off"
+Preview or install native shortcuts. For example, preview with
+.B ax bindings status tmux rex
+before running
+.BR "ax bindings apply tmux rex" .
+Use
+.B ax bindings launcher rex
+for the picker alone or
+.B ax bindings apply tmux tern
+for the local Tern window plugin with translated shortcuts on macOS.
+Other Client names include zellij, herdr (TUI) and herdr-app (Desktop).
+Test each supported gesture in the destination. Rex tab, session, split,
+zoom, palette and switcher shortcuts need the app. The tmux last-pane
+shortcut switches between recent panes in the same Rex window.
+Review partial mappings before applying: Rex close actions do not
+reproduce tmux confirmation prompts, alert navigation cycles all tabs,
+and copy-mode -u does not page up. Arbitrary Lua, tmux command strings
+and per-client overrides do not transfer.
 .TP
 .BI "ax adapter" " list|probe|check"
 Inspect built-in and configured external JSON-RPC adapters.
@@ -238,6 +1526,293 @@ compares the local build with master. Rebuild source installs from the desired
 revision. Use your package manager for system packages or
 .B go install
 for Go installs.
+.TP
+.BI "ax supervisor status" " [ID] [--json]"
+Strictly read-only inspection of local AX-managed supervisors on macOS and
+Linux (never writes probe files or stops processes).
+Reports the installed
+.B ax
+build metadata alongside each running supervisor's attested version, commit,
+protocol, binary SHA-256 digest, viewer count, eligibility
+(\fBup_to_date\fR, \fBpreview_required\fR, or \fBblocked\fR), pending live
+preview checks, redacted preserved-mode summary, blockers and manual recovery
+guidance. Source
+.B git describe
+versions (such as \fBv0.10.5-478-g...\fR) sort after their base tag to avoid
+accidental downgrades. Legacy supervisors that predate build metadata are
+reported explicitly as
+.B unknown
+without guessing. Pass one full local Session ID (no prefixes, remote hosts or
+pane/proc handles) to inspect a single managed run.
+.TP
+.BI "ax supervisor upgrade" " ID --run-id RUN_ID [--dry-run] [--confirm TOKEN] [--json]"
+Perform a guarded same-Session cold-resume upgrade of one local AX-managed
+supervisor onto the currently installed
+.B ax
+binary. Requires one full local Session ID and the pinned 32-character hex
+.B --run-id
+from
+.BR "ax supervisor status" .
+Without
+.B --confirm
+(or with
+.BR --dry-run ),
+runs full live preflight (including OMP held-lease and editor/queue checks)
+and prints a safe redacted summary of preserved modes plus a confirmation
+token bound to the exact run, input sequence and saved transcript/database
+state without stopping anything. Any later input or transcript change
+invalidates the token.
+The native resume command must select the exact saved Session.
+If AX cannot prove that identity, for example with a custom command that
+continues the latest conversation, it refuses before stopping the run.
+Passing
+.B --confirm TOKEN
+re-verifies preflight under per-Session locks, checks identity, PID, PTY
+readiness, absence of drafts, idle feed and input sequence, then cold-resumes
+the exact same Session onto the installed supervisor while preserving verified
+flags, permission modes, store environment, working directory, history and
+identity.
+Current supervisors send SIGTERM to the private harness process group
+without escalating to SIGKILL. If the group has not exited within three
+seconds, no replacement starts. The Session stays claimed until the group
+exits. Older supervisors retain their own cleanup behavior and may kill
+remaining workers after the leader exits.
+Legacy OMP supervisors that implement fail-closed
+.B stop_omp_ready
+can also be upgraded after explicit confirmation when every identity,
+readiness, lease, editor/queue and argument check proves safe (their running
+version remains reported as
+.B unknown
+without downgrade assumptions); all other legacy supervisors refuse cleanly
+without falling back to unguarded stop.
+Refuses without stopping anything for active, waiting, pending-permission,
+unverifiable OpenCode prompt state, draft-bearing, non-resumable, ambiguous,
+unmanaged, stale-run, self-hosted, custom-shell, already-current, ahead
+(downgrade) or switched runs. Existing viewers disconnect and must reattach
+with
+.BR "ax attach ID" .
+On SIGTERM timeout, uncertain stop outcome or post-stop failure, reports exact
+stop/start state and manual recovery steps without blind retry.
+.SH SESSION CLIENTS
+Scripts and applications can use
+.B ax serve --no-ui
+without a Client or a terminal connection.
+By default the server listens on 127.0.0.1:7742.
+Use HTTP Bearer authentication with the server token.
+.B --read-only
+blocks changes and interactive terminals;
+.B --scopes SCOPES
+restricts routes and AXQL actions to specific capability scopes;
+.B --no-terminal
+disables terminal access but does not make the API read-only.
+.PP
+Under /api/v1, authenticated GET /contract describes v1 compatibility,
+values, cursors, delivery outcomes and the caller's effective scopes, even for
+read-only clients.
+List Sessions with GET /sessions, or run AXQL queries with
+POST /api/v1/query (with GET /api/v1/query/schema and POST /api/v1/query/complete
+for capability-filtered schema and contextual completion; optional host targets
+a 1-hop peer; writes require batch:write plus the action's domain scope and
+remote:write for peers, otherwise returning 403).
+Use the full unqualified ID and ?host=local or ?host=NAME on each
+/sessions/{id} route. Check /sessions/{id}/inspect for the current run
+and capabilities. Missing flags mean unavailable. Inspection is not a lock.
+.SS History and recovery
+GET /sessions/{id}/turns returns a recent window by default.
+GET /sessions/{id}/events streams replacement tails and optional live updates.
+Local OMP chat can show saved turns before the next inventory refresh
+.RB ( --poll ,
+default 1.5s), including in read-only mode.
+Reconnect with Last-Event-ID from the last applied history event.
+On reset, discard provisional text and check the Session again.
+With capabilities.history_pages, rebuild saved history from
+/sessions/{id}/turns?host=local&after=0.
+Only indexed local history with a supported reader advertises paging.
+Use each returned cursor as after while more is true.
+Restart from zero on a changed history prefix (409).
+Without paging, label the recent window incomplete.
+Never interchange page cursors, stream IDs and numeric
+.B ax read
+cursors.
+.SS Run-pinned input
+For a live local managed Session on a writable server, check
+capabilities.run_input and the specific send or interrupt flag.
+POST to /sessions/{id}/send?host=local with the inspected run_id,
+a fresh request_id UUID and either text with explicit enter=true or
+interrupt=true alone. Do not request resume.
+The pin prevents resume and fallback. Without it, sends address the Session.
+Staging (enter=false) edits the shared prompt and requires separate checks.
+.PP
+A successful delivery of submitted, staged or interrupted reports dispatch,
+not an agent reply. Verify saved turns.
+On rejected input, inspect again; never remove a stale pin.
+On a staging error, unknown delivery or disconnect, check the native
+prompt and history before further input. Do not replay automatically.
+.SS JavaScript SDK and watcher
+From the source root with Node.js 22+ and npm, run
+.B npm pack ./internal/serve/ui/js
+and install the resulting tarball with npm install in a separate directory.
+Copy examples/session-watch.mjs there under examples/.
+The SDK's recent() reads a tail; turns() reads forward pages only.
+Use a private shell with AX_URL set to the server origin without /api/v1
+and AX_TOKEN to its bearer token. With
+.B ax serve --read-only --no-ui
+running, use
+.B node examples/session-watch.mjs local ID
+or substitute the configured peer name for local.
+Append --once for up to 20 recent turns. Otherwise the watcher follows
+events or polls and refreshes recent turns after a reset.
+Ctrl-C stops only the watcher. See API.md for
+.B @agentswitch/sdk
+examples and recovery.
+.SS ACP editors
+Use
+.B ax list --json
+and
+.B ax inspect ID --json
+to check the full local Session ID, harness and live managed run.
+Configure the editor to start
+.B ax acp ID
+as its stdio agent under the same account. No HTTP server is required.
+Use session/new to connect or session/load with the same ID to replay
+saved messages. Pass an absolute cwd and an empty mcpServers array.
+Neither starts an agent. Use one writer and one text prompt at a time.
+.PP
+With acpx installed, only on explicit request, set ID to the verified
+full local ID and send one prompt from the project directory:
+.PP
+.nf
+acpx --agent "ax acp $ID" exec "Summarize the last result"
+.fi
+.PP
+Choose an idle run with saved native history and a harness that reports
+turn completion. The bridge requires a matching user echo, assistant
+text and a fresh turn-end signal. Leave automatic retries off.
+Cancellation can interrupt work for all viewers; disconnecting leaves
+the agent running. On a run change or ambiguous result, inspect and
+read saved turns before reconnecting. Handle approvals in the harness.
+.SH SUPERLOGICAL REX
+Run
+.B ax
+in a local Rex terminal. AgentSwitch uses a running server on a Unix socket
+owned by the current user and the stock
+.B rex
+CLI on PATH or in the standard macOS Rex Server bundle.
+Set
+.B mux = \(dqrex\(dq
+in config.toml for Rex alone or
+.B mux = \(dqall\(dq
+to include other active local Clients.
+.PP
+In Sessions, press
+.B \(rs
+to show the Location column if hidden. Live Rex concrete Locations display as
+.BR "session / window" .
+Filtering and sorting use the full path. Matching numbers distinguish
+duplicate paths in the table and Locations; they are not window IDs.
+Press L to reveal the exact concrete Location even when its name is clipped.
+.PP
+Press H for Locations. A concrete Rex Location is a session and window on one
+server.
+Press c on a window to launch there, or on a session to create a window there.
+Press Enter to show Sessions or focus a shell-only window.
+Closing a window closes every block in it.
+Location changes affecting a managed client are refused.
+Automatic switching for explicit launches or native focus requires Remote
+Control in the Rex app (off by default).
+.PP
+After New session (c or C), if the picker reports Viewer created,
+press q and select the displayed session and window manually.
+Esc returns to the picker. Enter in this message does not repeat the launch.
+If launch was not confirmed, inspect the Location and
+.B ax list --json
+before starting another Session.
+.PP
+Install or refresh the shortcut with
+.BR "ax bindings launcher rex" .
+Press Ctrl-S then a to open the picker in a centered floating layer.
+With Rex enabled, Enter or E on one live managed Session (including a direct
+SSH peer) from the floating popup or direct
+.B ax
+/
+.B ax pick
+follows MANAGED SESSIONS above: reuse checks the invoking Rex folder (session)
+first and can cross to another session on the same server only for the verified
+invoking app with no other app attached and Remote Control enabled; unopened
+visits use the calling split pane or open a new tab in the calling Rex session.
+Ctrl+] detaches only this connection.
+In-session server focus works without Remote Control; if the app stays on the
+old tab, select the destination manually. On a source, handoff, run or focus
+error, inspect the split or tabs before retrying (no retry or popup fallback).
+.PP
+If the picker loses focus before an explicit launch, creation can be skipped.
+Reopen the picker in the intended window.
+The launcher passes the source block in
+.BR AX_REX_ORIGIN .
+Do not set this variable yourself. In the source terminal, check the native IDs with
+.BR "rex --autostart=false whoami --json" .
+A block ID is not an agent Session ID. Use
+.B ax list --json
+to find the verified Session before sending input.
+.PP
+With Rex and tmux enabled, the floating picker checks
+.B ~/.local/bin/tmux
+and a single installed mise version if tmux is missing from PATH.
+It does not start a tmux server. If the version is ambiguous, run
+.B ax
+in a Rex shell with the intended tmux on PATH.
+.PP
+To force an inline visit in the current pane or tab in Rex, Tern or tmux, run
+.BR "ax attach ID" .
+Ctrl+] closes that connection, not the agent.
+A journal-only OMP Session in Tern can be focused in Tern, not controlled
+from Rex. To migrate, save and exit OMP in Tern, refresh the Rex picker,
+then select the same stopped Session ID in All Locations and press Enter
+again. Enter is not queued. In a picker with multiple Clients, a single stopped local
+Session resumes in the calling Client rather than a remembered Location in
+another Client, unless you explicitly choose a destination.
+Once managed, select the live Session in Tern to join the same run.
+.PP
+To watch instead, on macOS with both Rex and Tern enabled, run
+.B ax read --watch-tern ID
+in Rex with the full local UUID of a journal-only Tern OMP Session.
+AgentSwitch opens or reuses a read-only Rex window showing the last 24
+messages and new saved turns (up to 8 KiB each). It does not show tool
+output or the terminal, or forward input.
+Use Tern for approvals. Ctrl-C closes the observer, not the agent.
+If the source changes, refresh and select the Session again.
+.PP
+Open a live local managed Session in a Rex terminal.
+Direct managed viewers in Rex and Tern (TERM_PROGRAM=rex or tern)
+report status changes with OSC 7501 and clear status on detach.
+Terminal status retains id=ax and can identify the verified harness
+in the app field. Use ax inspect, not the status label, to identify the run.
+Status requires no token or AgentSwitch setting.
+OSC 7577 offers to restore only the viewer for the same Session and run
+after a Rex Server restart. Rex must support Program Resume and trust
+the exact viewer command
+.BR "ax __ax_view ID RUN" .
+AgentSwitch installs no trust rule. Use Rex's server-side init.lua to
+allow just this command in a trusted directory. Rex supplies the token.
+Do not set it manually. Ctrl+] clears the reports.
+If restoration fails, check
+.B ax inspect ID --json
+before joining again. A host reboot ends the run.
+See API.md for the Rex rule and recovery.
+.PP
+Run
+.B ax serve
+on the Rex host. In Web and mobile Locations, group by Client and choose
+the Rex window. For managed Sessions open the Session PTY.
+For unmanaged panes, Live screen shows the local split layout and checks
+the destination before sending input. Rex 1.0.1 supplies VT frames,
+not a raw PTY byte stream.
+A relay with terminal access enabled can attach to a live AgentSwitch
+Session. Layout controls require a local concrete Location.
+.B --read-only
+and
+.B --no-terminal
+disable interactive terminal access.
 .SH COPYING SESSION IDS
 In the terminal picker, focus Sessions or press
 .B H
@@ -260,10 +1835,11 @@ Press
 to copy distinct Session IDs from top to bottom.
 For example, vjjy copies three Session rows.
 Remote IDs include the host prefix. Headers, non-agent panes and unverified
-pane handles are skipped. Selected Targets contribute all live agent Sessions;
-parent rows and filters do not include their children.
+pane handles are skipped. Selected concrete Locations contribute all live agent
+Sessions; parent rows and filters do not include their children.
 With no selection, y copies the highlighted Session ID or one live Session ID
-at the highlighted Target, preferring the origin then the most recently opened.
+at the highlighted concrete Location, preferring the origin then the most
+recently opened.
 .B Y
 copies the origin or last opened Session ID.
 AgentSwitch uses the system clipboard or OSC 52. An empty result or clipboard error
@@ -275,6 +1851,45 @@ for a literal comma without spaces or a trailing separator.
 The default is
 .BR \(dqnewline\(dq .
 .SH ENVIRONMENT
+.TP
+.B AX_TERN_NATIVE_CHAT
+Controls AgentSwitch's native Tern Surface Protocol (TSP) rich chat viewer on
+direct local Tern panes (enabled by default when
+.B tern_native_chat
+is true and TSP capability verification succeeds). Set to
+.BR 0 ,
+.BR false ,
+.BR off ,
+or
+.B no
+to fall back to the plain PTY viewer for one invocation.
+.TP
+.B TERN_TSP
+Standard Tern opt-out. When set to
+.B 0
+(including via
+.BR "tern plain" ),
+AgentSwitch skips TSP probing and uses the plain PTY viewer.
+.TP
+.B AX_SPLIT_HANDOFF
+Controls cooperative idle-prompt split handoff in
+.I integrations/zsh/ax.zsh
+for tmux, Tern and Rex popups on macOS and Linux (enabled by default when
+sourced). Set to 0 before sourcing in a new interactive zsh shell to disable
+split handoff while keeping harness wrapper functions.
+.TP
+.B AX_AGENT_FEED
+Native progress is enabled by default for supported managed launches.
+Set to 0 on the agent host before launch to disable it for that run.
+For example, AX_AGENT_FEED=0 ax omp.
+Pi, Oh My Pi and OpenCode v2 need their AgentSwitch extensions.
+Claude Code reports activity only with its optional hooks.
+Saved history does not depend on this setting.
+.TP
+.B AX_OPENCODE_RESPOND
+Set to 1 in the AgentSwitch process to opt into one-shot permission
+responses for a managed local OpenCode v2 Session with a verified
+loopback service registration. Off by default.
 .TP
 .B AX_CONFIG
 Override path to the TOML configuration file (default:
@@ -306,12 +1921,29 @@ Select a stable release tag for updates. Does not permit downgrades.
 .SH FILES
 .TP
 .I ~/.config/ax/config.toml
-User configuration (harnesses, multiplexers, columns,
+User configuration (harnesses, Clients, columns,
 .BR [[host]] ,
 .BR [[backup]] ,
+.BR [axql] ,
+.BR [picker] ,
+.BR [mcp] ,
+.BR [peer_policy] ,
 and
 .B [server]
 settings).
+.TP
+.I ~/.config/ax/queries/*.axql
+Saved AXQL queries used by
+.B ax query
+and the picker (private mode 0600 files inside a mode 0700 directory).
+.TP
+.I ~/.local/state/ax/axql-draft.json
+Private local AXQL worksheet draft restored on
+.B ;
+without executing (mode 0600 inside a mode 0700 directory, flushed on editor or
+picker lifecycle boundaries, separate from reusable
+.I queries/*.axql
+files).
 .TP
 .I ~/.local/state/ax/node-id
 Persistent unique AgentSwitch node UUID used for loop-free multi-host topologies.

@@ -30,17 +30,69 @@ func ClaimPermissionRestart(id string) (func(), error) {
 	return ClaimPermissionRestartMode(id, "")
 }
 
-func ClaimPermissionRestartMode(id, mode string) (func(), error) {
+// ClaimSupervisorUpgrade acquires a non-blocking per-Session lock so two
+// concurrent supervisor upgrades cannot race against each other.
+func ClaimSupervisorUpgrade(id string) (func(), error) {
+	f, err := lockSessionFile("supervisor-upgrades", id)
+	if err != nil {
+		return nil, fmt.Errorf("supervisor upgrade already in progress for session %s: %w", id, err)
+	}
+	return func() { f.Close() }, nil
+}
+
+// SupervisorUpgradePending reports whether a local supervisor upgrade currently
+// holds the per-Session upgrade lock without creating a lock file.
+func SupervisorUpgradePending(id string) bool {
+	if axdir.ValidateSessionID(id) != nil {
+		return false
+	}
+	f, err := os.OpenFile(filepath.Join(axdir.StatePath("supervisor-upgrades"), id), os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return errors.Is(axdir.Lock(f, false), axdir.ErrLocked)
+}
+
+func lockSessionFile(subdir, id string) (*os.File, error) {
 	if err := axdir.ValidateSessionID(id); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(axdir.State("permission-restarts"), id), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(filepath.Join(axdir.State(subdir), id), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	if err := axdir.Lock(f, false); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("session %s is already in use: %w", id, err)
+	}
+	return f, nil
+}
+
+func scanStateFiles(subdir string, read func(string) string) map[string]string {
+	entries, err := os.ReadDir(axdir.StatePath(subdir))
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if val := read(e.Name()); val != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[e.Name()] = val
+		}
+	}
+	return out
+}
+
+func ClaimPermissionRestartMode(id, mode string) (func(), error) {
+	f, err := lockSessionFile("permission-restarts", id)
+	if err != nil {
+		return nil, err
 	}
 	_ = f.Truncate(0)
 	if mode == "on" || mode == "off" {
@@ -83,43 +135,13 @@ func PermissionRestartMode(id string) string {
 }
 
 func PermissionRestartModes() map[string]string {
-	entries, err := os.ReadDir(axdir.StatePath("permission-restarts"))
-	if err != nil || len(entries) == 0 {
-		return nil
-	}
-	var out map[string]string
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if mode := PermissionRestartMode(e.Name()); mode != "" {
-			if out == nil {
-				out = map[string]string{}
-			}
-			out[e.Name()] = mode
-		}
-	}
-	return out
+	return scanStateFiles("permission-restarts", PermissionRestartMode)
 }
 
 func RecentPermissionErrors(since time.Time) map[string]string {
-	entries, err := os.ReadDir(axdir.StatePath("permission-errors"))
-	if err != nil || len(entries) == 0 {
-		return nil
-	}
-	var out map[string]string
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if msg := ReadPermissionError(e.Name(), since); msg != "" {
-			if out == nil {
-				out = map[string]string{}
-			}
-			out[e.Name()] = msg
-		}
-	}
-	return out
+	return scanStateFiles("permission-errors", func(id string) string {
+		return ReadPermissionError(id, since)
+	})
 }
 
 func permissionErrorPath(id string, create bool) string {
@@ -169,16 +191,9 @@ func ReadPermissionError(id string, since time.Time) string {
 }
 
 func claim(id string, omp bool) (func(), error) {
-	if err := axdir.ValidateSessionID(id); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(filepath.Join(axdir.State("claims"), id), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := lockSessionFile("claims", id)
 	if err != nil {
 		return nil, err
-	}
-	if err := axdir.Lock(f, false); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("session %s is already in use: %w", id, err)
 	}
 	if omp {
 		if _, err := f.WriteAt([]byte("omp"), 0); err != nil {

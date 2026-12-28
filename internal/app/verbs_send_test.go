@@ -13,25 +13,25 @@ import (
 
 func TestParseSendArgsEdgeCases(t *testing.T) {
 	// Text containing flag-like tokens must not be parsed as ax flags once text starts.
-	id, text, stdin, noEnter, interrupt, hasText, err := parseSendArgs([]string{"sess1", "run", "--foo", "--no-enter"})
+	id, text, stdin, noEnter, interrupt, hasText, noResume, err := parseSendArgs([]string{"sess1", "run", "--foo", "--no-enter"})
 	if err != nil {
 		t.Fatalf("parseSendArgs: %v", err)
 	}
-	if id != "sess1" || text != "run --foo --no-enter" || stdin || noEnter || interrupt || !hasText {
+	if id != "sess1" || text != "run --foo --no-enter" || stdin || noEnter || interrupt || !hasText || noResume {
 		t.Fatalf("unexpected result: id=%q text=%q stdin=%v noEnter=%v interrupt=%v hasText=%v", id, text, stdin, noEnter, interrupt, hasText)
 	}
 
 	// Explicit -- stops flag parsing before flag-like text.
-	id, text, _, noEnter, _, hasText, err = parseSendArgs([]string{"--no-enter", "sess1", "--", "--literal"})
+	id, text, _, noEnter, _, hasText, noResume, err = parseSendArgs([]string{"--no-resume", "--no-enter", "sess1", "--", "--literal"})
 	if err != nil {
 		t.Fatalf("parseSendArgs(--): %v", err)
 	}
-	if id != "sess1" || text != "--literal" || !noEnter || !hasText {
+	if id != "sess1" || text != "--literal" || !noEnter || !hasText || !noResume {
 		t.Fatalf("unexpected -- result: id=%q text=%q noEnter=%v hasText=%v", id, text, noEnter, hasText)
 	}
 
 	// --interrupt with no text sets hasText=false so no stray Enter is sent.
-	id, text, _, _, interrupt, hasText, err = parseSendArgs([]string{"--interrupt", "sess1"})
+	id, text, _, _, interrupt, hasText, _, err = parseSendArgs([]string{"--interrupt", "sess1"})
 	if err != nil {
 		t.Fatalf("parseSendArgs(--interrupt): %v", err)
 	}
@@ -40,7 +40,7 @@ func TestParseSendArgsEdgeCases(t *testing.T) {
 	}
 
 	// --stdin combined with positional text must fail.
-	if _, _, _, _, _, _, err := parseSendArgs([]string{"--stdin", "sess1", "extra"}); err == nil {
+	if _, _, _, _, _, _, _, err := parseSendArgs([]string{"--stdin", "sess1", "extra"}); err == nil {
 		t.Fatal("expected error combining --stdin with positional text")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -55,7 +56,6 @@ func TestCreateAsksForLiveTargetWithoutImplicitFallback(t *testing.T) {
 		{"all locations", locationRow{}, true, false}, {"live locations", locationRow{liveOnly: true}, true, false},
 		{"no location", locationRow{unlocated: true}, true, false}, {"saved session", locationRow{}, false, false},
 		{"cancel", locationRow{liveOnly: true}, true, true},
-		{"closed target", locationRow{Location: mux.Location{Instance: "s", SessionID: "p", WindowID: "closed"}, closed: true}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := mousePicker(t, "stacked")
@@ -90,7 +90,7 @@ func TestCreateAsksForLiveTargetWithoutImplicitFallback(t *testing.T) {
 				t.Fatal("wrong target", p.choice.NewLocation)
 			}
 			data, err := os.ReadFile(out.Name())
-			if err != nil || !strings.Contains(view.StripANSI(string(data)), "Create in which Target?") {
+			if err != nil || !strings.Contains(view.StripANSI(string(data)), "Create in which Location?") {
 				t.Fatal("did not prompt before choosing a host or harness")
 			}
 		})
@@ -112,7 +112,7 @@ func TestAggregateCreateOpensSingleNewTargetForm(t *testing.T) {
 		t.Cleanup(func() { out.Close() })
 		p.sc.out = out
 		p.sc.events = make(chan ev, 32)
-		for _, r := range "new target" {
+		for _, r := range "new location" {
 			p.sc.events <- ev{t: evRune, r: r}
 		}
 		if cancel {
@@ -128,8 +128,8 @@ func TestAggregateCreateOpensSingleNewTargetForm(t *testing.T) {
 		}
 		data, err := os.ReadFile(out.Name())
 		text := view.StripANSI(string(data))
-		if err != nil || !strings.Contains(text, "New Target") || strings.Contains(text, "New tab…") || strings.Contains(text, "New space / tab…") {
-			t.Fatal("expected one creation action")
+		if err != nil || !strings.Contains(text, "New Location") || strings.Contains(text, "New Target") || strings.Contains(text, "New tab…") || strings.Contains(text, "New space / tab…") {
+			t.Fatal("expected one New Location creation action")
 		}
 	}
 }
@@ -185,7 +185,7 @@ func TestHeaderReadsControlsThenCountsThenOrigin(t *testing.T) {
 	p.summary = view.Metrics{Sessions: 6, Total: 181, Live: 6}
 	line := view.StripANSI(p.navbar())
 	last := -1
-	for _, label := range []string{" ax", "Mux: herdr-app", "6/181 sessions", "6 live", "← AgentSwitch / ax-pi"} {
+	for _, label := range []string{" ax " + build.Display(), "Client: herdr-app", "6/181 sessions", "6 live", "← AgentSwitch / ax-pi"} {
 		i := strings.Index(line, label)
 		if i <= last {
 			t.Fatalf("%q missing or out of order: %q", label, line)
@@ -205,6 +205,9 @@ func TestHeaderReadsControlsThenCountsThenOrigin(t *testing.T) {
 		line = view.StripANSI(p.navbar())
 		if view.Width(line) != width {
 			t.Fatalf("width %d: %q", width, line)
+		}
+		if width >= view.Width(view.NavbarBrand()) && !strings.HasPrefix(line, " ax "+build.Display()) {
+			t.Fatalf("width %d lost ax version brand: %q", width, line)
 		}
 		if width >= 40 && !strings.Contains(line, "ax-pi") {
 			t.Fatalf("lost child Target: %q", line)

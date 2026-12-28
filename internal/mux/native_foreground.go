@@ -49,7 +49,11 @@ func ObserveForeground(ctx context.Context, m Multiplexer, p Pane) (NativeForegr
 		// pane_pid is the root, often a shell. Bind its PTY to the
 		// foreground group separately; never substitute it for p.PID.
 		const format = "#{pid}:#{start_time}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_tty}\t#{pane_dead}\t#{==:#{@ax_viewer},1}"
-		out, err := exec.CommandContext(ctx, "tmux", "list-panes", "-a", "-F", format).Output()
+		bin, err := tmuxExecutable()
+		if err != nil {
+			return NativeForeground{}, false
+		}
+		out, err := exec.CommandContext(ctx, bin, "list-panes", "-a", "-F", format).Output()
 		if err != nil || !sameTmuxPane(string(out), p) {
 			return NativeForeground{}, false
 		}
@@ -76,6 +80,10 @@ func ObserveForeground(ctx context.Context, m Multiplexer, p Pane) (NativeForegr
 		}
 		fg.socket = before.Sys().(*syscall.Stat_t).Ino
 		fg.TTY = info.TTY
+	case rexMux:
+		if err := backend.guard(ctx, p, "observe", "", nil); err != nil {
+			return NativeForeground{}, false
+		}
 	case desktop, *probedDesktop:
 		var hello struct {
 			Generation int

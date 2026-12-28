@@ -1,7 +1,7 @@
 {
   "name": "AgentSwitch",
   "short_name": "AgentSwitch",
-  "description": "Unified coding agent session switcher and browser viewport backed by your host multiplexer.",
+  "description": "Browse coding agent Sessions and view terminals on your host.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

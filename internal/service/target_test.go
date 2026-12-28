@@ -134,6 +134,7 @@ func TestTargetActionDispatchAndDormantFallback(t *testing.T) {
 		t.Fatalf("expected 2 panes with %%11 active after split_h, got %+v", afterSplit)
 	}
 
+	fm.inv.Panes = append(fm.inv.Panes, mux.Pane{ID: "%11", Location: loc, Cmd: "zsh"})
 	// Resize dispatches resize-pane -R 5.
 	if _, err := svc.TargetAction(ctx, TargetActionOptions{
 		Location:  toTargetLocation(loc),
@@ -202,7 +203,8 @@ func TestResolvePaneStreamAndClosePaneRejectInvalidOrForeignPanes(t *testing.T) 
 			cfg.Mux = "tmux"
 			return cfg, nil
 		},
-		Mux:           &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:" + filepath.Join(t.TempDir(), "mux"), Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}}},
+		Mux: &fakeMux{active: true, inv: mux.Inventory{Scope: "tmux:" + filepath.Join(t.TempDir(), "mux"),
+			Windows: map[string]mux.LocationRecord{loc.Key(): {Location: loc}}, Panes: []mux.Pane{{ID: "%10", Location: loc}}}},
 		IndexSessions: func(config.Config) []session.Session { return nil },
 	})
 
@@ -371,17 +373,7 @@ func TestSnapshotExposesHookEventTimestampsAndUnread(t *testing.T) {
 	}
 }
 
-type countingMux struct {
-	*fakeMux
-	invCalls int
-}
-
-func (c *countingMux) Inventory() (mux.Inventory, error) {
-	c.invCalls++
-	return c.fakeMux.Inventory()
-}
-
-func TestTargetActionBatchesTmuxAndCachesVerifiedTarget(t *testing.T) {
+func TestTargetActionBatchesTmuxAndRechecksOwner(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	origRunner, origLook, origBatch := tmuxQueryRunner, tmuxLookPath, forceTmuxBatch
 	t.Cleanup(func() {
@@ -407,7 +399,7 @@ func TestTargetActionBatchesTmuxAndCachesVerifiedTarget(t *testing.T) {
 	}
 
 	loc := mux.Location{Instance: "1:1", SessionID: "$1", Session: "main", WindowID: "@5", Window: "ax"}
-	cm := &countingMux{fakeMux: &fakeMux{
+	cm := &fakeMux{
 		active: true,
 		inv: mux.Inventory{
 			Scope:    "tmux:" + filepath.Join(t.TempDir(), "mux"),
@@ -415,7 +407,7 @@ func TestTargetActionBatchesTmuxAndCachesVerifiedTarget(t *testing.T) {
 			Windows:  map[string]mux.LocationRecord{loc.Key(): {Location: loc}},
 			Panes:    []mux.Pane{{ID: "%10", SessionID: "sess-1", Locator: "main:5.0", Location: loc, Cmd: "claude"}},
 		},
-	}}
+	}
 	svc := New(Options{
 		LoadConfig:    func() (config.Config, error) { cfg := config.Default(); cfg.Mux = "tmux"; return cfg, nil },
 		Mux:           cm,
@@ -425,7 +417,6 @@ func TestTargetActionBatchesTmuxAndCachesVerifiedTarget(t *testing.T) {
 	if _, err := svc.Snapshot(ctx, ListOptions{IncludeArchived: true}); err != nil {
 		t.Fatal(err)
 	}
-	invBefore := cm.invCalls
 
 	lay1, err := svc.TargetAction(ctx, TargetActionOptions{Location: toTargetLocation(loc), PaneID: "%10", Action: "zoom_pane"})
 	if err != nil || !lay1.Zoomed {
@@ -444,9 +435,11 @@ func TestTargetActionBatchesTmuxAndCachesVerifiedTarget(t *testing.T) {
 	if !slices.Contains(batched, ";") || !slices.Contains(batched, "resize-pane") || !slices.Contains(batched, "list-panes") {
 		t.Fatalf("expected batched resize-pane ; list-panes, got %v", batched)
 	}
-	if cm.invCalls-invBefore != 1 {
-		t.Fatalf("expected Inventory() called once across both actions via socket cache, got %d", cm.invCalls-invBefore)
+	cm.inv.Panes[0].Managed = true
+	if _, err := svc.TargetAction(ctx, TargetActionOptions{Location: toTargetLocation(loc), PaneID: "%10", Action: "zoom_pane"}); err == nil {
+		t.Fatal("reused stale permission after shell attached to AX")
 	}
+	cm.inv.Panes[0].Managed = false
 	panePresent = false
 	beforeMoved := len(calls)
 	if _, err := svc.TargetAction(ctx, TargetActionOptions{Location: toTargetLocation(loc), PaneID: "%10", Action: "resize_pane", Direction: "right", Amount: 2}); err == nil {

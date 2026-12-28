@@ -4,6 +4,9 @@ import "testing"
 
 func TestIsYolo(t *testing.T) {
 	yes := []string{
+		`omp --session-id abc --extension 'a b' --offline --approval-mode=yolo`,
+		`/bin/omp --resume 'my saved file' --thinking high --approval-mode yolo`,
+		`omp --model=vendor/model --auto-approve`,
 		"'sh' '-c' 'exec grok --always-approve'",
 		"'codex' '--sandbox=danger-full-access'",
 		"& 'claude' '--permission-mode' 'bypassPermissions'",
@@ -22,6 +25,17 @@ func TestIsYolo(t *testing.T) {
 		"'/Users/test/.opencode/bin/opencode' '--session' 'ses_1' '--standalone' '--auto=true'",
 	}
 	no := []string{
+		`pi --approval-mode=yolo`,
+		`claude --auto-approve`,
+		`omp --auto-approve --approval-mode always-ask`,
+		`omp --approval-mode=yolo --approval-mode=write`,
+		`omp --approval-mode=always-ask-cached`,
+		`omp --system-prompt '--approval-mode=yolo'`,
+		`omp --append-system-prompt '--auto-approve'`,
+		`omp -- --approval-mode yolo`,
+		`omp 'explain' --auto-approve`,
+		`omp --unknown --auto-approve`,
+		`omp --plan-yolo`,
 		"codex --full-auto", // the sandboxed preset is not YOLO
 		"opencode --session ses_1 --auto=false",
 		"claude --auto",

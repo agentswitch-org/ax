@@ -106,17 +106,17 @@ func (p *picker) revealSession(s session.Session) {
 	if p.groupFilter != s.Group {
 		p.groupFilter = ""
 	}
-	if !p.includeLocationRow(key, m) || l.query != "" && len(l.visible) == 0 {
+	if !p.includeLocationRow(&s, key, &m) || l.query != "" && len(l.visible) == 0 {
 		l.query, l.muxFilter = "", ""
 		l.rebuild()
 		_, local := l.native[key]
 		_, remote := l.remoteLive[key]
 		l.selectRow(locationRow{liveOnly: !l.unavailable && (local || remote)})
 	}
-	if !p.inScope(s, m) {
+	if !p.inScopePtr(&s, &m) {
 		p.scope = scopeAll
 	}
-	if !p.inArchive(s) {
+	if !p.inArchive(&s) {
 		p.scope, p.archive = scopeAll, retention.All
 	}
 	if p.committed != 0 || p.mode != mNormal {
@@ -165,13 +165,14 @@ func (p *picker) selectOpeningSession() {
 		if !ok {
 			continue
 		}
-		if !p.includeLocationRow(key, p.Meta[key]) {
+		m := p.Meta[key]
+		if !p.includeLocationRow(&s, key, &m) {
 			continue
 		}
-		if key == p.selfID && p.scope == scopeMain && pickerSubagent(s) {
+		if key == p.selfID && p.scope == scopeMain && pickerSubagent(&s) {
 			p.scope = scopeAll
 		}
-		if !p.inScope(s, p.Meta[key]) || !p.inArchive(s) {
+		if !p.inScopePtr(&s, &m) || !p.inArchive(&s) {
 			continue
 		}
 		p.selectSessionRow(s)

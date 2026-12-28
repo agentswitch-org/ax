@@ -111,6 +111,7 @@ const doneState = "done"
 const failedState = "failed"
 
 type Runtime struct {
+	ManagedRunID      string    `json:"managed_run_id,omitempty"`
 	State             string    `json:"state"`
 	Activity          string    `json:"activity"`
 	DirExists         bool      `json:"dir_exists"`
@@ -165,6 +166,10 @@ func yoloArgv(argv []string) bool {
 		return false
 	}
 	base := strings.ToLower(strings.TrimSuffix(filepath.Base(argv[0]), ".exe"))
+	if base == "omp" {
+		mode, _ := live.OMPApproval(argv[1:])
+		return mode == "yolo"
+	}
 	openCode := base == "opencode"
 	codex := base == "codex"
 	claude := base == "claude"
@@ -231,13 +236,34 @@ func ComputeAll(sessions []session.Session, locators map[string]string) map[stri
 }
 
 func ComputeWithOwners(sessions []session.Session, locators map[string]string, panePIDs map[string]int) map[string]Runtime {
-	ungated := map[string]bool{}
-	if cfg, err := config.Load(); err == nil {
-		for _, h := range cfg.Harnesses {
-			ungated[h.Name] = h.AlwaysYOLO && h.GuardedPermissions == ""
-		}
+	cfg, _ := config.Load()
+	return ComputeWithConfig(cfg, sessions, locators, panePIDs)
+}
+
+func ComputeWithConfig(cfg config.Config, sessions []session.Session, locators map[string]string, panePIDs map[string]int) map[string]Runtime {
+	harnesses := make(map[string]*config.Harness, len(cfg.Harnesses))
+	for i := range cfg.Harnesses {
+		h := &cfg.Harnesses[i]
+		harnesses[h.Name] = h
 	}
 	snap := live.Snapshot()
+	// A stale or conflicting registration must not light up saved history
+	// beside a managed child or a writer already shown under a pane handle.
+	ownerIDs := map[int]string{}
+	for i := range sessions {
+		s := &sessions[i]
+		if s.Host != "" {
+			continue
+		}
+		if run := s.ManagedRun; run != nil {
+			ownerIDs[run.PID] = run.ID
+		} else if pid := panePIDs[s.ID]; s.LivePane != "" && pid > 0 {
+			ownerIDs[pid] = s.ID
+		}
+		if format := snap[s.ID].RouteFormat; format != "" && format != cmp.Or(s.Format, s.Harness) {
+			delete(snap, s.ID) // The same UUID in another harness isn't this conversation.
+		}
+	}
 	pendingYolo := live.PermissionRestartModes()
 	permErrors := live.RecentPermissionErrors(time.Now().Add(-20 * time.Second))
 	var openCode map[string]bool
@@ -258,8 +284,10 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 			r.DirExists = ok
 		}
 		e, beat := snap[s.ID]
-		running := beat && live.Running(e)
-		r.Yolo = ungated[s.Harness] || running && IsYolo(e.Cmd)
+		run := s.ManagedRun
+		running := beat && (run == nil || e.PID == run.PID) && (ownerIDs[e.PID] == "" || ownerIDs[e.PID] == s.ID) && live.Running(e)
+		h := harnesses[s.Harness]
+		r.Yolo = h != nil && h.AlwaysYOLO && h.GuardedPermissions == "" || running && IsYolo(e.Cmd)
 		r.YoloPending = pendingYolo[s.ID]
 		if r.YoloPending == "" {
 			r.YoloError = permErrors[s.ID]
@@ -269,51 +297,39 @@ func ComputeWithOwners(sessions []session.Session, locators map[string]string, p
 			pid = e.PID
 		}
 		var start time.Time
-		if pid > 0 {
+		if run != nil {
+			pid, start = run.PID, run.Started
+			r.ManagedRunID = run.RunID
+		} else if pid > 0 {
 			start = live.ProcessStartedAt(pid)
 		}
 		format := cmp.Or(s.Format, s.Harness)
-		if !running && pid > 0 && locators[s.ID] != "" {
-			r.Yolo = r.Yolo || yoloArgv(live.ForegroundPermissionArgs(pid, format))
+		// OMP route records contain only the binary name, never prompt text.
+		if pid > 0 && (running && e.RouteFormat == "omp" || !running && (run != nil || locators[s.ID] != "")) {
+			if run == nil || run.Harness != s.Harness {
+				h = nil // Never infer a Node script from an unverified pane.
+			}
+			r.Yolo = r.Yolo || yoloArgv(live.ForegroundPermissionArgs(pid, format, h))
 		}
 		// Consult the registered harness adapter for harness-specific runtime
 		// signals (e.g. Codex bypass records, Grok permission streams, external
-		// adapter live state). Fall back to direct built-in checks when internal/state
-		// tests run without importing internal/harness.
-		overlay, hasOverlay := observeRuntime(s, pid, start)
-		if !hasOverlay && format == "codex" && !s.BypassAt.IsZero() {
-			if pid == 0 || (!start.IsZero() && !s.BypassAt.Before(start)) {
-				overlay = RuntimeOverlay{HasYolo: true, Yolo: s.Bypass}
-				hasOverlay = true
-			}
-		}
+		// adapter live state).
+		overlay, hasOverlay := observeRuntime(cfg, s, pid, start)
 		if hasOverlay && overlay.HasYolo && format == "codex" {
 			r.Yolo = overlay.Yolo
 		}
 		hook := hooks[s.ID]
-		if s.Isolated && openCode == nil {
+		if run == nil && s.Isolated && openCode == nil {
 			openCode = live.OpenCodeSessions()
 		}
-		if running || locators[s.ID] != "" || s.Isolated && openCode[s.ID] || (hasOverlay && overlay.IsLiveIsolated) {
-			if hook.modified.Before(start) && hook.value != doneState && hook.value != failedState {
+		if run != nil || running || locators[s.ID] != "" || s.Isolated && openCode[s.ID] || (hasOverlay && overlay.IsLiveIsolated) {
+			if hook.modified.Before(start) && (run != nil || hook.value != doneState && hook.value != failedState) {
 				hook = hookRecord{}
 			}
 			// Use native turn events even without installed AX hooks. A model
 			// change or a token-count update is not a new turn or an input wait.
 			turn, at := s.TurnState, s.TurnAt
 			legacyIdle := hook.value == "blocked" && (format == "claude" || format == "grok") && turn == "stop"
-			if !hasOverlay && format == "grok" {
-				status, event, mode := session.GrokTurnSignal(s)
-				if !start.IsZero() && !mode.At.Before(start) {
-					overlay.HasYolo, overlay.Yolo, hasOverlay = true, mode.Enabled, true
-				}
-				if status != "" && !event.Before(start) {
-					overlay.ClearLegacyBlock = true
-					overlay.HasTurn, overlay.TurnState, overlay.TurnAt = true, status, event
-					overlay.PendingPermission = status == "blocked"
-					hasOverlay = true
-				}
-			}
 			if hasOverlay {
 				if overlay.HasYolo && format != "codex" {
 					r.Yolo = overlay.Yolo

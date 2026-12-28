@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -193,6 +195,8 @@ func TestPeerLocationMuxBeforeHostQualification(t *testing.T) {
 		{"composite", "herdr-app::desktop", "herdr-app"},
 		{"composite", "tern::tern:abc-1", "tern"},
 		{"tern", "tern:abc-1", "tern"},
+		{"composite", "rex::rex:abc-1", "rex"},
+		{"rex", "rex:abc-1", "rex"},
 		{"", "tern:abc-1", "tern"},
 		{"tmux", "123:456", "tmux"},
 		{"herdr", "socket::name", "herdr"},
@@ -461,9 +465,21 @@ func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 	if err := svc.Send(t.Context(), SendOptions{ID: "worker-a/qwen-1", Text: "hello qwen", Enter: true}); err != nil {
 		t.Fatalf("Send(peer) failed: %v", err)
 	}
-	wantSend := []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "worker-a", "'/home/ops/.local/bin/ax' 'send' 'qwen-1' '--' 'hello qwen'"}
+	wantBin := caller.SSH(caller.CLI(t.Context()), "'/home/ops/.local/bin/ax'", "")
+	wantSend := []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "worker-a", wantBin + " 'send' '--no-resume' 'qwen-1' '--' 'hello qwen'"}
 	if !slices.Equal(gotArgv, wantSend) {
 		t.Fatalf("Send(peer) argv = %q, want %q", gotArgv, wantSend)
+	}
+	calls := 0
+	t.Cleanup(setRemoteHostExec(func(_ context.Context, argv []string) ([]byte, error) {
+		calls++
+		return nil, context.DeadlineExceeded
+	}))
+	lost := SendOptions{ID: "worker-a/qwen-1", Text: "once", Enter: true, RequestID: "00000000-0000-4000-8000-000000000044"}
+	for range 2 {
+		if err := svc.Send(t.Context(), lost); !errors.Is(err, ErrDeliveryUnknown) || calls != 1 {
+			t.Fatalf("SSH lost receipt: %v, calls=%d", err, calls)
+		}
 	}
 
 	// PlanSessionTerminal builds an interactive SSH attach plan without requiring a local mux.
@@ -471,7 +487,7 @@ func TestPeerSendAndRemoteSSHTerminalPlan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanSessionTerminal(peer) failed: %v", err)
 	}
-	wantTerm := []string{"ssh", "-t", "worker-a", "'/home/ops/.local/bin/ax' 'attach' 'qwen-1'"}
+	wantTerm := []string{"ssh", "-t", "worker-a", wantBin + " 'attach' 'qwen-1'"}
 	if plan.Mode != "remote-ssh" || !slices.Equal(plan.Argv, wantTerm) {
 		t.Fatalf("PlanSessionTerminal(peer) = %+v, want Mode=remote-ssh Argv=%q", plan, wantTerm)
 	}
@@ -763,6 +779,25 @@ func TestPeerPendingLaunchSurvivesFailedRefreshAndNodeIDDedup(t *testing.T) {
 	svc.peers.mu.Unlock()
 	if _, err := svc.Search(t.Context(), "needle", 20); err == nil {
 		t.Fatalf("expected Search error when all configured peers are in backoff outage")
+	}
+}
+
+func TestPeerExecErrNoMux(t *testing.T) {
+	for _, reason := range []string{"no active Client", "no active multiplexer"} {
+		for _, prefix := range []string{"", "ax: ", "ax new: ", "ax attach: "} {
+			detail := prefix + reason
+			exit := &exec.ExitError{Stderr: []byte(detail + "\r\n")}
+			err := peerExecErr("detached request", "worker", fmt.Errorf("ssh: %w", exit))
+			if !errors.Is(err, ErrNoMux) || !strings.Contains(err.Error(), "on worker: "+detail) {
+				t.Errorf("%q lost unavailable status or peer detail: %v", detail, err)
+			}
+		}
+	}
+	for _, detail := range []string{"ax read: no active Client", "ax new: invalid request: no active multiplexer"} {
+		err := peerExecErr("request", "worker", &exec.ExitError{Stderr: []byte(detail)})
+		if errors.Is(err, ErrNoMux) {
+			t.Errorf("unrelated failure classified as unavailable: %v", err)
+		}
 	}
 }
 
@@ -1417,5 +1452,123 @@ func TestOfflineRelayRejectsSendAndKillWithoutWildcard(t *testing.T) {
 	}
 	if _, err := svc.OpenRelayPTY(t.Context(), TerminalPlan{SessionID: "worker-a/sess-1", Mode: "relay-pty"}, 80, 24); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("OpenRelayPTY nil conn err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSSHUploadEnforcesCurrentPeerPolicyAfterRevocation(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	workDir := t.TempDir()
+	now := time.Now().UTC()
+
+	var peerPolicy atomic.Pointer[config.PeerPolicyConfig]
+	peerPolicy.Store(&config.PeerPolicyConfig{Scopes: []string{ScopeRead, ScopeSessionInteract}})
+
+	peerSvc := New(Options{
+		LocalOnly: true,
+		Mux:       mux.New("none"),
+		LoadConfig: func() (config.Config, error) {
+			c := config.Default()
+			c.Mux = "none"
+			c.PeerPolicy = *peerPolicy.Load()
+			return c, nil
+		},
+		IndexSessions: func(config.Config) []session.Session {
+			return []session.Session{{
+				Details: session.Details{ID: "r1", Harness: "codex", Dir: workDir, Last: now},
+			}}
+		},
+	})
+
+	var sshCalls atomic.Int32
+	setRemoteHostExecStdinForTest(t, func(ctx context.Context, argv []string, stdin []byte) ([]byte, error) {
+		sshCalls.Add(1)
+		if !strings.Contains(argv[len(argv)-1], "'serve' '--upload'") {
+			t.Errorf("expected dedicated serve --upload endpoint, got argv=%v", argv)
+		}
+		var out strings.Builder
+		if err := peerSvc.ServeAttachmentUpload(caller.SSHReceiver(ctx), strings.NewReader(string(stdin)), &out); err != nil {
+			return nil, &exec.ExitError{Stderr: []byte("ax: " + err.Error() + "\n")}
+		}
+		// Ensure POSIX path format when this test runs on Windows.
+		raw := out.String()
+		var resp sshUploadResponse
+		if json.Unmarshal([]byte(raw), &resp) == nil {
+			changed := false
+			for i := range resp.Attachments {
+				if !strings.HasPrefix(resp.Attachments[i].Path, "/") {
+					p := strings.ReplaceAll(resp.Attachments[i].Path, "\\", "/")
+					if idx := strings.LastIndex(p, "/"); idx >= 0 {
+						resp.Attachments[i].Path = "/home/ops/.local/state/ax/uploads" + p[idx:]
+						changed = true
+					}
+				}
+			}
+			if changed {
+				b, _ := json.Marshal(resp)
+				return b, nil
+			}
+		}
+		return []byte(raw), nil
+	})
+	restoreRaw := setRemoteHostExec(func(_ context.Context, _ []string) ([]byte, error) {
+		t.Error("unexpected raw shell execution during SSH upload")
+		return nil, errors.New("raw shell forbidden")
+	})
+	defer restoreRaw()
+
+	cfg := config.Default()
+	cfg.Mux = "none"
+	cfg.Hosts = []config.Host{{Name: "worker-a", Transport: "ssh worker-a"}}
+	var fetchCalls atomic.Int32
+	gwSvc := New(Options{
+		Mux:           mux.New("none"),
+		LoadConfig:    func() (config.Config, error) { return cfg, nil },
+		IndexSessions: func(config.Config) []session.Session { return nil },
+		FetchPeer: func(context.Context, config.Host) (wire.Report, error) {
+			fetchCalls.Add(1)
+			return wire.Report{
+				SchemaVersion: wire.SchemaVersion,
+				Capability:    &wire.Capability{PeerScopes: AllScopes()},
+				Sessions:      []wire.Session{{Details: session.Details{ID: "r1", Harness: "codex", Dir: workDir, Last: now}}},
+			}, nil
+		},
+	})
+	defer gwSvc.peers.refreshes.Wait()
+	// Prime a fresh cached gateway report that STILL advertises session:interact.
+	gwSvc.peers.mu.Lock()
+	gwSvc.peers.entries["worker-a"] = &peerSnapshot{
+		status:      "online",
+		ownerKind:   "ssh",
+		ownerTarget: sshTargetKey(cfg.Hosts[0]),
+		lastFetched: now,
+		nextRefresh: now.Add(time.Hour),
+		capability:  &wire.Capability{PeerScopes: AllScopes()},
+		sessions:    []session.Session{{Host: "worker-a", Details: session.Details{ID: "r1", Harness: "codex", Dir: workDir, Last: now}}},
+	}
+	gwSvc.peers.mu.Unlock()
+
+	// 1. Revoke receiver peer_policy to read_only while gateway cache still allows session:interact.
+	peerPolicy.Store(&config.PeerPolicyConfig{ReadOnly: true})
+	if _, err := gwSvc.SaveSessionAttachment(t.Context(), "worker-a/r1", "secret.txt", "text/plain", []byte("blocked")); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("SSH upload after read_only revocation err = %v, want ErrForbidden", err)
+	}
+	if sshCalls.Load() != 1 || fetchCalls.Load() != 0 {
+		t.Fatalf("expected stale cache + receiver revocation: sshCalls=%d fetchCalls=%d", sshCalls.Load(), fetchCalls.Load())
+	}
+
+	// 2. Revoke only session:interact (keeping metadata:write) while gateway cache still allows.
+	peerPolicy.Store(&config.PeerPolicyConfig{Scopes: []string{ScopeRead, ScopeMetadataWrite}})
+	if _, err := gwSvc.SaveSessionAttachment(t.Context(), "worker-a/r1", "secret.txt", "text/plain", []byte("blocked")); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("SSH upload without session:interact err = %v, want ErrForbidden", err)
+	}
+
+	// 3. Re-grant session:interact on receiver -> upload succeeds immediately through receiver.
+	peerPolicy.Store(&config.PeerPolicyConfig{Scopes: []string{ScopeRead, ScopeSessionInteract}})
+	att, err := gwSvc.SaveSessionAttachment(t.Context(), "worker-a/r1", "allowed.txt", "text/plain", []byte("permitted"))
+	if err != nil {
+		t.Fatalf("SSH upload after re-granting session:interact: %v", err)
+	}
+	if att.Name != "allowed.txt" || att.Size != 9 || !strings.HasSuffix(att.Path, "-allowed.txt") {
+		t.Fatalf("unexpected attachment result after re-grant: %+v", att)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/testcmd"
 	"github.com/google/uuid"
 )
 
@@ -23,11 +24,31 @@ func TestTmuxDirectPiIntegration(t *testing.T) {
 		t.Skip("requires AX_TEST_TMUX=1, AX_TEST_PI=1 and absolute AX_TEST_BINARY")
 	}
 	home := t.TempDir()
+	stateHome := filepath.Join(home, "state")
+	t.Setenv("XDG_STATE_HOME", stateHome)
 	socket := fmt.Sprintf("ax-pi-%d-%d", os.Getpid(), time.Now().UnixNano())
+	// Pin every Pi process, including cold sends and detached resumes, before
+	// TUI startup. A wrapper process would change the native route's PID.
+	_, owner, _ := strings.Cut(testcmd.OwnSupervisors(t), "=")
+	preload := filepath.Join(home, "owner.cjs")
+	if err := os.WriteFile(preload, []byte(fmt.Sprintf(`
+if (process.env.AX_AGENT_FEED_PID === String(process.pid)) {
+  const pin = require("node:net").createConnection(%q)
+  const parent = Buffer.alloc(4)
+  parent.writeUInt32BE(process.ppid)
+  pin.write(parent)
+  pin.on("error", () => process.exit(1))
+  pin.on("close", () => process.exit(0))
+  pin.resume()
+  pin.unref()
+}
+`, owner)), 0600); err != nil {
+		t.Fatal(err)
+	}
 	env := []string{
 		"HOME=" + home, "PATH=" + os.Getenv("PATH"), "LANG=en_US.UTF-8",
-		"AX_CONFIG=" + home + "/ax.toml", "XDG_STATE_HOME=" + home + "/state",
-		"PI_OFFLINE=1",
+		"AX_CONFIG=" + home + "/ax.toml", "XDG_STATE_HOME=" + stateHome,
+		"PI_OFFLINE=1", fmt.Sprintf("NODE_OPTIONS=--require=%q", preload),
 	}
 	command := func(bin string, args ...string) *exec.Cmd {
 		c := exec.Command(bin, args...)

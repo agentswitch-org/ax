@@ -90,7 +90,7 @@ func Latest() (History, error) {
 	dir := historyDir()
 	id, err := os.ReadFile(filepath.Join(dir, "tmux-current"))
 	if os.IsNotExist(err) {
-		return History{}, errors.New("open ax in tmux, then use your mux bindings")
+		return History{}, errors.New("open ax in tmux, then use your Client bindings")
 	}
 	if err != nil {
 		return History{}, err
@@ -123,15 +123,20 @@ func readHistory(dir, id string) (History, error) {
 	}
 	err = axdir.ReadJSON(filepath.Join(dir, id+".json"), &h)
 	if err == nil {
-		for i, b := range h.Observed {
-			if strings.HasPrefix(b.Action, "unsupported ") {
-				for source, action := range menuActions {
-					if b.Signature == digest(source) {
-						h.Observed[i].Action = action
-						break
-					}
-				}
+		resolve := func(b *Binding) {
+			// Older inventories also called targeted last-pane commands "last-pane".
+			if b.Action == "last-pane" && b.Signature != digest("last-pane") && b.Signature != digest("lastp") {
+				b.Action = "unsupported last-pane"
 			}
+			if action := tmuxSavedActions[b.Signature]; action != "" && strings.HasPrefix(b.Action, "unsupported ") {
+				b.Action = action
+			}
+		}
+		for i := range h.Observed {
+			resolve(&h.Observed[i].Binding)
+		}
+		for i := range h.ConfiguredBindings {
+			resolve(&h.ConfiguredBindings[i])
 		}
 	}
 	return h, err
@@ -196,23 +201,42 @@ func (b Binding) Label(prefix string) string {
 	}
 }
 
+// Limits lists the gestures an apply cannot preserve exactly.
+func (h History) Limits(target string) []string {
+	var lines []string
+	for _, b := range h.bindings() {
+		action, ok := mapping(target, h.Prefix, b)
+		if !ok {
+			reason := "unmapped (" + b.Action + ")"
+			if action != "" {
+				reason = "partial (" + mappingLimit(target, b) + ")"
+			}
+			lines = append(lines, b.Label(h.Prefix)+"  "+reason)
+		}
+	}
+	return lines
+}
+
+func formatMappedAction(target, prefix string, b Binding) string {
+	if !TargetSupported(target) {
+		return b.Action
+	}
+	mapped, ok := mapping(target, prefix, b)
+	if ok {
+		return mapped
+	}
+	if mapped != "" {
+		return "partial (" + mappingLimit(target, b) + ")"
+	}
+	return "unmapped (" + b.Action + ")"
+}
+
 func (h History) Lines(target string) []string {
 	lines := []string{h.Coverage(target)}
 	seen := map[[2]string]bool{}
 	for _, o := range h.Observed {
 		seen[[2]string{o.Table, o.Key}] = true
-		action := o.Action
-		if TargetSupported(target) {
-			mapped, ok := mapping(target, h.Prefix, o.Binding)
-			if ok {
-				action = mapped
-			} else if mapped != "" {
-				action = "partial (" + mappingLimit(target, o.Action) + ")"
-			} else {
-				action = "unmapped (" + o.Action + ")"
-			}
-		}
-		lines = append(lines, fmt.Sprintf("%s  ×%d  %s", o.Label(h.Prefix), o.Count, action))
+		lines = append(lines, fmt.Sprintf("%s  ×%d  %s", o.Label(h.Prefix), o.Count, formatMappedAction(target, h.Prefix, o.Binding)))
 	}
 	for _, b := range append(slices.Clone(h.TabNavigation), h.ConfiguredBindings...) {
 		k := [2]string{b.Table, b.Key}
@@ -220,18 +244,7 @@ func (h History) Lines(target string) []string {
 			continue
 		}
 		seen[k] = true
-		action := b.Action
-		if TargetSupported(target) {
-			mapped, ok := mapping(target, h.Prefix, b)
-			if ok {
-				action = mapped
-			} else if mapped != "" {
-				action = "partial (" + mappingLimit(target, b.Action) + ")"
-			} else {
-				action = "unmapped (" + b.Action + ")"
-			}
-		}
-		lines = append(lines, fmt.Sprintf("%s  configured  %s", b.Label(h.Prefix), action))
+		lines = append(lines, fmt.Sprintf("%s  configured  %s", b.Label(h.Prefix), formatMappedAction(target, h.Prefix, b)))
 	}
 	return lines
 }

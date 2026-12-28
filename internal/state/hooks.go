@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
 )
 
@@ -21,7 +22,7 @@ type RuntimeOverlay struct {
 }
 
 // RuntimeObserver inspects harness-specific live signals for a Session.
-type RuntimeObserver func(s session.Session, pid int, start time.Time) (RuntimeOverlay, bool)
+type RuntimeObserver func(cfg config.Config, s session.Session, pid int, start time.Time) (RuntimeOverlay, bool)
 
 var (
 	runtimeObserverMu sync.RWMutex
@@ -35,12 +36,12 @@ func SetRuntimeObserver(fn RuntimeObserver) {
 	runtimeObserverMu.Unlock()
 }
 
-func observeRuntime(s session.Session, pid int, start time.Time) (RuntimeOverlay, bool) {
+func observeRuntime(cfg config.Config, s session.Session, pid int, start time.Time) (RuntimeOverlay, bool) {
 	runtimeObserverMu.RLock()
 	fn := runtimeObserver
 	runtimeObserverMu.RUnlock()
 	if fn == nil {
 		return RuntimeOverlay{}, false
 	}
-	return fn(s, pid, start)
+	return fn(cfg, s, pid, start)
 }

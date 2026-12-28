@@ -29,6 +29,8 @@ glob = ["~/.omp/agent/sessions/*/*.jsonl"]
 format = "omp"
 resume = "cd {dir} && omp --resume {transcript} {args}"
 launch = "omp --session-id {newid} {args}"
+skip_permissions = "--approval-mode=yolo"
+guarded_permissions = "--approval-mode=always-ask"
 resume_argv = ["omp", "--resume", "{transcript}"]
 launch_argv = ["omp", "--session-id", "{newid}"]
 

@@ -15,10 +15,17 @@ import (
 
 var openCodeID = regexp.MustCompile(`^ses_[A-Za-z0-9_-]{1,128}$`)
 
+// ValidOpenCodeID reports whether a saved ID can identify a native OpenCode Session.
+func ValidOpenCodeID(id string) bool { return openCodeID.MatchString(id) }
+
 // OpenCodeRoute consults the foreground TUI, never the shared server. An
 // observed home screen, expired heartbeat or invalid route must suppress the
 // launch tag, not silently redirect a send to the previously selected tab.
 func OpenCodeRoute(pid int) (id string, observed bool) {
+	return openCodeRoute(pid, false)
+}
+
+func openCodeRoute(pid int, startingAtHome bool) (id string, observed bool) {
 	if pid <= 0 {
 		return "", false
 	}
@@ -36,6 +43,11 @@ func OpenCodeRoute(pid int) (id string, observed bool) {
 	}
 	if start := ProcessStartedAt(pid); start.IsZero() || st.ModTime().Before(start.Add(-2*time.Second)) {
 		return "", true
+	}
+	// A fresh, empty home screen can still be visited by its provisional
+	// AX key before the first native Session exists. Never by a saved ID.
+	if startingAtHome && st.Size() == 0 {
+		return "", false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 133))
 	if err != nil || !openCodeID.Match(data) {

@@ -11,6 +11,7 @@ import (
 	"github.com/agentswitch-org/ax/internal/keys"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/retention"
+	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/uistate"
 	"github.com/agentswitch-org/ax/internal/view"
@@ -71,8 +72,8 @@ func newNonAgentTestPicker(t *testing.T) (*picker, session.Session, session.Sess
 
 	sessions := []session.Session{agentSess}
 	loc := map[string]string{"agent-1": agentPane.Locator}
-	sessions, loc = appendNonAgentPanes(inv, sessions, loc, cfg.HarnessNames())
-	meta := BuildMeta(sessions, loc, nil, inv)
+	c := service.Catalog{Sessions: sessions, Inventory: inv, Locators: loc}
+	sessions, meta := c.Project(cfg.HarnessNames(), nil, true).Rows()
 
 	mx := &nonAgentPickerMux{
 		inv:     *inv,
@@ -242,8 +243,8 @@ func TestNonAgentEnterPreviewAndActionGuards(t *testing.T) {
 
 	// Guard every agent-only action cleanly with "Not an agent Session" flash.
 	guarded := []keys.Action{
-		keys.Fork, keys.ToggleArchived, keys.Label, keys.Rename,
-		keys.Kill, keys.OpenArgs, keys.Bind, keys.Permissions,
+		keys.Fork, keys.Label, keys.Rename,
+		keys.OpenArgs, keys.Bind, keys.Permissions,
 		keys.Move, keys.OpenWin, keys.Yank,
 	}
 	for _, action := range guarded {
@@ -255,6 +256,18 @@ func TestNonAgentEnterPreviewAndActionGuards(t *testing.T) {
 		if !strings.Contains(view.StripANSI(p.flashText), "Not an agent Session") {
 			t.Fatalf("action %q did not flash 'Not an agent Session': flash=%q notice=%q", action, view.StripANSI(p.flashText), p.notice)
 		}
+	}
+
+	p.OnKill = func([]session.Session) error { t.Fatal("stopped editor"); return nil }
+	p.OnArchive = func([]ArchiveChange) map[string]error { t.Fatal("archived editor"); return nil }
+	p.confirmFn = func(msg string) bool { return strings.Contains(msg, "Hide") }
+	for _, action := range []keys.Action{keys.Kill, keys.ToggleArchived} {
+		p.dispatch(action)
+		if p.matchIndexOf(session.Key(nvimRow)) >= 0 {
+			t.Fatalf("editor still visible after %s", action)
+		}
+		p.resetView()
+		p.cursor = p.matchIndexOf(session.Key(nvimRow))
 	}
 
 	// Enter selects the non-agent pane cleanly for focus handoff.

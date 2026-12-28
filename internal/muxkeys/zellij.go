@@ -27,15 +27,7 @@ func zellijPath() (string, error) {
 	if dir := os.Getenv("ZELLIJ_CONFIG_DIR"); dir != "" {
 		return filepath.Join(dir, "config.kdl"), nil
 	}
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		base = filepath.Join(home, ".config")
-	}
-	return filepath.Join(base, "zellij", "config.kdl"), nil
+	return xdgConfigPath("zellij", "config.kdl")
 }
 
 func kdlQuote(s string) string {
@@ -43,6 +35,9 @@ func kdlQuote(s string) string {
 }
 
 func zellijActionFor(b Binding, exe string) (string, bool) {
+	if validNavigator(b.Action) {
+		b.Action = "select-pane -" + strings.Fields(b.Action)[2]
+	}
 	switch b.Action {
 	case "ax pick":
 		return fmt.Sprintf(`Run %s "pick" { floating true; close_on_exit true; }`, kdlQuote(exe)), true
@@ -129,7 +124,7 @@ func renderZellijBlock(h History, launcherOnly bool, exe string) (string, error)
 			if b.Action == "ax pick" {
 				hasPick = true
 			}
-			c, ok := ParseTmuxChord(b.Key)
+			c, ok := parseBindingChord(b.Key)
 			if !ok {
 				continue
 			}
@@ -245,22 +240,15 @@ func ApplyZellij(h History, launcherOnly bool) error {
 	var validate func([]byte) error
 	if _, err := exec.LookPath("zellij"); err == nil {
 		validate = func(next []byte) error {
-			f, err := os.CreateTemp(filepath.Dir(path), ".ax-zellij-check-*.kdl")
-			if err != nil {
-				return err
-			}
-			defer os.Remove(f.Name())
-			_, werr := f.Write(next)
-			if err := errors.Join(werr, f.Close()); err != nil {
-				return err
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, "zellij", "--config", f.Name(), "setup", "--check")
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("Zellij config check: %w: %s", err, strings.TrimSpace(string(out)))
-			}
-			return nil
+			return validateWithTempFile(filepath.Dir(path), ".ax-zellij-check-*.kdl", next, func(tmp string) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "zellij", "--config", tmp, "setup", "--check")
+				if out, err := cmd.CombinedOutput(); err != nil {
+					return fmt.Errorf("Zellij config check: %w: %s", err, strings.TrimSpace(string(out)))
+				}
+				return nil
+			})
 		}
 	}
 	render := func(raw []byte, old ownership) ([]byte, ownership, error) {
@@ -320,19 +308,8 @@ func parseZellijConfig(raw string) History {
 	sectionDepth := 0
 
 	var stmt strings.Builder
-	var bindings []Binding
-	seen := map[string]bool{}
+	col := bindingCollector{source: "zellij"}
 	prefixes := []string{}
-
-	addBinding := func(table, key, action string, repeat bool) {
-		k := table + "\x00" + key
-		if seen[k] || action == "" {
-			return
-		}
-		seen[k] = true
-		b := Binding{Table: table, Key: key, Action: action, Repeat: repeat, Signature: digest("zellij:" + table + ":" + key + ":" + action)}
-		bindings = append(bindings, b)
-	}
 
 	flushBind := func(section, line string) {
 		m := zellijBindRe.FindStringSubmatch(line)
@@ -375,14 +352,14 @@ func parseZellijConfig(raw string) History {
 			if !ok {
 				continue
 			}
-			tk, ok := FormatTmuxChord(c)
+			tk, ok := bindingChord(c)
 			if !ok {
 				continue
 			}
 			if table == "root" && !c.Ctrl && !c.Alt && !c.Super && len(c.Key) == 1 {
 				continue
 			}
-			addBinding(table, tk, action, repeat)
+			col.add(table, tk, action, repeat)
 		}
 	}
 
@@ -451,10 +428,23 @@ func parseZellijConfig(raw string) History {
 			h.Prefix2 = prefixes[1]
 		}
 	}
-	h.Configured = len(bindings)
-	h.ConfiguredBindings = bindings
-	h.ID = digest("zellij:" + h.Prefix + ":" + strconv.Itoa(len(bindings)))
+	h.Configured = len(col.bindings)
+	h.ConfiguredBindings = col.bindings
+	h.ID = digest("zellij:" + h.Prefix + ":" + strconv.Itoa(len(col.bindings)))
 	return h
+}
+
+var zellijBodySubstrings = []struct{ sub, canonical string }{
+	{"GoToPreviousTab", "previous-window"},
+	{"GoToNextTab", "next-window"},
+	{"ToggleTab", "last-window"},
+	{"NewTab", "new-window"},
+	{"CloseTab", "kill-window"},
+	{"CloseFocus", "kill-pane"},
+	{"ToggleFocusFullscreen", "resize-pane -Z"},
+	{"FocusNextPane", "select-pane -t :.+"},
+	{"Detach", "detach-client"},
+	{"session-manager", "session tree"},
 }
 
 func zellijBodyToCanonical(body string) string {
@@ -477,35 +467,10 @@ func zellijBodyToCanonical(body string) string {
 	if m := zellijGoToTabRe.FindStringSubmatch(body); m != nil {
 		return "select-window -t :=" + m[1]
 	}
-	if strings.Contains(body, "GoToPreviousTab") {
-		return "previous-window"
-	}
-	if strings.Contains(body, "GoToNextTab") {
-		return "next-window"
-	}
-	if strings.Contains(body, "ToggleTab") {
-		return "last-window"
-	}
-	if strings.Contains(body, "NewTab") {
-		return "new-window"
-	}
-	if strings.Contains(body, "CloseTab") {
-		return "kill-window"
-	}
-	if strings.Contains(body, "CloseFocus") {
-		return "kill-pane"
-	}
-	if strings.Contains(body, "ToggleFocusFullscreen") {
-		return "resize-pane -Z"
-	}
-	if strings.Contains(body, "FocusNextPane") {
-		return "select-pane -t :.+"
-	}
-	if strings.Contains(body, "Detach") {
-		return "detach-client"
-	}
-	if strings.Contains(body, "session-manager") {
-		return "session tree"
+	for _, entry := range zellijBodySubstrings {
+		if strings.Contains(body, entry.sub) {
+			return entry.canonical
+		}
 	}
 	if m := zellijModeSwitchRe.FindStringSubmatch(body); m != nil {
 		switch m[1] {

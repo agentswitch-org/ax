@@ -21,9 +21,9 @@ exec = ["~/bin/ax-adapter-aider", "--stdio"]
 timeout_ms = 2500
 
 [[adapter]]
-name = "rex"
+name = "custom-mux"
 kind = "mux"
-exec = ["/usr/local/bin/ax-adapter-rex"]
+exec = ["~/bin/ax-adapter-custom-mux"]
 
 [[adapter]]
 name = "disabled-tool"
@@ -53,8 +53,8 @@ enabled = false
 		if aider.TimeoutMS != 2500 {
 			t.Fatalf("timeout_ms = %d, want 2500", aider.TimeoutMS)
 		}
-		if _, ok := cfg.AdapterByName("mux", "rex"); !ok {
-			t.Fatal("expected enabled mux adapter rex")
+		if _, ok := cfg.AdapterByName("mux", "custom-mux"); !ok {
+			t.Fatal("expected enabled custom mux adapter")
 		}
 		if _, ok := cfg.AdapterByName("harness", "disabled-tool"); ok {
 			t.Fatal("disabled adapter must not be returned by AdapterByName")
@@ -125,6 +125,11 @@ exec = ["/usr/local/bin/custom-claude-adapter"]
 			name: "missing exec",
 			toml: "[[adapter]]\nname = 'foo'\nkind = 'harness'\n",
 			want: "non-empty exec",
+		},
+		{
+			name: "external Rex adapter cannot be silently redirected to the built-in",
+			toml: "[[adapter]]\nname = 'rex'\nkind = 'mux'\nexec = ['ax-adapter-rex']\n",
+			want: "conflicts with built-in Rex",
 		},
 		{
 			name: "duplicate kind and name",

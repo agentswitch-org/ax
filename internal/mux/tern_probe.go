@@ -130,7 +130,9 @@ func (p *probedTern) inspect(ctx context.Context) ([]ternMux, []byte, error) {
 	return windows, raw, nil
 }
 
-func (p *probedTern) Inventory() (Inventory, error) {
+func (p *probedTern) Inventory() (Inventory, error) { return managedInventory(p) }
+
+func (p *probedTern) nativeInventory() (Inventory, error) {
 	windows, err := p.windows(context.Background())
 	if err != nil {
 		return Inventory{}, err
@@ -139,23 +141,35 @@ func (p *probedTern) Inventory() (Inventory, error) {
 }
 
 func ternWindowsInventory(ctx context.Context, windows []ternMux, blocksOnly map[uint64]bool) (Inventory, error) {
-	inv, err := windows[0].inventory(ctx, blocksOnly)
-	if err != nil {
-		return Inventory{}, err
-	}
-	// Keep history scoped to this daemon as windows open and close. Each
-	// Location and pane retains its own window-specific instance.
-	inv.Scope = (ternMux{socket: windows[0].socket}).scope()
-	for _, w := range windows[1:] {
+	var inv Inventory
+	var failed error
+	for _, w := range windows {
 		next, err := w.inventory(ctx, blocksOnly)
 		if err != nil {
-			return Inventory{}, err
+			// A window may close between inspect and ls. Keep other live
+			// namespaces, but never narrow a journal proof on a failed read.
+			if blocksOnly != nil || ctx.Err() != nil {
+				return Inventory{}, err
+			}
+			failed = err
+			continue
+		}
+		if inv.Windows == nil {
+			inv = next
+			continue
 		}
 		maps.Copy(inv.Windows, next.Windows)
 		inv.Panes = append(inv.Panes, next.Panes...)
 		inv.Complete = inv.Complete && next.Complete
 		inv.unverifiedPi = inv.unverifiedPi || next.unverifiedPi
 	}
+	if inv.Windows == nil {
+		return Inventory{}, failed
+	}
+	// Keep history scoped to this daemon as windows open and close. Each
+	// Location and pane retains its own window-specific instance.
+	inv.Scope = (ternMux{socket: windows[0].socket}).scope()
+	inv.Complete = inv.Complete && failed == nil
 	return inv, nil
 }
 
@@ -170,7 +184,7 @@ func primaryTernWindow(windows []ternMux) (ternMux, error) {
 			return w, nil
 		}
 	}
-	return ternMux{}, errors.New("multiple Tern windows; select a live Target")
+	return ternMux{}, errors.New("multiple Tern windows; select a live Location")
 }
 
 // The instance includes both the window key and the socket generation. A
@@ -179,7 +193,7 @@ func (p *probedTern) resolve(ref string) (ternMux, error) {
 	if ref != "" && !strings.HasPrefix(ref, "tern:") {
 		pane, ok := SessionPane(p.Panes(), ref)
 		if !ok {
-			return ternMux{}, errors.New("no live Tern Session at the selected Target")
+			return ternMux{}, errors.New("no live Tern Session at the selected Location")
 		}
 		ref = pane.Location.Instance
 	}
@@ -207,7 +221,7 @@ func resolveTernWindow(windows []ternMux, ref string) (ternMux, error) {
 			return w, nil
 		}
 	}
-	return ternMux{}, errors.New("Tern window or daemon changed; select the live Target again")
+	return ternMux{}, errors.New("Tern window or daemon changed; select the live Location again")
 }
 
 func (p *probedTern) Open(dir, title, cmd, agent, target string, focus bool) error {
@@ -230,7 +244,7 @@ func (p *probedTern) Open(dir, title, cmd, agent, target string, focus bool) err
 			}
 			if loc.SessionID != "" {
 				if dst.SessionID != "" {
-					return fmt.Errorf("multiple Tern sessions named %q; select a Target", name)
+					return fmt.Errorf("multiple Tern sessions named %q; select a Location", name)
 				}
 				selected, dst = w, loc
 			}
@@ -246,12 +260,16 @@ func (p *probedTern) Open(dir, title, cmd, agent, target string, focus bool) err
 	return w.Open(dir, title, cmd, agent, target, focus)
 }
 
-func (p *probedTern) Focus(id string) error {
-	w, err := p.resolve(id)
+func (p *probedTern) withWindow(ref string, fn func(ternMux) error) error {
+	w, err := p.resolve(ref)
 	if err != nil {
 		return err
 	}
-	return w.Focus(id)
+	return fn(w)
+}
+
+func (p *probedTern) Focus(id string) error {
+	return p.withWindow(id, func(w ternMux) error { return w.Focus(id) })
 }
 
 func (p *probedTern) FocusLocation(loc Location) (string, error) {
@@ -283,39 +301,23 @@ func (p *probedTern) Send(id, text string, enter bool) error {
 }
 
 func (p *probedTern) SendChecked(id, expected, text string, enter bool, verify PaneVerifier) error {
-	w, err := p.resolve(id)
-	if err != nil {
-		return err
-	}
-	return w.SendChecked(id, expected, text, enter, verify)
+	return p.withWindow(id, func(w ternMux) error { return w.SendChecked(id, expected, text, enter, verify) })
 }
 
 func (p *probedTern) Interrupt(id string) error { return p.InterruptChecked(id, "", nil) }
 
 func (p *probedTern) InterruptChecked(id, expected string, verify PaneVerifier) error {
-	w, err := p.resolve(id)
-	if err != nil {
-		return err
-	}
-	return w.InterruptChecked(id, expected, verify)
+	return p.withWindow(id, func(w ternMux) error { return w.InterruptChecked(id, expected, verify) })
 }
 
 func (p *probedTern) CloseWindow(id string) error { return p.closeChecked(id, "", nil) }
 
 func (p *probedTern) closeChecked(id, expected string, verify PaneVerifier) error {
-	w, err := p.resolve(id)
-	if err != nil {
-		return err
-	}
-	return w.closeChecked(id, expected, verify)
+	return p.withWindow(id, func(w ternMux) error { return w.closeChecked(id, expected, verify) })
 }
 
 func (p *probedTern) MoveWindow(id, target string) error {
-	w, err := p.resolve(id)
-	if err != nil {
-		return err
-	}
-	return w.MoveWindow(id, target)
+	return p.withWindow(id, func(w ternMux) error { return w.MoveWindow(id, target) })
 }
 
 func (p *probedTern) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
@@ -332,27 +334,15 @@ func (p *probedTern) PlaceAgentPane(dst Location, a AgentPlacement) (Location, s
 }
 
 func (p *probedTern) LaunchInParent(dst Location, a AgentPlacement) error {
-	w, err := p.resolve(dst.Instance)
-	if err != nil {
-		return err
-	}
-	return w.LaunchInParent(dst, a)
+	return p.withWindow(dst.Instance, func(w ternMux) error { return w.LaunchInParent(dst, a) })
 }
 
 func (p *probedTern) RestoreWindow(loc Location, a AgentPlacement, focus bool) error {
-	w, err := p.resolve(loc.Instance)
-	if err != nil {
-		return err
-	}
-	return w.RestoreWindow(loc, a, focus)
+	return p.withWindow(loc.Instance, func(w ternMux) error { return w.RestoreWindow(loc, a, focus) })
 }
 
 func (p *probedTern) NewPane(loc Location, cmd string) error {
-	w, err := p.resolve(loc.Instance)
-	if err != nil {
-		return err
-	}
-	return w.NewPane(loc, cmd)
+	return p.withWindow(loc.Instance, func(w ternMux) error { return w.NewPane(loc, cmd) })
 }
 
 func (p *probedTern) createLocation(parent Location, name string) (Location, error) {
@@ -364,9 +354,5 @@ func (p *probedTern) createLocation(parent Location, name string) (Location, err
 }
 
 func (p *probedTern) changeLocation(loc Location, verb, value string, dst Location) error {
-	w, err := p.resolve(loc.Instance)
-	if err != nil {
-		return err
-	}
-	return w.changeLocation(loc, verb, value, dst)
+	return p.withWindow(loc.Instance, func(w ternMux) error { return w.changeLocation(loc, verb, value, dst) })
 }

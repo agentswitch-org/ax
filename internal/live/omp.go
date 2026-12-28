@@ -1,58 +1,103 @@
 package live
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
-	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
-	"github.com/google/uuid"
 )
+
+// OMPHasSelector reports whether the command starts with a conversation
+// selector. This changes how OMP interprets the next positional word.
+func OMPHasSelector(args []string) bool {
+	return len(args) >= 2 && (args[0] == "--session-id" || args[0] == "--resume" || args[0] == "--restore")
+}
+
+// OMPUtility identifies subcommands OMP still dispatches after a selector.
+func OMPUtility(word string) bool {
+	switch word {
+	case "session", "install", "update", "config", "stats", "models", "plugin", "auth", "login", "setup", "acp":
+		return true
+	}
+	return false
+}
+
+// CheckOMPLease runs the read-only lease query in the selected store.
+// Neither a held lease nor the query process identifies an input owner.
+func CheckOMPLease(id, bin, dir string, env []string) error {
+	return checkOMPLease(id, bin, dir, env, false)
+}
+
+// CheckHeldOMPLease checks the selected store before releasing an independently
+// verified owner. A held lease alone is never sufficient to authorize a stop.
+func CheckHeldOMPLease(id, bin, dir string, env []string) error {
+	return checkOMPLease(id, bin, dir, env, true)
+}
+
+func checkOMPLease(id, bin, dir string, env []string, requireHeld bool) error {
+	failure := func(reason string) error {
+		return fmt.Errorf("cannot verify omp Session %s ownership with `omp session lease` (%q): %s", id, bin, reason)
+	}
+	if !filepath.IsAbs(bin) {
+		return failure("missing absolute executable path")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "session", "lease", "--json", "--", id)
+	cmd.Dir, cmd.Env = dir, env
+	cmd.WaitDelay = 250 * time.Millisecond
+	data, err := cmd.Output()
+	if ctx.Err() != nil {
+		return failure("timed out after 3s")
+	}
+	if err != nil {
+		if os.IsNotExist(err) {
+			return failure(fmt.Sprintf("missing executable, interpreter or working directory %q", dir))
+		}
+		return failure(err.Error())
+	}
+	var leases struct{ Held, Unknown []string }
+	if json.Unmarshal(data, &leases) != nil || leases.Held == nil || leases.Unknown == nil {
+		return failure("malformed lease response")
+	}
+	if requireHeld {
+		if len(leases.Held) != 1 || leases.Held[0] != id || len(leases.Unknown) != 0 {
+			return failure("expected the running Session's lease in the saved store; nothing stopped")
+		}
+		return nil
+	}
+	if len(leases.Held) != 0 {
+		return fmt.Errorf("omp already holds Session %s; refusing to open a duplicate; save and quit OMP in the original terminal before retrying", id)
+	}
+	if len(leases.Unknown) != 0 {
+		return failure("unknown lease status")
+	}
+	return nil
+}
 
 // Keep the birth record under the PID, not the launch UUID: after /new,
 // resuming the original Session in another Target must not evict this owner.
 func StartOMP(id string, pid int) error {
-	token := processStartToken(pid)
-	if token == "" {
-		return fmt.Errorf("cannot verify omp process identity")
-	}
-	path := axdir.StatePath("omp-tui", strconv.Itoa(pid))
-	_ = os.Remove(path)
-	return axdir.WriteFileAtomic(path+".owner", []byte(id+"\t"+directPrefix+token), 0600)
+	return startRoute("omp", id, pid)
 }
 
-func ompReport(pid int) (string, Entry) {
-	if pid <= 0 {
-		return "", Entry{}
-	}
-	path := axdir.StatePath("omp-tui", strconv.Itoa(pid))
-	f, err := os.Open(path)
+// OMPRouteRegistered is a veto, never a Session ID. During /new the
+// extension clears its report before closing the previous journal. A
+// missing or expired heartbeat must not resurrect that conversation.
+func OMPRouteRegistered(pid int) bool {
+	data, err := os.ReadFile(axdir.StatePath("omp-tui", strconv.Itoa(pid)+".owner"))
 	if err != nil {
-		return "", Entry{}
+		return !os.IsNotExist(err)
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() != 73 {
-		return "", Entry{}
-	}
-	if age := time.Since(st.ModTime()); age < 0 || age > 6*time.Second {
-		return "", Entry{}
-	}
-	data, err := io.ReadAll(io.LimitReader(f, 74))
-	launch, active, ok := strings.Cut(string(data), "\t")
-	if err != nil || !ok || len(launch) != 36 || len(active) != 36 || uuid.Validate(launch) != nil || uuid.Validate(active) != nil {
-		return "", Entry{}
-	}
-	owner, err := os.ReadFile(path + ".owner")
-	id, token, ok := strings.Cut(string(owner), "\t")
-	e := Entry{PID: pid, Cmd: "omp", StartToken: token}
-	if err != nil || !ok || id != launch || !Running(e) {
-		return "", Entry{}
-	}
-	return active, e
+	_, token, ok := strings.Cut(string(data), "\t")
+	return !ok || Running(Entry{PID: pid, StartToken: token})
 }
 
 // OMPOwners excludes ambiguous reports, including clients on other sockets.
@@ -64,8 +109,9 @@ func OMPOwners() map[string]Entry {
 		if err != nil {
 			continue
 		}
-		id, owner := ompReport(pid)
-		if id == "" {
+		r, _ := readRoute("omp", pid)
+		id, owner := r.active, r.owner
+		if !r.fresh || id == "" {
 			continue
 		}
 		if owners == nil {

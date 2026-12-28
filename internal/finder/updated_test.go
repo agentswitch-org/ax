@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,32 @@ func TestUpdatedColumnAndSortUseTheSameClock(t *testing.T) {
 		filter := view.ColumnFilterText(cfg, nil, s, m, 0)
 		if cell != want || filter != want {
 			t.Fatalf("%s at %d: cell %q, filter %q, want %q", s.ID, i, cell, filter, want)
+		}
+	}
+}
+
+func TestUpdatedOrderKeepsShellOutputBehindSessions(t *testing.T) {
+	now := time.Now()
+	rows := []session.Session{
+		{Details: session.Details{ID: "shell", Dir: "old", Last: now.Add(time.Hour)}, NonAgent: true},
+		{Details: session.Details{ID: "pane", Dir: "tools", Last: now.Add(2 * time.Hour)}, NonAgent: true},
+		{Details: session.Details{ID: "old", Dir: "old", Last: now.Add(-time.Hour)}},
+		{Details: session.Details{ID: "new", Dir: "new", Last: now}},
+		{Details: session.Details{ID: "tie", Dir: "new", Last: now}},
+	}
+	p := newTestPicker(rows, nil)
+	p.Config.Columns = []string{"age"}
+	p.groupBy = "dir"
+	for _, desc := range []bool{true, false} {
+		p.sortDesc = desc
+		p.applySort()
+		p.recompute()
+		want := []string{"new", "tie", "old", "shell", "pane"}
+		if !desc {
+			want = []string{"old", "shell", "new", "tie", "pane"}
+		}
+		if ids := testMatchIDs(p); !slices.Equal(ids, want) || p.summary.Panes != 2 {
+			t.Fatalf("descending=%t: got %v, want %v", desc, ids, want)
 		}
 	}
 }

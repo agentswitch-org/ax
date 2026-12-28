@@ -37,15 +37,15 @@ func bindingCommand(args []string) error {
 		case 2:
 			target = args[1]
 			if !muxkeys.TargetSupported(target) {
-				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, tern, or zellij)", target)
+				return fmt.Errorf("unknown binding target %q (use %s)", target, strings.Join(muxkeys.SupportedBackends(), ", "))
 			}
 		case 3:
 			source, target = args[1], args[2]
 			if !muxkeys.SourceSupported(source) {
-				return fmt.Errorf("unknown binding source %q (use tmux, herdr, herdr-app, or zellij)", source)
+				return fmt.Errorf("unknown binding source %q (use %s)", source, strings.Join(muxkeys.SupportedBackends(), ", "))
 			}
 			if !muxkeys.TargetSupported(target) {
-				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, tern, or zellij)", target)
+				return fmt.Errorf("unknown binding target %q (use %s)", target, strings.Join(muxkeys.SupportedBackends(), ", "))
 			}
 		default:
 			return errors.New("use ax bindings status [[FROM] TO]")
@@ -92,14 +92,17 @@ func bindingCommand(args []string) error {
 				target = args[2]
 			}
 			if !muxkeys.TargetSupported(target) {
-				return fmt.Errorf("unknown binding target %q (use tmux, herdr, herdr-app, tern, or zellij)", target)
+				return fmt.Errorf("unknown binding target %q (use %s)", target, strings.Join(muxkeys.SupportedBackends(), ", "))
 			}
 			if source == target {
-				return fmt.Errorf("source and target multiplexer are both %q", target)
+				return fmt.Errorf("source and target Clients are both %q", target)
 			}
 			h, err := muxkeys.LoadSource(source)
 			if err != nil {
 				return err
+			}
+			for _, line := range h.Limits(target) {
+				fmt.Println(line)
 			}
 			if err := muxkeys.Apply(target, h); err != nil {
 				return err
@@ -115,5 +118,5 @@ func bindingCommand(args []string) error {
 			return mux.NavigateHerdr(args[1], args[2])
 		}
 	}
-	return errors.New("use status [[FROM] TO], apply FROM [TO], launcher tmux|herdr|herdr-app|tern|zellij, on or off")
+	return fmt.Errorf("use status [[FROM] TO], apply FROM [TO], launcher TARGET, on or off (Clients: %s)", strings.Join(muxkeys.SupportedBackends(), ", "))
 }

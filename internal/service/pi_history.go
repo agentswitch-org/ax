@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/agentswitch-org/ax/internal/adopt"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
@@ -19,35 +20,106 @@ import (
 // A newly tagged Target is not ready for input until Pi or omp reports its UUID.
 // Check the cheap process record before scanning the entire mux inventory.
 func waitForRoutedLaunch(ctx context.Context, m mux.Multiplexer, id, paneID string) (mux.Pane, error) {
+	p, _, err := waitForRoutedLaunchOwner(ctx, m, id, paneID, "", false)
+	return p, err
+}
+
+func waitForRoutedLaunchOwner(ctx context.Context, m mux.Multiplexer, id, paneID, launchKey string, requireInitial bool) (mux.Pane, broker.Info, error) {
 	inspector, ok := m.(mux.Inspector)
 	if !ok {
-		return mux.Pane{}, fmt.Errorf("cannot verify Session %s without a Target inventory", id)
+		return mux.Pane{}, broker.Info{}, fmt.Errorf("cannot verify Session %s without a Location inventory", id)
 	}
-	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	for {
-		entry, _ := live.Lookup(id)
-		if entry.PID > 0 {
-			if inv, err := inspector.Inventory(); err == nil {
-				for _, p := range inv.Panes {
-					if p.PID != entry.PID || !p.Location.IsTarget() || (paneID != "" && stripCompositePrefix(p.ID) != stripCompositePrefix(paneID)) {
-						continue
-					}
-					if verifiedRoutedSession(p, id) {
-						return p, nil
-					}
+	var (
+		found     mux.Pane
+		foundInfo broker.Info
+	)
+	timedOut, err := pollUntil(ctx, 8*time.Second, 60*time.Millisecond, func(context.Context) (bool, error) {
+		info, managed := broker.Lookup(id)
+		var entry live.Entry
+		if launchKey != "" {
+			if !managed {
+				return false, nil
+			}
+			if info.ID != id || info.LaunchID != id || info.RunID == "" || info.PID <= 1 || info.LaunchKey != launchKey || (requireInitial && !info.InitialLaunch) {
+				return false, ErrRunChanged
+			}
+			if !managedRouteReady(info) || len(info.Clients) == 0 {
+				return false, nil
+			}
+		} else {
+			entry, _ = live.Lookup(id)
+			if entry.PID == 0 && !managed {
+				return false, nil
+			}
+			if managed && (!managedRouteReady(info) || len(info.Clients) == 0) {
+				return false, nil
+			}
+		}
+		inv, invErr := inspector.Inventory()
+		if invErr != nil {
+			return false, nil
+		}
+		for _, p := range inv.Panes {
+			if !p.Location.IsTarget() || (paneID != "" && stripCompositePrefix(p.ID) != stripCompositePrefix(paneID)) {
+				continue
+			}
+			if managed {
+				if !p.Managed || !p.SessionVerified || p.Dead || p.SessionID != id || !slices.Contains(info.Clients, p.PID) {
+					continue
 				}
+				current, ok := broker.Lookup(id)
+				if !ok {
+					return false, nil
+				}
+				if current.ID != id || current.RunID != info.RunID || current.PID != info.PID ||
+					(launchKey != "" && (current.LaunchID != id || current.LaunchKey != launchKey || (requireInitial && !current.InitialLaunch))) {
+					return false, ErrRunChanged
+				}
+				if !managedRouteReady(current) || !slices.Contains(current.Clients, p.PID) {
+					return false, nil
+				}
+				found, foundInfo = p, current
+				return true, nil
+			}
+			if !p.Managed && p.PID == entry.PID && verifiedRoutedSession(p, id) {
+				found = p
+				return true, nil
 			}
 		}
-		select {
-		case <-wait.Done():
-			if ctx.Err() != nil {
-				return mux.Pane{}, ctx.Err()
-			}
-			return mux.Pane{}, fmt.Errorf("harness did not confirm Session %s; check the opened Target before starting another Session", id)
-		case <-time.After(60 * time.Millisecond):
+		return false, nil
+	})
+	if timedOut {
+		if ctx.Err() != nil {
+			return mux.Pane{}, broker.Info{}, ctx.Err()
 		}
+		return mux.Pane{}, broker.Info{}, fmt.Errorf("harness did not confirm Session %s; check the opened Location before starting another Session", id)
 	}
+	return found, foundInfo, err
+}
+
+// WaitForDetachedRoute confirms the native Session ID on the new supervisor.
+func WaitForDetachedRoute(ctx context.Context, info broker.Info) error {
+	timedOut, err := pollUntil(ctx, 8*time.Second, 60*time.Millisecond, func(context.Context) (bool, error) {
+		if !managedRouteReady(info) {
+			return false, nil
+		}
+		if current, ok := broker.Lookup(info.ID); ok && current.RunID == info.RunID {
+			return true, nil
+		}
+		return false, fmt.Errorf("managed Session %q changed before confirming its route", info.ID)
+	})
+	if timedOut {
+		return fmt.Errorf("harness did not confirm Session %q; check it before retrying: %w", info.ID, err)
+	}
+	return err
+}
+
+func managedRouteReady(info broker.Info) bool {
+	if cmp.Or(info.Format, info.Harness) == "omp" {
+		return live.OMPOwners()[info.ID].PID == info.PID
+	}
+	launch, active := live.PiRoute(info.PID)
+	return active == info.ID && (info.LaunchID == "" || launch == info.LaunchID)
 }
 
 // Only the foreground process with a fresh route can identify a Session

@@ -22,7 +22,7 @@ func indexedOMPJournal(rows []session.Session, reported string) (session.Session
 			continue
 		}
 		if saved != nil || cmp.Or(row.Format, row.Harness) != "omp" || row.Harness != "omp" || row.Database != "" ||
-			row.Subagent || row.Parent != "" || row.OMPMoved || row.NonAgent || row.LivePane != "" ||
+			row.Managed || row.Subagent || row.Parent != "" || row.OMPMoved || row.NonAgent || row.LivePane != "" ||
 			adopt.IsNativeID(row.ID) || axdir.ValidateSessionID(row.ID) != nil {
 			return session.Session{}, false
 		}

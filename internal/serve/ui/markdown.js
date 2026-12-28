@@ -164,7 +164,7 @@
       if (thumb?.kind === "image" && !thumb.origin) {
         activeRenderOpts.inlineSeen?.add(thumb.path);
         activeRenderOpts.inlineSeen?.add(ref.path);
-        return `<button type="button" class="md-inline-media" ${ref.attrs} title="Preview ${esc(ref.name)}"><img src="${esc(thumb.url)}&amp;thumbnail=1" alt="${esc(alt)}" loading="lazy" decoding="async"><span class="md-inline-media-cap">${ref.kind === "video" ? "Play · " : ""}${highlight(alt, q)}${ref.origin ? ` · ${esc(ref.origin)}` : ""}</span></button>`;
+        return `<button type="button" class="md-inline-media" ${ref.attrs} title="Preview ${esc(ref.name)}"><img src="${esc(activeRenderOpts.thumbnailURL?.(thumb.url) || thumb.url)}" alt="${esc(alt)}" loading="lazy" decoding="async"><span class="md-inline-media-cap">${ref.kind === "video" ? "Play · " : ""}${highlight(alt, q)}${ref.origin ? ` · ${esc(ref.origin)}` : ""}</span></button>`;
       }
       return mediaLink(ref, highlight(altRaw.trim() || ref.name, q));
     }
@@ -218,6 +218,13 @@
     return renderLabel(labelRaw, q);
   }
 
+  function skipCodeSpan(s, i) {
+    let ticks = 0;
+    while (i + ticks < s.length && s[i + ticks] === "`") ticks++;
+    const close = findClosingTicks(s, i + ticks, ticks);
+    return close >= 0 ? close + ticks : i + ticks;
+  }
+
   // Find matching delimiter outside backtick code spans.
   function findClosingDelim(s, start, delim) {
     const n = s.length;
@@ -229,14 +236,7 @@
         continue;
       }
       if (s[i] === "`") {
-        let ticks = 0;
-        while (i + ticks < n && s[i + ticks] === "`") ticks++;
-        const close = findClosingTicks(s, i + ticks, ticks);
-        if (close >= 0) {
-          i = close + ticks;
-          continue;
-        }
-        i += ticks;
+        i = skipCodeSpan(s, i);
         continue;
       }
       if (s.startsWith(delim, i)) {
@@ -278,14 +278,7 @@
     let depth = 1;
     while (i < n && depth > 0) {
       if (s[i] === "\\" && i + 1 < n) { i += 2; continue; }
-      if (s[i] === "`") {
-        let ticks = 0;
-        while (i + ticks < n && s[i + ticks] === "`") ticks++;
-        const close = findClosingTicks(s, i + ticks, ticks);
-        if (close >= 0) { i = close + ticks; continue; }
-        i += ticks;
-        continue;
-      }
+      if (s[i] === "`") { i = skipCodeSpan(s, i); continue; }
       if (s[i] === "[") depth++;
       else if (s[i] === "]") depth--;
       i++;
@@ -315,6 +308,15 @@
   function isWordChar(ch) {
     return !!ch && /[A-Za-z0-9_]/.test(ch);
   }
+
+  const INLINE_DELIMS = [
+    ["***", "<strong><em>", "</em></strong>", false, false],
+    ["**", "<strong>", "</strong>", false, false],
+    ["__", "<strong>", "</strong>", true, false],
+    ["~~", "<del>", "</del>", false, false],
+    ["*", "<em>", "</em>", false, true],
+    ["_", "<em>", "</em>", true, true],
+  ];
 
   function renderInline(text, q) {
     const s = String(text == null ? "" : text);
@@ -402,66 +404,25 @@
         }
       }
 
-      // 5. Bold + Italic (***...***)
-      if (s.startsWith("***", i) && i + 3 < n && !/\s/.test(s[i + 3])) {
-        const close = findClosingDelim(s, i + 3, "***");
-        if (close > i + 3) {
-          flush();
-          out += `<strong><em>${renderInline(s.slice(i + 3, close), q)}</em></strong>`;
-          i = close + 3;
-          continue;
+      // 5. Emphasis, strong, bold+italic, and strikethrough
+      if (ch === "*" || ch === "_" || ch === "~") {
+        let matched = false;
+        for (const [delim, openTag, closeTag, wordBound, noDouble] of INLINE_DELIMS) {
+          const len = delim.length;
+          if (!s.startsWith(delim, i)) continue;
+          if (noDouble && s[i + 1] === delim) continue;
+          if (i + len >= n || /\s/.test(s[i + len])) continue;
+          if (wordBound && isWordChar(s[i - 1])) continue;
+          const close = findClosingDelim(s, i + len, delim);
+          if (close > i + len && (!wordBound || !isWordChar(s[close + len]))) {
+            flush();
+            out += `${openTag}${renderInline(s.slice(i + len, close), q)}${closeTag}`;
+            i = close + len;
+            matched = true;
+            break;
+          }
         }
-      }
-
-      // 6. Strong (**...** or __...__)
-      if (s.startsWith("**", i) && i + 2 < n && !/\s/.test(s[i + 2])) {
-        const close = findClosingDelim(s, i + 2, "**");
-        if (close > i + 2) {
-          flush();
-          out += `<strong>${renderInline(s.slice(i + 2, close), q)}</strong>`;
-          i = close + 2;
-          continue;
-        }
-      }
-      if (s.startsWith("__", i) && i + 2 < n && !/\s/.test(s[i + 2]) && !isWordChar(s[i - 1])) {
-        const close = findClosingDelim(s, i + 2, "__");
-        if (close > i + 2 && !isWordChar(s[close + 2])) {
-          flush();
-          out += `<strong>${renderInline(s.slice(i + 2, close), q)}</strong>`;
-          i = close + 2;
-          continue;
-        }
-      }
-
-      // 7. Strikethrough (~~...~~)
-      if (s.startsWith("~~", i) && i + 2 < n && !/\s/.test(s[i + 2])) {
-        const close = findClosingDelim(s, i + 2, "~~");
-        if (close > i + 2) {
-          flush();
-          out += `<del>${renderInline(s.slice(i + 2, close), q)}</del>`;
-          i = close + 2;
-          continue;
-        }
-      }
-
-      // 8. Emphasis (*...* or _..._)
-      if (ch === "*" && s[i + 1] !== "*" && i + 1 < n && !/\s/.test(s[i + 1])) {
-        const close = findClosingDelim(s, i + 1, "*");
-        if (close > i + 1) {
-          flush();
-          out += `<em>${renderInline(s.slice(i + 1, close), q)}</em>`;
-          i = close + 1;
-          continue;
-        }
-      }
-      if (ch === "_" && s[i + 1] !== "_" && i + 1 < n && !/\s/.test(s[i + 1]) && !isWordChar(s[i - 1])) {
-        const close = findClosingDelim(s, i + 1, "_");
-        if (close > i + 1 && !isWordChar(s[close + 1])) {
-          flush();
-          out += `<em>${renderInline(s.slice(i + 1, close), q)}</em>`;
-          i = close + 1;
-          continue;
-        }
+        if (matched) continue;
       }
 
       plain += ch;
@@ -489,20 +450,23 @@
     rust: new Set(["String","Vec","Option","Result","Some","None","Ok","Err","Box","Arc","Rc","HashMap","HashSet","u8","u16","u32","u64","usize","i8","i16","i32","i64","isize","f32","f64","bool","str","char"]),
   };
 
+  const LANG_ALIASES = {
+    golang: "go",
+    javascript: "js", typescript: "js", ts: "js", tsx: "js", jsx: "js", mjs: "js", cjs: "js",
+    python: "py", py3: "py",
+    bash: "sh", zsh: "sh", shell: "sh", console: "sh", terminal: "sh",
+    rs: "rust",
+    yml: "config", yaml: "config", toml: "config", ini: "config", conf: "config",
+    json: "json", jsonc: "json",
+    diff: "diff", patch: "diff",
+    "c++": "c", cpp: "c", cc: "c", cxx: "c", h: "c", hpp: "c",
+    html: "html", xml: "html", svg: "html",
+    css: "css", scss: "css",
+  };
+
   function normalizeLang(raw) {
     const l = String(raw || "").trim().toLowerCase().split(/\s+/)[0];
-    if (l === "golang") return "go";
-    if (["javascript","typescript","ts","tsx","jsx","mjs","cjs"].includes(l)) return "js";
-    if (["python","py3"].includes(l)) return "py";
-    if (["bash","zsh","shell","console","terminal"].includes(l)) return "sh";
-    if (["rs"].includes(l)) return "rust";
-    if (["yml","yaml","toml","ini","conf"].includes(l)) return "config";
-    if (["json","jsonc"].includes(l)) return "json";
-    if (["diff","patch"].includes(l)) return "diff";
-    if (["c++","cpp","cc","cxx","h","hpp"].includes(l)) return "c";
-    if (["html","xml","svg"].includes(l)) return "html";
-    if (["css","scss"].includes(l)) return "css";
-    return l;
+    return Object.hasOwn(LANG_ALIASES, l) ? LANG_ALIASES[l] : l;
   }
 
   function tokSpan(cls, text, q) {
@@ -513,8 +477,8 @@
     if (lang === "diff") {
       if (line.startsWith("+++") || line.startsWith("---")) return tokSpan("tok-cmt", line, q);
       if (line.startsWith("@@")) return tokSpan("md-diff-hunk", line, q);
-      if (line.startsWith("+")) return `<span class="md-diff-add">${highlight(line, q)}</span>`;
-      if (line.startsWith("-")) return `<span class="md-diff-del">${highlight(line, q)}</span>`;
+      if (line.startsWith("+")) return tokSpan("md-diff-add", line, q);
+      if (line.startsWith("-")) return tokSpan("md-diff-del", line, q);
       return highlight(line, q);
     }
 
@@ -533,8 +497,7 @@
     if (lang === "html") {
       return line.replace(/(<!--.*?--!?>)|(<\/?[A-Za-z0-9:-]+)|(\/?>)|("[^"]*"|'[^']*')/g, (m, cmt, tag, end, str) => {
         if (cmt) return tokSpan("tok-cmt", cmt, q);
-        if (tag) return tokSpan("tok-kw", tag, q);
-        if (end) return tokSpan("tok-kw", end, q);
+        if (tag || end) return tokSpan("tok-kw", tag || end, q);
         if (str) return tokSpan("tok-str", str, q);
         return highlight(m, q);
       });
@@ -572,20 +535,11 @@
       const ch = line[i];
 
       // Line comments
-      if (slashComments && ch === "/" && line[i + 1] === "/") {
+      if ((slashComments && ch === "/" && line[i + 1] === "/") ||
+          (hashComments && ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) ||
+          (dashComments && ch === "-" && line[i + 1] === "-")) {
         flush();
-        out += tokSpan("tok-cmt", line.slice(i), q);
-        return out;
-      }
-      if (hashComments && ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
-        flush();
-        out += tokSpan("tok-cmt", line.slice(i), q);
-        return out;
-      }
-      if (dashComments && ch === "-" && line[i + 1] === "-") {
-        flush();
-        out += tokSpan("tok-cmt", line.slice(i), q);
-        return out;
+        return out + tokSpan("tok-cmt", line.slice(i), q);
       }
       // Inline /* ... */ comment
       if (slashComments && ch === "/" && line[i + 1] === "*") {
@@ -761,6 +715,22 @@
     return renderInline(text, q);
   }
 
+  const HR_RE = /^(?:---+|\*\*\*+|___+)$/;
+
+  function readFencedCode(lines, start, fence, baseIndent = 0) {
+    const codeLines = [];
+    let i = start + 1;
+    while (i < lines.length && !isFenceClose(lines[i], fence)) {
+      const rawL = lines[i];
+      let strip = 0;
+      while (strip < baseIndent && strip < rawL.length && rawL[strip] === " ") strip++;
+      codeLines.push(strip ? rawL.slice(strip) : rawL);
+      i++;
+    }
+    const closed = i < lines.length;
+    return { codeLines, closed, next: closed ? i + 1 : i };
+  }
+
   function renderBlocks(lines, q) {
     const out = [];
     let i = 0;
@@ -776,20 +746,14 @@
       // 1. Fenced code block
       const fence = isFenceOpen(line);
       if (fence) {
-        const codeLines = [];
-        i++;
-        while (i < n && !isFenceClose(lines[i], fence)) {
-          codeLines.push(lines[i]);
-          i++;
-        }
-        const closed = i < n;
-        if (closed) i++;
-        out.push(renderCodeBlock(codeLines, fence.lang, q, closed));
+        const block = readFencedCode(lines, i, fence);
+        i = block.next;
+        out.push(renderCodeBlock(block.codeLines, fence.lang, q, block.closed));
         continue;
       }
 
       // 2. Horizontal rule
-      if (/^(?:---+|\*\*\*+|___+)$/.test(tr)) {
+      if (HR_RE.test(tr)) {
         out.push(`<hr class="md-hr">`);
         i++;
         continue;
@@ -903,18 +867,9 @@
           const innerFence = isFenceOpen(cur);
           if (innerFence && stack.length && stack[stack.length - 1].openLi) {
             const baseIndent = cur.match(/^(\s*)/)[1].length;
-            const codeLines = [];
-            i++;
-            while (i < n && !isFenceClose(lines[i], innerFence)) {
-              const rawL = lines[i];
-              let strip = 0;
-              while (strip < baseIndent && strip < rawL.length && rawL[strip] === " ") strip++;
-              codeLines.push(rawL.slice(strip));
-              i++;
-            }
-            const closed = i < n;
-            if (closed) i++;
-            listHTML += renderCodeBlock(codeLines, innerFence.lang, q, closed);
+            const block = readFencedCode(lines, i, innerFence, baseIndent);
+            i = block.next;
+            listHTML += renderCodeBlock(block.codeLines, innerFence.lang, q, block.closed);
             continue;
           }
 
@@ -939,7 +894,7 @@
         const pl = lines[i];
         const ptr = pl.trim();
         if (!ptr) break;
-        if (isFenceOpen(pl) || /^(?:---+|\*\*\*+|___+)$/.test(ptr) || /^#{1,6}\s+/.test(ptr) || ptr.startsWith(">") || matchListItem(pl)) {
+        if (isFenceOpen(pl) || HR_RE.test(ptr) || /^#{1,6}\s+/.test(ptr) || ptr.startsWith(">") || matchListItem(pl)) {
           break;
         }
         if (pl.includes("|") && i + 1 < n && parseTableDelim(lines[i + 1])) break;

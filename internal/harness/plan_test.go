@@ -116,6 +116,14 @@ func TestCodexPlansSuppressStartupUpdatePopup(t *testing.T) {
 	}
 }
 
+func TestCodexNodeResumeKeepsScriptFirst(t *testing.T) {
+	h := config.Harness{Name: "codex", Format: "codex", ResumeArgv: []string{"node", "/opt/cli.js", "resume", "{id}"}}
+	p, err := PlanResume(config.Config{}, h, session.Session{Details: session.Details{ID: "thread"}}, ResumePlanOptions{})
+	if err != nil || !slices.Equal(p.Argv, []string{"node", "/opt/cli.js", "resume", "thread"}) {
+		t.Fatalf("Codex options redirected the interpreter: %q %v", p.Argv, err)
+	}
+}
+
 func TestCodexGlobalFlagsBeforeSubcommand(t *testing.T) {
 	h := config.Harness{Name: "codex", Format: "codex", LaunchArgv: []string{"codex"}}
 	for _, args := range [][]string{
@@ -134,6 +142,33 @@ func TestCodexGlobalFlagsBeforeSubcommand(t *testing.T) {
 		plan, err := PlanLaunch(config.Config{}, h, LaunchPlanOptions{Args: args})
 		if err != nil || !slices.Contains(plan.Argv, "check_for_update_on_startup=false") {
 			t.Errorf("interactive args %q: got %q, %v", args, plan.Argv, err)
+		}
+	}
+}
+
+func TestNativeSelectorsCannotRedirectStart(t *testing.T) {
+	cfg := config.Default()
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"claude", "--resume=other"}, {"pi", "--session other"}, {"grok", "-s other"},
+		{"opencode", "-s=other"}, {"agy", "--conversation other"},
+		{"claude", "--fork-session"}, {"opencode", "--fork"},
+	} {
+		h, _ := LookupConfig(cfg.Harnesses, tc.name)
+		if _, err := PlanLaunch(cfg, h, LaunchPlanOptions{RawArgs: tc.args}); err == nil {
+			t.Errorf("%s launch allowed %q", tc.name, tc.args)
+		}
+		if _, err := PlanResume(cfg, h, session.Session{Details: session.Details{ID: "saved"}}, ResumePlanOptions{Args: tc.args}); err == nil {
+			t.Errorf("%s resume allowed %q", tc.name, tc.args)
+		}
+	}
+	h, _ := LookupConfig(cfg.Harnesses, "codex")
+	for _, args := range [][]string{{"--model", "resume", "prompt"}, {"--", "resume"}, {"exec", "resume", "id"}, {"resume", "--help"}} {
+		plan, err := PlanLaunch(cfg, h, LaunchPlanOptions{Args: args})
+		if err != nil || !slices.Equal(plan.Argv[len(plan.Argv)-len(args):], args) {
+			t.Fatalf("lost Codex argument or helper: %q, %v", plan.Argv, err)
 		}
 	}
 }

@@ -51,9 +51,9 @@ func ReadLiveStatus(format, id, filePath, database string) LiveStatus {
 	case "antigravity", "agy":
 		return parseAntigravityLiveStatus(lines)
 	case "claude":
-		return parseClaudeLiveStatus(lines)
+		return parseBlockLiveStatus(lines, true)
 	case "pi":
-		return parsePiLiveStatus(lines)
+		return parseBlockLiveStatus(lines, false)
 	case "omp":
 		return parseOMPLiveStatus(lines)
 	case "codex":
@@ -87,21 +87,18 @@ func readTailJSONLines(path string, maxBytes int64) [][]byte {
 		return nil
 	}
 	if start > 0 {
-		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
-			raw = raw[nl+1:]
-		} else {
+		nl := bytes.IndexByte(raw, '\n')
+		if nl < 0 {
 			return nil
 		}
+		raw = raw[nl+1:]
 	}
 	var out [][]byte
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
-		ln := bytes.TrimSpace(sc.Bytes())
-		if len(ln) > 0 && ln[0] == '{' {
-			cp := make([]byte, len(ln))
-			copy(cp, ln)
-			out = append(out, cp)
+		if ln := bytes.TrimSpace(sc.Bytes()); len(ln) > 0 && ln[0] == '{' {
+			out = append(out, bytes.Clone(ln))
 		}
 	}
 	return out
@@ -121,12 +118,7 @@ func clipStatusText(s string, maxLen int) string {
 
 func firstHeadingOrLine(raw string, maxLen int) string {
 	for _, ln := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		t := strings.TrimSpace(ln)
-		if t == "" {
-			continue
-		}
-		t = strings.Trim(t, "*#_` ")
-		if t != "" {
+		if t := strings.Trim(strings.TrimSpace(ln), "*#_` "); t != "" {
 			return clipStatusText(t, maxLen)
 		}
 	}
@@ -135,22 +127,20 @@ func firstHeadingOrLine(raw string, maxLen int) string {
 
 func jsonStringArg(args map[string]any, keys ...string) string {
 	for _, k := range keys {
-		if v, ok := args[k]; ok {
-			if s, ok := v.(string); ok {
-				s = strings.TrimSpace(s)
-				if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-					var unq string
-					if json.Unmarshal([]byte(s), &unq) == nil {
-						s = strings.TrimSpace(unq)
-					}
-				}
-				if s != "" {
-					return s
-				}
+		if s, ok := args[k].(string); ok {
+			if s = unquoteJSONString(s); s != "" {
+				return s
 			}
 		}
 	}
 	return ""
+}
+
+func toolSummaryWithArg(prefix, val, fallback string, limit int) string {
+	if val != "" {
+		return prefix + clipStatusText(val, limit)
+	}
+	return fallback
 }
 
 func summarizeToolCall(name string, args map[string]any, rawInput string) string {
@@ -161,8 +151,7 @@ func summarizeToolCall(name string, args map[string]any, rawInput string) string
 	pathVal := jsonStringArg(args, "file_path", "path", "Path", "target_file", "TargetFile", "DirectoryPath", "SearchPath")
 	base := ""
 	if pathVal != "" {
-		base = filepath.Base(pathVal)
-		if base == "." || base == "/" || base == "" {
+		if base = filepath.Base(pathVal); base == "." || base == "/" || base == "" {
 			base = pathVal
 		}
 	}
@@ -170,66 +159,39 @@ func summarizeToolCall(name string, args map[string]any, rawInput string) string
 	if cmdVal == "" && rawInput != "" {
 		cmdVal = extractInlineCmd(rawInput)
 	}
-	switch {
-	case low == "bash" || low == "run_command" || low == "exec" || low == "exec_command" || low == "shell" || low == "shell_command":
-		if cmdVal != "" {
-			return "Running: " + clipStatusText(cmdVal, 80)
-		}
-		return "Running command"
-	case low == "read" || low == "read_file" || low == "view_file" || low == "view_file_outline":
-		if base != "" {
-			return "Reading " + clipStatusText(base, 72)
-		}
-		return "Reading file"
-	case low == "edit" || low == "multiedit" || low == "edit_file" || low == "replace_file_content" || low == "multi_replace_file_content":
-		if base != "" {
-			return "Editing " + clipStatusText(base, 72)
-		}
-		return "Editing file"
-	case low == "write" || low == "write_file" || low == "write_to_file":
-		if base != "" {
-			return "Writing " + clipStatusText(base, 72)
-		}
-		return "Writing file"
-	case low == "apply_patch":
+	switch low {
+	case "bash", "run_command", "exec", "exec_command", "shell", "shell_command":
+		return toolSummaryWithArg("Running: ", cmdVal, "Running command", 80)
+	case "read", "read_file", "view_file", "view_file_outline":
+		return toolSummaryWithArg("Reading ", base, "Reading file", 72)
+	case "edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content":
+		return toolSummaryWithArg("Editing ", base, "Editing file", 72)
+	case "write", "write_file", "write_to_file":
+		return toolSummaryWithArg("Writing ", base, "Writing file", 72)
+	case "apply_patch":
 		return "Applying patch"
-	case low == "grep" || low == "grep_search" || low == "ripgrep":
-		if q := jsonStringArg(args, "pattern", "Query", "query"); q != "" {
-			return "Searching: " + clipStatusText(q, 72)
-		}
-		return "Searching files"
-	case low == "glob" || low == "find_by_name" || low == "list_dir":
+	case "grep", "grep_search", "ripgrep":
+		return toolSummaryWithArg("Searching: ", jsonStringArg(args, "pattern", "Query", "query"), "Searching files", 72)
+	case "glob", "find_by_name", "list_dir":
 		if q := jsonStringArg(args, "pattern", "Pattern"); q != "" {
 			return "Finding " + clipStatusText(q, 72)
 		}
-		if base != "" {
-			return "Exploring " + clipStatusText(base, 72)
-		}
-		return "Exploring files"
-	case low == "search_web" || low == "websearch" || low == "web_search":
-		if q := jsonStringArg(args, "query", "q"); q != "" {
-			return "Searching web: " + clipStatusText(q, 72)
-		}
-		return "Searching web"
-	case low == "webfetch" || low == "read_url_content":
+		return toolSummaryWithArg("Exploring ", base, "Exploring files", 72)
+	case "search_web", "websearch", "web_search":
+		return toolSummaryWithArg("Searching web: ", jsonStringArg(args, "query", "q"), "Searching web", 72)
+	case "webfetch", "read_url_content":
 		return "Fetching URL"
-	case low == "agent" || low == "task" || low == "invoke_subagent":
-		if r := jsonStringArg(args, "Role", "subagent_type", "prompt"); r != "" {
-			return "Subagent: " + clipStatusText(r, 72)
-		}
-		return "Running subagent"
-	case low == "update_steps" || low == "todowrite" || low == "update_plan":
+	case "agent", "task", "invoke_subagent":
+		return toolSummaryWithArg("Subagent: ", jsonStringArg(args, "Role", "subagent_type", "prompt"), "Running subagent", 72)
+	case "update_steps", "todowrite", "update_plan":
 		return "Updating plan"
-	case low == "schedule":
+	case "schedule":
 		return "Waiting on timer"
 	default:
 		if base != "" {
 			return clipStatusText(name+" "+base, 88)
 		}
-		if name != "" {
-			return "Using " + clipStatusText(name, 72)
-		}
-		return "Working…"
+		return toolSummaryWithArg("Using ", name, "Working…", 72)
 	}
 }
 
@@ -242,23 +204,17 @@ func extractInlineCmd(raw string) string {
 		rest := raw[idx+len(marker):]
 		var buf strings.Builder
 		escaped := false
-		for i := 0; i < len(rest); i++ {
+		for i := 0; i < len(rest) && buf.Len() < 120; i++ {
 			ch := rest[i]
 			if escaped {
 				buf.WriteByte(ch)
 				escaped = false
-				continue
-			}
-			if ch == '\\' {
+			} else if ch == '\\' {
 				escaped = true
-				continue
-			}
-			if ch == '"' {
+			} else if ch == '"' {
 				break
-			}
-			buf.WriteByte(ch)
-			if buf.Len() >= 120 {
-				break
+			} else {
+				buf.WriteByte(ch)
 			}
 		}
 		if s := strings.TrimSpace(buf.String()); s != "" {
@@ -296,16 +252,14 @@ func parseAgyChecklist(raw any) []StatusStep {
 		if title == "" {
 			continue
 		}
-		st := strings.ToLower(jsonStringArg(m, "status"))
-		switch st {
+		st := "pending"
+		switch strings.ToLower(jsonStringArg(m, "status")) {
 		case "done", "completed":
 			st = "done"
 		case "in_progress", "running", "working":
 			st = "in_progress"
 		case "failed", "error":
 			st = "failed"
-		default:
-			st = "pending"
 		}
 		out = append(out, StatusStep{Title: clipStatusText(title, 84), Status: st})
 		if len(out) >= 8 {
@@ -315,211 +269,74 @@ func parseAgyChecklist(raw any) []StatusStep {
 	return out
 }
 
-func parseAntigravityLiveStatus(lines [][]byte) LiveStatus {
-	var recs []agyTraceRec
-	lastUserIdx := -1
-	for _, ln := range lines {
-		var r agyTraceRec
-		if json.Unmarshal(ln, &r) != nil {
-			continue
-		}
-		if r.failed() {
-			recs = recs[:0]
-			lastUserIdx = -1
-			continue
-		}
-		if r.Type == "USER_INPUT" {
-			lastUserIdx = len(recs)
-		}
-		recs = append(recs, r)
-	}
-	if len(recs) == 0 {
-		return LiveStatus{}
-	}
-	startIdx := 0
-	if lastUserIdx >= 0 {
-		startIdx = lastUserIdx
-	}
-	var checklist []StatusStep
-	for _, r := range recs {
-		if r.Type == "PLANNER_RESPONSE" {
-			for _, tc := range r.ToolCalls {
-				if tc.Name == "update_steps" {
-					if parsed := parseAgyChecklist(tc.Args["steps"]); len(parsed) > 0 {
-						checklist = parsed
-					}
-				}
-			}
-		}
-	}
+type liveStatusOpts struct {
+	checklist             []StatusStep
+	recentSteps           []StatusStep // optional override (e.g. Antigravity batch steps)
+	pending               *TraceItem   // optional override
+	usePending            bool
+	turnStart             time.Time
+	defaultPhase          string
+	defaultSummary        string
+	errAsFailed           bool
+	fallbackRecent        bool
+	overwriteEmptyThought bool
+}
 
-	slice := recs[startIdx:]
-	var turnStart time.Time
-	if len(slice) > 0 {
-		turnStart = parseTime(slice[0].CreatedAt)
-	}
-	type callInfo struct {
-		name      string
-		summary   string
-		done      bool
-		hidden    bool
-		activeIdx int
-		startedAt time.Time
-	}
-	var activeBatch []callInfo
-	var activeItems []TraceItem
-	bgTasks := map[string]int{}
+func buildLiveStatus(items []TraceItem, opts liveStatusOpts) LiveStatus {
+	var pending *TraceItem
 	var recentSteps []StatusStep
-	var lastThinking string
-	var lastFullThinking string
-	lastCompletedReply := false
-
-	for _, r := range slice {
-		at := parseTime(r.CreatedAt)
-		switch r.Type {
-		case "USER_INPUT":
-			lastCompletedReply = false
-			activeBatch = nil
-			activeItems = nil
-			clear(bgTasks)
-			lastFullThinking = ""
-		case "SYSTEM_MESSAGE":
-			if taskID, st, out, durMs, ok := parseAgyTaskCompletion(r.Content); ok {
-				if idx, exists := bgTasks[taskID]; exists && idx >= 0 && idx < len(activeItems) {
-					delete(bgTasks, taskID)
-					activeItems[idx].Status = st
-					if out != "" {
-						activeItems[idx].Output = clipTraceBody(out, maxLiveThinkingBytes)
-					}
-					if durMs > 0 {
-						activeItems[idx].Duration = durMs
-					}
-				}
+	lastThought, lastThoughtFull := "", ""
+	for i := range items {
+		it := &items[i]
+		if it.Kind == "thought" {
+			if opts.overwriteEmptyThought || it.Summary != "" {
+				lastThought = it.Summary
 			}
-		case "PLANNER_RESPONSE":
-			if think := strings.TrimSpace(r.Thinking); think != "" {
-				lastThinking = firstHeadingOrLine(think, 96)
-				lastFullThinking = think
-				activeItems = append(activeItems, TraceItem{
-					Kind:    "thought",
-					Summary: lastThinking,
-					Text:    clipTraceBody(think, maxLiveThinkingBytes),
-					Time:    at,
-				})
-			}
-			if len(r.ToolCalls) > 0 {
-				lastCompletedReply = false
-				activeBatch = nil
-				for _, tc := range r.ToolCalls {
-					hidden := tc.Name == "update_steps"
-					sum := summarizeToolCall(tc.Name, tc.Args, "")
-					activeIdx := -1
-					if !hidden {
-						cat := toolCategory(tc.Name)
-						kind := "tool"
-						if cat == "subagent" {
-							kind = "subagent"
-						}
-						activeIdx = len(activeItems)
-						activeItems = append(activeItems, TraceItem{
-							Kind:     kind,
-							Name:     tc.Name,
-							Category: cat,
-							Summary:  sum,
-							Input:    formatToolInput(tc.Name, tc.Args, ""),
-							Status:   "running",
-							Time:     at,
-						})
-					}
-					activeBatch = append(activeBatch, callInfo{name: tc.Name, summary: sum, hidden: hidden, activeIdx: activeIdx, startedAt: at})
-				}
-			} else if strings.TrimSpace(r.Content) != "" && strings.EqualFold(r.Status, "DONE") {
-				lastCompletedReply = true
-				activeBatch = nil
-			}
-		case "GENERIC":
-			for i := range activeBatch {
-				if !activeBatch[i].done {
-					activeBatch[i].done = true
-					if !activeBatch[i].hidden {
-						recentSteps = appendStepCapped(recentSteps, StatusStep{Title: activeBatch[i].summary, Status: "done"}, 6)
-						if idx := activeBatch[i].activeIdx; idx >= 0 && idx < len(activeItems) {
-							outBody, hdrDur := stripAgyGenericHeader(r.Content)
-							dur := hdrDur
-							if dur == 0 {
-								dur = durationBetween(activeBatch[i].startedAt, at)
-							}
-							st := "done"
-							if (r.ExitCode != nil && *r.ExitCode != 0) || strings.EqualFold(r.Status, "ERROR") || strings.EqualFold(r.Status, "FAILED") {
-								st = "error"
-							} else if strings.EqualFold(r.Status, "RUNNING") {
-								st = "running"
-								if tid := extractAgyBackgroundTaskID(r.Content); tid != "" {
-									bgTasks[tid] = idx
-								}
-							}
-							activeItems[idx].Output = clipTraceBody(outBody, maxLiveThinkingBytes)
-							activeItems[idx].Status = st
-							if dur > 0 {
-								activeItems[idx].Duration = dur
-							}
-						}
-					}
-					break
-				}
-			}
+			lastThoughtFull = it.Text
+			continue
 		}
-	}
-
-	if lastCompletedReply {
-		return LiveStatus{}
-	}
-
-	var pending *callInfo
-	for i := range activeBatch {
-		if !activeBatch[i].done && !activeBatch[i].hidden {
-			pending = &activeBatch[i]
-			recentSteps = appendStepCapped(recentSteps, StatusStep{Title: activeBatch[i].summary, Status: "in_progress"}, 6)
+		if opts.usePending {
+			continue
 		}
+		st := "done"
+		if it.Status == "running" {
+			st = "in_progress"
+			pending = it
+		} else if opts.errAsFailed && it.Status == "error" {
+			st = "failed"
+		}
+		recentSteps = appendStepCapped(recentSteps, StatusStep{Title: it.Summary, Status: st}, 6)
+	}
+	if opts.usePending {
+		pending = opts.pending
+		recentSteps = opts.recentSteps
 	}
 	steps := recentSteps
-	if len(checklist) > 0 {
-		steps = checklist
+	if len(opts.checklist) > 0 {
+		steps = opts.checklist
 	}
-	thinking := clipTraceBody(lastFullThinking, maxLiveThinkingBytes)
-	active := capTraceItems(activeItems, maxLiveActiveItems)
+	ls := LiveStatus{
+		Thinking:  clipTraceBody(lastThoughtFull, maxLiveThinkingBytes),
+		Active:    capTraceItems(items, maxLiveActiveItems),
+		StartedAt: opts.turnStart,
+		Steps:     steps,
+		Source:    "transcript",
+	}
 	if pending != nil {
-		return LiveStatus{
-			Phase:     "working",
-			Tool:      pending.name,
-			Summary:   pending.summary,
-			Thinking:  thinking,
-			Active:    active,
-			StartedAt: turnStart,
-			Steps:     steps,
-			Source:    "transcript",
-		}
+		ls.Phase, ls.Tool, ls.Summary = "working", pending.Name, pending.Summary
+		return ls
 	}
-	if lastThinking != "" || len(activeBatch) > 0 || (len(slice) == 1 && slice[0].Type == "USER_INPUT") {
-		sum := lastThinking
-		if sum == "" {
-			if len(recentSteps) > 0 {
-				sum = recentSteps[len(recentSteps)-1].Title
-			} else {
-				sum = "Thinking…"
-			}
-		}
-		return LiveStatus{
-			Phase:     "thinking",
-			Summary:   sum,
-			Thinking:  thinking,
-			Active:    active,
-			StartedAt: turnStart,
-			Steps:     steps,
-			Source:    "transcript",
-		}
+	if lastThought != "" {
+		ls.Phase, ls.Summary = "thinking", lastThought
+		return ls
 	}
-	return LiveStatus{}
+	if opts.fallbackRecent && len(recentSteps) > 0 {
+		ls.Phase, ls.Summary = "thinking", recentSteps[len(recentSteps)-1].Title
+		return ls
+	}
+	ls.Phase = cmp.Or(opts.defaultPhase, "thinking")
+	ls.Summary = cmp.Or(opts.defaultSummary, "Thinking…")
+	return ls
 }
 
 type contentBlock struct {
@@ -536,18 +353,19 @@ type contentBlock struct {
 }
 
 func decodeBlocks(raw json.RawMessage) ([]contentBlock, string) {
-	if len(raw) == 0 {
-		return nil, ""
+	blocks, plain, _ := decodeBlocksStrict(raw)
+	return blocks, plain
+}
+
+func decodeTail[T any](lines [][]byte, handle func(T, *[]T)) []T {
+	var recs []T
+	for _, ln := range lines {
+		var r T
+		if json.Unmarshal(ln, &r) == nil {
+			handle(r, &recs)
+		}
 	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return nil, strings.TrimSpace(s)
-	}
-	var blocks []contentBlock
-	if json.Unmarshal(raw, &blocks) == nil {
-		return blocks, ""
-	}
-	return nil, ""
+	return recs
 }
 
 func isClaudeUserPrompt(r messageRecord) bool {
@@ -566,628 +384,195 @@ func isClaudeUserPrompt(r messageRecord) bool {
 	return false
 }
 
-func parseClaudeLiveStatus(lines [][]byte) LiveStatus {
-	var recs []messageRecord
+func parseAntigravityLiveStatus(lines [][]byte) LiveStatus {
 	lastUserIdx := -1
-	for _, ln := range lines {
-		var r messageRecord
-		if json.Unmarshal(ln, &r) != nil {
-			continue
+	recs := decodeTail(lines, func(r agyTraceRec, out *[]agyTraceRec) {
+		if r.failed() {
+			*out, lastUserIdx = (*out)[:0], -1
+			return
 		}
-		if r.Type == "assistant" && r.failed(true) {
-			recs = recs[:0]
-			lastUserIdx = -1
-			continue
+		if r.Type == "USER_INPUT" {
+			lastUserIdx = len(*out)
 		}
-		if r.Type == "user" || r.Type == "assistant" {
-			if isClaudeUserPrompt(r) {
-				lastUserIdx = len(recs)
-			}
-			recs = append(recs, r)
-		}
-	}
+		*out = append(*out, r)
+	})
 	if len(recs) == 0 {
 		return LiveStatus{}
 	}
 	var checklist []StatusStep
 	for _, r := range recs {
-		if r.Type != "assistant" {
-			continue
-		}
-		blocks, _ := decodeBlocks(r.Message.Content)
-		for _, b := range blocks {
-			if b.Type == "tool_use" && strings.EqualFold(b.Name, "TodoWrite") {
-				if parsed := parseAgyChecklist(b.Input["todos"]); len(parsed) > 0 {
-					checklist = parsed
+		if r.Type == "PLANNER_RESPONSE" {
+			for _, tc := range r.ToolCalls {
+				if tc.Name == "update_steps" {
+					if parsed := parseAgyChecklist(tc.Args["steps"]); len(parsed) > 0 {
+						checklist = parsed
+					}
 				}
 			}
 		}
 	}
-	startIdx := 0
-	if lastUserIdx >= 0 {
-		startIdx = lastUserIdx
-	}
-	return evaluateBlockTurn(recs[startIdx:], checklist)
-}
-
-func parsePiLiveStatus(lines [][]byte) LiveStatus {
-	var recs []messageRecord
-	lastUserIdx := -1
-	for _, ln := range lines {
-		var r messageRecord
-		if json.Unmarshal(ln, &r) != nil {
-			continue
-		}
-		if r.Type != "message" {
-			continue
-		}
-		if r.Message.Role == "assistant" && (r.failed(false) || r.Message.PiStop == "aborted") {
-			recs = recs[:0]
-			lastUserIdx = -1
-			continue
-		}
-		if r.Message.Role == "user" {
-			lastUserIdx = len(recs)
-		}
-		recs = append(recs, r)
-	}
-	if len(recs) == 0 {
-		return LiveStatus{}
-	}
-	startIdx := 0
-	if lastUserIdx >= 0 {
-		startIdx = lastUserIdx
-	}
-	return evaluateBlockTurn(recs[startIdx:], nil)
-}
-
-func evaluateBlockTurn(slice []messageRecord, checklist []StatusStep) LiveStatus {
-	if len(slice) == 0 {
-		return LiveStatus{}
-	}
-	turnStart := parseTime(slice[0].Timestamp)
-	type pendingTool struct {
-		id        string
-		name      string
-		summary   string
-		done      bool
-		activeIdx int
-	}
-	var calls []pendingTool
-	var activeItems []TraceItem
-	byID := map[string]int{}
-	var lastThinking string
-	var lastFullThinking string
-	endedWithText := false
-
+	slice := recs[max(0, lastUserIdx):]
+	p := newAgyTraceParser(nil, 0)
+	p.live, p.bodyLimit = true, maxLiveThinkingBytes
 	for _, r := range slice {
-		at := parseTime(r.Timestamp)
-		role := r.Message.Role
-		if role == "" {
-			role = r.Type
-		}
-		switch role {
-		case "user":
-			blocks, plain := decodeBlocks(r.Message.Content)
-			hasResult := false
-			for _, b := range blocks {
-				if b.Type == "tool_result" && b.ToolUseID != "" {
-					hasResult = true
-					if idx, ok := byID[b.ToolUseID]; ok {
-						calls[idx].done = true
-						if ai := calls[idx].activeIdx; ai >= 0 && ai < len(activeItems) {
-							activeItems[ai].Output = clipTraceBody(extractText(b.Content), maxLiveThinkingBytes)
-							if b.IsError {
-								activeItems[ai].Status = "error"
-							} else {
-								activeItems[ai].Status = "done"
-							}
-							if dur := durationBetween(activeItems[ai].Time, at); dur > 0 {
-								activeItems[ai].Duration = dur
-							}
-						}
-					}
-				}
-			}
-			if !hasResult && (plain != "" || len(blocks) > 0) {
-				endedWithText = false
-			}
-		case "toolResult":
-			if r.Message.ToolCallID != "" {
-				if idx, ok := byID[r.Message.ToolCallID]; ok {
-					calls[idx].done = true
-					if ai := calls[idx].activeIdx; ai >= 0 && ai < len(activeItems) {
-						activeItems[ai].Output = clipTraceBody(extractText(r.Message.Content), maxLiveThinkingBytes)
-						if r.Message.IsError {
-							activeItems[ai].Status = "error"
-						} else {
-							activeItems[ai].Status = "done"
-						}
-						if dur := durationBetween(activeItems[ai].Time, at); dur > 0 {
-							activeItems[ai].Duration = dur
-						}
-					}
-				}
-			}
-		case "assistant":
-			blocks, plain := decodeBlocks(r.Message.Content)
-			hasTool := false
-			hasText := plain != ""
-			for _, b := range blocks {
-				switch b.Type {
-				case "thinking":
-					if think := strings.TrimSpace(b.Thinking); think != "" {
-						lastFullThinking = think
-						if h := firstHeadingOrLine(think, 96); h != "" {
-							lastThinking = h
-						}
-						activeItems = append(activeItems, TraceItem{
-							Kind:    "thought",
-							Summary: firstHeadingOrLine(think, 96),
-							Text:    clipTraceBody(think, maxLiveThinkingBytes),
-							Time:    at,
-						})
-					}
-				case "tool_use", "toolCall":
-					hasTool = true
-					args := b.Input
-					if len(args) == 0 {
-						args = b.Arguments
-					}
-					sum := summarizeToolCall(b.Name, args, "")
-					cat := toolCategory(b.Name)
-					kind := "tool"
-					if cat == "subagent" {
-						kind = "subagent"
-					}
-					ai := len(activeItems)
-					activeItems = append(activeItems, TraceItem{
-						Kind:     kind,
-						ID:       b.ID,
-						Name:     b.Name,
-						Category: cat,
-						Summary:  sum,
-						Input:    formatToolInput(b.Name, args, ""),
-						Status:   "running",
-						Time:     at,
-					})
-					idx := len(calls)
-					calls = append(calls, pendingTool{id: b.ID, name: b.Name, summary: sum, activeIdx: ai})
-					if b.ID != "" {
-						byID[b.ID] = idx
-					}
-				case "text":
-					if strings.TrimSpace(b.Text) != "" {
-						hasText = true
-					}
-				}
-			}
-			endedWithText = hasText && !hasTool
-		}
+		p.add(r)
 	}
-
-	var active *pendingTool
-	var recentSteps []StatusStep
-	for i := range calls {
-		st := "done"
-		if !calls[i].done {
-			st = "in_progress"
-			active = &calls[i]
-		}
-		recentSteps = appendStepCapped(recentSteps, StatusStep{Title: calls[i].summary, Status: st}, 6)
-	}
-	if active == nil && endedWithText {
-		return LiveStatus{}
-	}
-	steps := recentSteps
-	if len(checklist) > 0 {
-		steps = checklist
-	}
-	thinking := clipTraceBody(lastFullThinking, maxLiveThinkingBytes)
-	activeList := capTraceItems(activeItems, maxLiveActiveItems)
-	if active != nil {
-		return LiveStatus{
-			Phase:     "working",
-			Tool:      active.name,
-			Summary:   active.summary,
-			Thinking:  thinking,
-			Active:    activeList,
-			StartedAt: turnStart,
-			Steps:     steps,
-			Source:    "transcript",
-		}
-	}
-	sum := lastThinking
-	if sum == "" {
-		if len(recentSteps) > 0 {
-			sum = recentSteps[len(recentSteps)-1].Title
-		} else {
-			sum = "Thinking…"
-		}
-	}
-	return LiveStatus{
-		Phase:     "thinking",
-		Summary:   sum,
-		Thinking:  thinking,
-		Active:    activeList,
-		StartedAt: turnStart,
-		Steps:     steps,
-		Source:    "transcript",
-	}
-}
-
-type codexStatusRec struct {
-	Timestamp string `json:"timestamp"`
-	Type      string `json:"type"`
-	Payload   struct {
-		Type      string          `json:"type"`
-		Role      string          `json:"role"`
-		CallID    string          `json:"call_id"`
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-		Input     string          `json:"input"`
-		Output    json.RawMessage `json:"output"`
-		Content   json.RawMessage `json:"content"`
-		Text      string          `json:"text"`
-		Status    string          `json:"status"`
-		Summary   []struct {
-			Text string `json:"text"`
-		} `json:"summary"`
-	} `json:"payload"`
-}
-
-func parseCodexLiveStatus(lines [][]byte) LiveStatus {
-	var recs []codexStatusRec
-	startIdx := 0
-	for _, ln := range lines {
-		var r codexStatusRec
-		if json.Unmarshal(ln, &r) != nil {
-			continue
-		}
-		if r.Type == "event_msg" && r.Payload.Type == "task_started" {
-			startIdx = len(recs)
-		} else if r.Type == "response_item" && r.Payload.Type == "message" && r.Payload.Role == "user" {
-			startIdx = len(recs)
-		}
-		recs = append(recs, r)
-	}
-	if len(recs) == 0 {
-		return LiveStatus{}
-	}
-	slice := recs[startIdx:]
-	turnStart := parseTime(slice[0].Timestamp)
-
-	type callEntry struct {
-		id        string
-		name      string
-		summary   string
-		done      bool
-		activeIdx int
-	}
-	var calls []callEntry
-	var activeItems []TraceItem
-	byID := map[string]int{}
-	var checklist []StatusStep
-	var lastReasoning string
-	var lastFullReasoning string
-	completed := false
-
-	for _, r := range slice {
-		at := parseTime(r.Timestamp)
-		p := r.Payload
-		if r.Type == "event_msg" {
-			switch p.Type {
-			case "task_started":
-				completed = false
-			case "error", "turn_failed", "task_failed", "task_complete", "turn_aborted":
-				completed = true
-			case "agent_reasoning":
-				if think := strings.TrimSpace(p.Text); think != "" && think != lastFullReasoning {
-					lastFullReasoning = think
-					if h := firstHeadingOrLine(think, 96); h != "" {
-						lastReasoning = h
-					}
-					activeItems = append(activeItems, TraceItem{
-						Kind:    "thought",
-						Summary: firstHeadingOrLine(think, 96),
-						Text:    clipTraceBody(think, maxLiveThinkingBytes),
-						Time:    at,
-					})
-				}
-			}
-			continue
-		}
-		if r.Type != "response_item" {
-			continue
-		}
-		switch p.Type {
-		case "function_call", "custom_tool_call":
-			completed = false
-			args := parseCodexArgs(p.Arguments)
-			if strings.EqualFold(p.Name, "update_plan") && args != nil {
-				if parsed := parseAgyChecklist(args["plan"]); len(parsed) > 0 {
-					checklist = parsed
-				}
-			}
-			sum := summarizeToolCall(p.Name, args, p.Input)
-			cat := toolCategory(p.Name)
-			kind := "tool"
-			if cat == "subagent" {
-				kind = "subagent"
-			}
-			ai := len(activeItems)
-			activeItems = append(activeItems, TraceItem{
-				Kind:     kind,
-				ID:       p.CallID,
-				Name:     p.Name,
-				Category: cat,
-				Summary:  sum,
-				Input:    formatToolInput(p.Name, args, p.Input),
-				Status:   "running",
-				Time:     at,
-			})
-			idx := len(calls)
-			calls = append(calls, callEntry{id: p.CallID, name: p.Name, summary: sum, activeIdx: ai})
-			if p.CallID != "" {
-				byID[p.CallID] = idx
-			}
-		case "function_call_output", "custom_tool_call_output":
-			if idx, ok := byID[p.CallID]; ok {
-				calls[idx].done = true
-				if ai := calls[idx].activeIdx; ai >= 0 && ai < len(activeItems) {
-					outText := extractText(p.Output)
-					if outText == "" && len(p.Output) > 0 {
-						outText = strings.TrimSpace(string(p.Output))
-					}
-					activeItems[ai].Output = clipTraceBody(outText, maxLiveThinkingBytes)
-					if codexOutputIsError(outText) {
-						activeItems[ai].Status = "error"
-					} else {
-						activeItems[ai].Status = "done"
-					}
-					if dur := durationBetween(activeItems[ai].Time, at); dur > 0 {
-						activeItems[ai].Duration = dur
-					}
-				}
-			}
-		case "reasoning":
-			var parts []string
-			for _, sm := range p.Summary {
-				if t := strings.TrimSpace(sm.Text); t != "" {
-					parts = append(parts, t)
-				}
-			}
-			if extra := strings.TrimSpace(extractText(p.Content)); extra != "" {
-				parts = append(parts, extra)
-			}
-			if think := strings.TrimSpace(strings.Join(parts, "\n\n")); think != "" && think != lastFullReasoning {
-				lastFullReasoning = think
-				if h := firstHeadingOrLine(think, 96); h != "" {
-					lastReasoning = h
-				}
-				activeItems = append(activeItems, TraceItem{
-					Kind:    "thought",
-					Summary: firstHeadingOrLine(think, 96),
-					Text:    clipTraceBody(think, maxLiveThinkingBytes),
-					Time:    at,
-				})
-			}
-		case "message":
-			if p.Role == "assistant" {
-				completed = true
-			}
-		}
-	}
-
-	if completed {
-		return LiveStatus{}
-	}
-	var active *callEntry
-	var recentSteps []StatusStep
-	for i := range calls {
-		st := "done"
-		if !calls[i].done {
-			st = "in_progress"
-			active = &calls[i]
-		}
-		recentSteps = appendStepCapped(recentSteps, StatusStep{Title: calls[i].summary, Status: st}, 6)
-	}
-	steps := recentSteps
-	if len(checklist) > 0 {
-		steps = checklist
-	}
-	thinking := clipTraceBody(lastFullReasoning, maxLiveThinkingBytes)
-	activeList := capTraceItems(activeItems, maxLiveActiveItems)
-	if active != nil {
-		return LiveStatus{
-			Phase:     "working",
-			Tool:      active.name,
-			Summary:   active.summary,
-			Thinking:  thinking,
-			Active:    activeList,
-			StartedAt: turnStart,
-			Steps:     steps,
-			Source:    "transcript",
-		}
-	}
-	sum := lastReasoning
-	if sum == "" {
-		if len(recentSteps) > 0 {
-			sum = recentSteps[len(recentSteps)-1].Title
-		} else {
-			sum = "Thinking…"
-		}
-	}
-	return LiveStatus{
-		Phase:     "thinking",
-		Summary:   sum,
-		Thinking:  thinking,
-		Active:    activeList,
-		StartedAt: turnStart,
-		Steps:     steps,
-		Source:    "transcript",
-	}
-}
-
-func parseGrokLiveStatus(lines [][]byte, id string) LiveStatus {
-	var recs []grokTraceUpdate
-	startIdx := 0
-	for _, ln := range lines {
-		var r grokTraceUpdate
-		if json.Unmarshal(ln, &r) != nil {
-			continue
-		}
-		if r.Params.SessionID != "" && id != "" && r.Params.SessionID != id {
-			continue
-		}
-		if r.Method == "_x.ai/session/update" && r.Params.Update.SessionUpdate == "turn_completed" {
-			startIdx = len(recs) + 1
-		}
-		recs = append(recs, r)
-	}
-	if startIdx >= len(recs) {
-		return LiveStatus{}
-	}
-	slice := recs[startIdx:]
-	var turnStart time.Time
-	var thoughtBuf strings.Builder
-	var activeItems []TraceItem
-	byID := map[string]int{}
-	flushThought := func(at time.Time) {
-		if thoughtBuf.Len() == 0 {
-			return
-		}
-		think := strings.TrimSpace(thoughtBuf.String())
-		thoughtBuf.Reset()
-		if think != "" {
-			activeItems = append(activeItems, TraceItem{
-				Kind:    "thought",
-				Summary: firstHeadingOrLine(think, 96),
-				Text:    clipTraceBody(think, maxLiveThinkingBytes),
-				Time:    at,
-			})
-		}
-	}
-	for _, rec := range slice {
-		at := grokStamp(rec.Micros, rec.Timestamp)
-		if turnStart.IsZero() && !at.IsZero() {
-			turnStart = at
-		}
-		if rec.Method != "session/update" {
-			continue
-		}
-		u := rec.Params.Update
-		switch u.SessionUpdate {
-		case "agent_thought_chunk":
-			var chunk struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			}
-			if json.Unmarshal(u.Content, &chunk) == nil && chunk.Type == "text" {
-				thoughtBuf.WriteString(chunk.Text)
-			}
-		case "tool_call", "tool_call_update":
-			flushThought(at)
-			name := cmp.Or(u.Name, u.Kind, u.Title)
-			inRaw := u.RawInput
-			if len(inRaw) == 0 {
-				inRaw = u.Input
-			}
-			var args map[string]any
-			if len(inRaw) > 0 {
-				_ = json.Unmarshal(inRaw, &args)
-			}
-			outRaw := u.RawOutput
-			if len(outRaw) == 0 {
-				outRaw = u.Output
-			}
-			outText := grokRawText(outRaw)
-			if outText == "" && len(u.Content) > 0 {
-				outText = grokRawText(u.Content)
-			}
-			sum := cmp.Or(strings.TrimSpace(u.Title), summarizeToolCall(name, args, string(inRaw)))
-			inText := formatToolInput(name, args, grokRawText(inRaw))
-			st := grokStatus(u.Status, outText != "")
-			if idx, ok := byID[u.ToolCallID]; u.ToolCallID != "" && ok {
-				if outText != "" {
-					activeItems[idx].Output = clipTraceBody(outText, maxLiveThinkingBytes)
-				}
-				activeItems[idx].Status = st
-				if dur := durationBetween(activeItems[idx].Time, at); dur > 0 {
-					activeItems[idx].Duration = dur
-				}
-			} else {
-				cat := toolCategory(name)
-				kind := "tool"
-				if cat == "subagent" {
-					kind = "subagent"
-				}
-				idx := len(activeItems)
-				activeItems = append(activeItems, TraceItem{
-					Kind:     kind,
-					ID:       u.ToolCallID,
-					Name:     name,
-					Category: cat,
-					Summary:  sum,
-					Input:    inText,
-					Output:   clipTraceBody(outText, maxLiveThinkingBytes),
-					Status:   st,
-					Time:     at,
-				})
-				if u.ToolCallID != "" {
-					byID[u.ToolCallID] = idx
-				}
-			}
-		default:
-			flushThought(at)
-		}
-	}
-	flushThought(turnStart)
-	if len(activeItems) == 0 {
+	if p.completedReply {
 		return LiveStatus{}
 	}
 	var pending *TraceItem
-	var steps []StatusStep
-	lastThought := ""
-	lastThoughtFull := ""
-	for i := range activeItems {
-		it := &activeItems[i]
-		if it.Kind == "thought" {
-			lastThought = it.Summary
-			lastThoughtFull = it.Text
-			continue
-		}
-		st := "done"
-		if it.Status == "running" {
-			st = "in_progress"
-			pending = it
-		} else if it.Status == "error" {
-			st = "failed"
-		}
-		steps = appendStepCapped(steps, StatusStep{Title: it.Summary, Status: st}, 6)
-	}
-	activeList := capTraceItems(activeItems, maxLiveActiveItems)
-	if pending != nil {
-		return LiveStatus{
-			Phase:     "working",
-			Tool:      pending.Name,
-			Summary:   pending.Summary,
-			Thinking:  clipTraceBody(lastThoughtFull, maxLiveThinkingBytes),
-			Active:    activeList,
-			StartedAt: turnStart,
-			Steps:     steps,
-			Source:    "transcript",
+	recentSteps := p.liveSteps
+	for i := range p.batch {
+		if !p.batch[i].done && p.batch[i].hasItem && !p.batch[i].isPlan {
+			if it := p.ts.itemPtr(p.ts.refs[p.batch[i].callID]); it != nil {
+				pending = it
+				recentSteps = appendStepCapped(recentSteps, StatusStep{Title: it.Summary, Status: "in_progress"}, 6)
+			}
 		}
 	}
-	return LiveStatus{
-		Phase:     "thinking",
-		Summary:   cmp.Or(lastThought, "Thinking…"),
-		Thinking:  clipTraceBody(lastThoughtFull, maxLiveThinkingBytes),
-		Active:    activeList,
-		StartedAt: turnStart,
-		Steps:     steps,
-		Source:    "transcript",
+	if pending == nil && p.lastThinking == "" && len(p.batch) == 0 && !(len(slice) == 1 && slice[0].Type == "USER_INPUT") {
+		return LiveStatus{}
 	}
+	for i := range p.ts.pending {
+		p.ts.pending[i].ID = ""
+	}
+	return buildLiveStatus(p.ts.pending, liveStatusOpts{
+		checklist:             checklist,
+		recentSteps:           recentSteps,
+		pending:               pending,
+		usePending:            true,
+		turnStart:             parseTime(slice[0].CreatedAt),
+		fallbackRecent:        true,
+		overwriteEmptyThought: true,
+	})
+}
+
+func parseBlockLiveStatus(lines [][]byte, claude bool) LiveStatus {
+	lastUserIdx := -1
+	recs := decodeTail(lines, func(r messageRecord, out *[]messageRecord) {
+		if claude {
+			if r.Type == "assistant" && r.failed(true) {
+				*out, lastUserIdx = (*out)[:0], -1
+				return
+			}
+			if r.Type != "user" && r.Type != "assistant" {
+				return
+			}
+			if isClaudeUserPrompt(r) {
+				lastUserIdx = len(*out)
+			}
+		} else {
+			if r.Type != "message" {
+				return
+			}
+			if r.Message.Role == "assistant" && (r.failed(false) || r.Message.PiStop == "aborted") {
+				*out, lastUserIdx = (*out)[:0], -1
+				return
+			}
+			if r.Message.Role == "user" {
+				lastUserIdx = len(*out)
+			}
+		}
+		*out = append(*out, r)
+	})
+	if len(recs) == 0 {
+		return LiveStatus{}
+	}
+	var checklist []StatusStep
+	if claude {
+		for _, r := range recs {
+			if r.Type != "assistant" {
+				continue
+			}
+			blocks, _ := decodeBlocks(r.Message.Content)
+			for _, b := range blocks {
+				if b.Type == "tool_use" && strings.EqualFold(b.Name, "TodoWrite") {
+					if parsed := parseAgyChecklist(b.Input["todos"]); len(parsed) > 0 {
+						checklist = parsed
+					}
+				}
+			}
+		}
+	}
+	slice := recs[max(0, lastUserIdx):]
+	p := newMessageBlockTraceParser(claude, nil)
+	p.live, p.bodyLimit = true, maxLiveThinkingBytes
+	for _, r := range slice {
+		_ = p.add(r, decodeBlocksTolerant)
+	}
+	hasRunning := false
+	for i := range p.ts.pending {
+		if p.ts.pending[i].Kind != "thought" && p.ts.pending[i].Status == "running" {
+			hasRunning = true
+			break
+		}
+	}
+	if !hasRunning && p.endedWithText {
+		return LiveStatus{}
+	}
+	return buildLiveStatus(p.ts.pending, liveStatusOpts{
+		checklist:      checklist,
+		turnStart:      parseTime(slice[0].Timestamp),
+		fallbackRecent: true,
+	})
+}
+
+func parseCodexLiveStatus(lines [][]byte) LiveStatus {
+	startIdx := 0
+	recs := decodeTail(lines, func(r codexTraceRec, out *[]codexTraceRec) {
+		if (r.Type == "event_msg" && r.Payload.Type == "task_started") ||
+			(r.Type == "response_item" && r.Payload.Type == "message" && r.Payload.Role == "user") {
+			startIdx = len(*out)
+		}
+		*out = append(*out, r)
+	})
+	if len(recs) == 0 {
+		return LiveStatus{}
+	}
+	slice := recs[startIdx:]
+	p := newCodexTraceParser(nil, "", "")
+	p.live, p.bodyLimit = true, maxLiveThinkingBytes
+	for _, r := range slice {
+		p.add(r)
+	}
+	if p.completed {
+		return LiveStatus{}
+	}
+	return buildLiveStatus(p.ts.pending, liveStatusOpts{
+		checklist:      p.checklist,
+		turnStart:      parseTime(slice[0].Timestamp),
+		fallbackRecent: true,
+	})
+}
+
+func parseGrokLiveStatus(lines [][]byte, id string) LiveStatus {
+	startIdx := 0
+	recs := decodeTail(lines, func(r grokTraceUpdate, out *[]grokTraceUpdate) {
+		if r.Params.SessionID != "" && id != "" && r.Params.SessionID != id {
+			return
+		}
+		if r.Method == "_x.ai/session/update" && r.Params.Update.SessionUpdate == "turn_completed" {
+			startIdx = len(*out) + 1
+		}
+		*out = append(*out, r)
+	})
+	if startIdx >= len(recs) {
+		return LiveStatus{}
+	}
+	p := newGrokTraceParser("", id, nil)
+	p.live, p.bodyLimit = true, maxLiveThinkingBytes
+	for _, r := range recs[startIdx:] {
+		p.add(r)
+	}
+	p.flushBufAt(p.turnStart)
+	if len(p.ts.pending) == 0 {
+		return LiveStatus{}
+	}
+	return buildLiveStatus(p.ts.pending, liveStatusOpts{
+		turnStart:             p.turnStart,
+		errAsFailed:           true,
+		overwriteEmptyThought: true,
+	})
 }
 
 func readOpenCodeLiveStatus(database, id string) LiveStatus {
@@ -1213,10 +598,7 @@ func readOpenCodeLiveStatus(database, id string) LiveStatus {
 		v2 = true
 	}
 	var m openCodeMessage
-	if json.Unmarshal(data, &m) != nil {
-		return LiveStatus{}
-	}
-	if m.Time.Completed != 0 || m.Finish != "" || m.Error != nil {
+	if json.Unmarshal(data, &m) != nil || m.Time.Completed != 0 || m.Finish != "" || m.Error != nil {
 		return LiveStatus{}
 	}
 	var started time.Time
@@ -1231,65 +613,18 @@ func readOpenCodeLiveStatus(database, id string) LiveStatus {
 	if pRows, err := db.Query(pQuery, id, msgID); err == nil {
 		defer pRows.Close()
 		for pRows.Next() {
-			var pType string
-			var pData []byte
-			if v2 {
-				if pRows.Scan(&pType, &pData) != nil {
-					continue
+			if _, _, _, p, err := scanOpenCodePart(pRows, v2, false); err == nil && !p.Synthetic {
+				if it, ok := openCodePartToTrace(p, started); ok {
+					activeItems = append(activeItems, it)
 				}
-			} else if pRows.Scan(&pData) != nil {
-				continue
-			}
-			var p openCodePartPayload
-			if json.Unmarshal(pData, &p) != nil {
-				continue
-			}
-			if p.Type == "" {
-				p.Type = pType
-			}
-			if p.Synthetic {
-				continue
-			}
-			if it, ok := openCodePartToTrace(p, started); ok {
-				activeItems = append(activeItems, it)
 			}
 		}
 	}
-	var pending *TraceItem
-	var steps []StatusStep
-	lastThought := ""
-	lastThoughtFull := ""
-	for i := range activeItems {
-		it := &activeItems[i]
-		if it.Kind == "thought" {
-			lastThought = it.Summary
-			lastThoughtFull = it.Text
-			continue
-		}
-		st := "done"
-		if it.Status == "running" {
-			st = "in_progress"
-			pending = it
-		} else if it.Status == "error" {
-			st = "failed"
-		}
-		steps = appendStepCapped(steps, StatusStep{Title: it.Summary, Status: st}, 6)
-	}
-	ls := LiveStatus{
-		Phase:     "working",
-		Summary:   "Working…",
-		Thinking:  clipTraceBody(lastThoughtFull, maxLiveThinkingBytes),
-		Active:    capTraceItems(activeItems, maxLiveActiveItems),
-		StartedAt: started,
-		Steps:     steps,
-		Source:    "transcript",
-	}
-	if pending != nil {
-		ls.Tool = pending.Name
-		ls.Summary = pending.Summary
-	} else if lastThought != "" {
-		ls.Phase = "thinking"
-		ls.Summary = lastThought
-	}
-	return ls
+	return buildLiveStatus(activeItems, liveStatusOpts{
+		turnStart:             started,
+		defaultPhase:          "working",
+		defaultSummary:        "Working…",
+		errAsFailed:           true,
+		overwriteEmptyThought: true,
+	})
 }

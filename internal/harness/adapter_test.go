@@ -287,6 +287,9 @@ func TestExternalHarnessHelperProcess(t *testing.T) {
 }
 
 func TestExternalHarnessAdapterEndToEnd(t *testing.T) {
+	// session.Index merges live broker runs from the AX state root, even
+	// when the configured harness list contains only this adapter.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Cleanup(func() {
 		adapter.CloseAll()
 		ClearConfiguredAdapters()
@@ -327,22 +330,22 @@ func TestExternalHarnessAdapterEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected indexed session: %+v", s)
 	}
 
-	// 2. Read conversation turns for preview via session.RecentTextForSession.
-	turns := session.RecentTextForSession(s.Format, s.ID, s.File, 10, true)
+	// 2. Read conversation turns for preview via session.RecentTextForSessionWithConfig.
+	turns := session.RecentTextForSessionWithConfig(cfg, s.Format, s.ID, s.File, 10, true)
 	if len(turns) != 2 || !strings.Contains(turns[0].Text, "ext-sess-1") || turns[1].Text != "reply from mockext" {
 		t.Fatalf("unexpected external turns: %+v", turns)
 	}
 
-	// 3. Identify mux panes via mux.IdentifyPanes (dependency-inverted into harness.IdentifyPanes).
+	// 3. Identify mux panes via mux.IdentifyPanesForConfig (dependency-inverted into harness.IdentifyPanesForConfig).
 	panes := []mux.Pane{{ID: "%42", Cmd: "mockext-cli", Cwd: workDir, PID: 999}}
-	mux.IdentifyPanes(panes, cfg.Harnesses)
+	mux.IdentifyPanesForConfig(panes, cfg)
 	if panes[0].Agent != "mockext" || panes[0].SessionID != "ext-sess-1" {
 		t.Fatalf("pane not identified by external adapter: %+v", panes[0])
 	}
 
-	// 4. Observe live state via state.ComputeWithOwners.
+	// 4. Observe live state via state.ComputeWithConfig.
 	key := session.Key(s)
-	states := state.ComputeWithOwners(sessions, map[string]string{key: panes[0].ID}, map[string]int{key: os.Getpid()})
+	states := state.ComputeWithConfig(cfg, sessions, map[string]string{key: panes[0].ID}, map[string]int{key: os.Getpid()})
 	st := states[key]
 	if st.State != state.Live || st.Activity != state.Working || !st.Yolo {
 		t.Fatalf("expected Live + Working + Yolo from external observeState, got %+v", st)

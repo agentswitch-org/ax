@@ -4,13 +4,12 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/agentswitch-org/ax/internal/axdir"
 	"github.com/agentswitch-org/ax/internal/config"
 	hostreg "github.com/agentswitch-org/ax/internal/hosts"
 	"github.com/agentswitch-org/ax/internal/live"
@@ -18,7 +17,9 @@ import (
 
 type AgentPlacement struct {
 	NativePID                        int
-	ExactTitle                       bool // user-named child: do not add the automatic mux prefix
+	LaunchKey                        string // pending focus of a new managed viewer
+	ExactTitle                       bool   // user-named child: do not add the automatic mux prefix
+	CreateOnly                       bool   // saved Location: never resolve a new path to a live namesake
 	Yolo                             bool
 	NoRelocate                       bool
 	RequireEndpoint                  bool
@@ -91,7 +92,7 @@ func tmuxDestination(dst Location) (Location, error) {
 	if dst.SessionID == "" {
 		return Location{}, fmt.Errorf("missing tmux destination")
 	}
-	data, err := tmuxOutput("display-message", "-p", "-t", dst.tmuxTarget(), tmuxLocationFormat)
+	data, err := tmuxOutput("-u", "display-message", "-p", "-t", dst.tmuxTarget(), tmuxLocationFormat)
 	if err != nil {
 		return Location{}, err
 	}
@@ -105,15 +106,118 @@ func tmuxDestination(dst Location) (Location, error) {
 	return found, nil
 }
 
+// LocationCreator is an optional exported interface for multiplexers or test
+// doubles that create parent or child Locations without implementing the
+// package-private locationManager interface.
+type LocationCreator interface {
+	CreateLocation(parent Location, name string) (Location, error)
+}
+
+// ValidateParentName validates a literal parent Location name against
+// backend-specific constraints without mutating multiplexer state.
+func ValidateParentName(backend, name string) error {
+	if name == "" || strings.TrimSpace(name) != name || !utf8.ValidString(name) || utf8.RuneCountInString(name) > 128 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return fmt.Errorf("invalid location name %q", name)
+	}
+	if strings.Contains(name, compositeSep) {
+		return fmt.Errorf("location name %q cannot contain %q", name, compositeSep)
+	}
+	switch backend {
+	case "tmux":
+		if tmuxSessionName(name) != name {
+			return fmt.Errorf("tmux session names cannot contain . or :")
+		}
+	case "zellij":
+		if strings.HasPrefix(name, "-") || strings.Contains(name, "://") || strings.ContainsAny(name, `/\`) {
+			return fmt.Errorf("invalid Zellij session name %q", name)
+		}
+	case "rex":
+		return rexPlaceName(name)
+	}
+	return nil
+}
+
+// CanCreateLocation validates that backend supports creating a Location under
+// parent with literal name, without performing any mutation.
+func CanCreateLocation(backend Multiplexer, cfg config.Config, parent Location, name string) error {
+	if backend == nil || !backend.Active() {
+		return errNoMux
+	}
+	memberName := BackendName(backend, cfg)
+	target := backend
+	rawParent := parent
+	if c, ok := backend.(*compositeMux); ok {
+		owner, _, explicit := unwrapCompositeLocation(parent)
+		if !explicit || owner == "" {
+			return fmt.Errorf("destination Client is ambiguous; specify the Client type")
+		}
+		m, unwrapped, err := c.locationOwner(parent)
+		if err != nil {
+			return err
+		}
+		memberName, target, rawParent = m.name, m.backend, unwrapped
+	} else if owner, unwrapped, explicit := unwrapCompositeLocation(parent); explicit && owner != "" {
+		memberName, rawParent = owner, unwrapped
+	}
+	if _, ok := target.(locationManager); !ok {
+		if _, ok := target.(LocationCreator); !ok {
+			return fmt.Errorf("Client %q does not support creating locations", memberName)
+		}
+	}
+	if rawParent.SessionID == "" {
+		if err := ValidateParentName(memberName, name); err != nil {
+			return err
+		}
+		if memberName == "zellij" {
+			if err := checkNewZellijSession(name); err != nil {
+				return err
+			}
+		}
+	} else if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("enter a name")
+	}
+	return nil
+}
+
+// CanPlaceAgent reports whether backend supports placing or moving a Session
+// into its own concrete child Target under dst via AgentPlacer.
+func CanPlaceAgent(backend Multiplexer, cfg config.Config, dst Location) error {
+	if backend == nil || !backend.Active() {
+		return errNoMux
+	}
+	memberName := BackendName(backend, cfg)
+	target := backend
+	if c, ok := backend.(*compositeMux); ok {
+		owner, _, explicit := unwrapCompositeLocation(dst)
+		if !explicit && !strings.HasPrefix(dst.Instance, "rex:") && !rexNativeID(dst.SessionID, "session") {
+			return fmt.Errorf("destination Client is ambiguous; select a verified live Location")
+		}
+		m, _, err := c.locationOwner(dst)
+		if err != nil {
+			return err
+		}
+		memberName, target = m.name, m.backend
+		_ = owner
+	} else if owner, _, explicit := unwrapCompositeLocation(dst); explicit && owner != "" {
+		memberName = owner
+	}
+	if _, ok := target.(AgentPlacer); !ok {
+		return fmt.Errorf("Client %q does not support placing Sessions into a parent Location", memberName)
+	}
+	return nil
+}
+
 func CreateLocation(backend Multiplexer, parent Location, name string) (Location, error) {
 	if strings.TrimSpace(name) == "" {
 		return Location{}, fmt.Errorf("enter a name")
 	}
-	manager, ok := backend.(locationManager)
-	if !ok {
-		return Location{}, fmt.Errorf("%T does not support editing locations", backend)
+	if manager, ok := backend.(locationManager); ok {
+		return manager.createLocation(parent, name)
 	}
-	return manager.createLocation(parent, name)
+	if creator, ok := backend.(LocationCreator); ok {
+		return creator.CreateLocation(parent, name)
+	}
+	return Location{}, fmt.Errorf("%T does not support editing locations", backend)
 }
 
 func (tmux) createLocation(parent Location, name string) (Location, error) {
@@ -147,7 +251,7 @@ func (tmux) createLocation(parent Location, name string) (Location, error) {
 
 func (z zellij) createLocation(parent Location, name string) (Location, error) {
 	if parent.Instance != "" {
-		return Location{}, fmt.Errorf("location belongs to another multiplexer instance %q", parent.Instance)
+		return Location{}, fmt.Errorf("location belongs to another Client instance %q", parent.Instance)
 	}
 	owner := parent.Session
 	tab := -1
@@ -214,18 +318,83 @@ func (z zellij) createLocation(parent Location, name string) (Location, error) {
 	}
 }
 
+type movePaneReject int
+
+const (
+	movePaneOK movePaneReject = iota
+	movePaneOtherSession
+	movePaneWrongDisplay
+	movePaneWrongHarness
+	movePaneNoActiveSession
+	movePaneUnidentified
+)
+
+func verifyLocalMovePane(
+	livePane Pane,
+	paneID, rawTag string,
+	wantPID int,
+	a AgentPlacement,
+	cfg config.Config,
+	readScreen func(string) (string, error),
+	allowUnlabeledMove bool,
+) (allowMismatchedTag bool, reject movePaneReject) {
+	harnessNames := cfg.HarnessNames()
+	if a.VerifyScreen != nil {
+		if livePane.SessionVerified {
+			if livePane.SessionID == a.Agent {
+				return true, movePaneOK
+			}
+			return false, movePaneOtherSession
+		}
+		if readScreen != nil && isCodexPaneForConfig(livePane, harnessNames, cfg.Harnesses) && wantPID > 0 && livePane.PID == wantPID {
+			if text, sErr := readScreen(paneID); sErr == nil && a.VerifyScreen(text, livePane.Cwd) {
+				return true, movePaneOK
+			}
+		}
+		return false, movePaneWrongDisplay
+	}
+	if a.Harness != "" && !livePane.SessionVerified && !PaneCmdMayOwnHarnessForConfig(livePane, a.Harness, harnessNames, cfg.Harnesses) {
+		return false, movePaneWrongHarness
+	}
+	if livePane.SessionID == a.Agent {
+		return true, movePaneOK
+	}
+	if livePane.SessionID != "" {
+		return false, movePaneOtherSession
+	}
+	if isOpenCodePaneForConfig(livePane, harnessNames, cfg.Harnesses) || isFormatPaneForConfig(livePane, harnessNames, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
+		return false, movePaneNoActiveSession
+	}
+	if rawTag != "" && rawTag != a.Agent {
+		return false, movePaneOtherSession
+	}
+	if rawTag == "" {
+		if !allowUnlabeledMove && !PaneMatchesRegisteredEntry(livePane, live.Snapshot()[a.Agent], a.Harness, harnessNames, cfg.Harnesses) {
+			return false, movePaneUnidentified
+		}
+	} else if livePane.fgRejected || livePane.paneUnverified || livePane.paneUnverifiedPi {
+		return false, movePaneNoActiveSession
+	}
+	return false, movePaneOK
+}
+
 func (t tmux) PlaceAgent(dst Location, a AgentPlacement) (Location, error) {
 	loc, _, err := t.PlaceAgentPane(dst, a)
 	return loc, err
 }
 
 func (t tmux) PlaceAgentPane(dst Location, a AgentPlacement) (Location, string, error) {
-	if dst.SessionID != "" {
+	if dst.SessionID == "" && (dst.Session == "" || tmuxSessionName(dst.Session) != dst.Session || dst.WindowID != "") {
+		return Location{}, "", fmt.Errorf("invalid new tmux session name %q", dst.Session)
+	}
+	if a.CreateOnly {
+		if dst.WindowID != "" || a.Pane != "" || a.NativePID != 0 || a.Command == "" && a.Agent != "" {
+			return Location{}, "", errClosedChanged
+		}
+	} else if dst.SessionID != "" {
 		if _, err := tmuxDestination(dst); err != nil {
 			return Location{}, "", err
 		}
-	} else if dst.Session == "" || tmuxSessionName(dst.Session) != dst.Session || dst.WindowID != "" {
-		return Location{}, "", fmt.Errorf("invalid new tmux session name %q", dst.Session)
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -267,45 +436,21 @@ func (t tmux) PlaceAgentPane(dst Location, a AgentPlacement) (Location, string, 
 					return Location{}, "", fmt.Errorf("source pane %s endpoint changed before move", a.Pane)
 				}
 			} else {
-				harnessNames := cfg.HarnessNames()
-				if a.VerifyScreen != nil {
-					if livePane.SessionVerified {
-						if livePane.SessionID != a.Agent {
-							return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
-						}
-						a.AllowMismatchedTag = true
-					} else if isCodexPaneForConfig(livePane, harnessNames, cfg.Harnesses) && a.NativePID > 0 && livePane.PID == a.NativePID {
-						screenText, sErr := t.ReadScreen(a.Pane)
-						if sErr != nil || !a.VerifyScreen(screenText, livePane.Cwd) {
-							return Location{}, "", fmt.Errorf("source pane %s no longer displays Session %q", a.Pane, a.Agent)
-						}
-						a.AllowMismatchedTag = true
-					} else {
-						return Location{}, "", fmt.Errorf("source pane %s no longer displays Session %q", a.Pane, a.Agent)
-					}
-				} else {
-					if a.Harness != "" && !livePane.SessionVerified && !PaneCmdMayOwnHarnessForConfig(livePane, a.Harness, harnessNames, cfg.Harnesses) {
-						return Location{}, "", fmt.Errorf("source pane %s is no longer running harness %q", a.Pane, a.Harness)
-					}
-					if livePane.SessionID == a.Agent {
-						a.AllowMismatchedTag = true
-					} else if livePane.SessionID != "" {
-						return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
-					} else {
-						if isOpenCodePaneForConfig(livePane, harnessNames, cfg.Harnesses) || isFormatPaneForConfig(livePane, harnessNames, cfg.Harnesses, "pi") || livePane.Agent == "pi" || livePane.Agent == "opencode" {
-							return Location{}, "", fmt.Errorf("source pane %s has no active Session", a.Pane)
-						}
-						if livePane.Tag != "" && livePane.Tag != a.Agent {
-							return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
-						}
-						if livePane.Tag == a.Agent {
-							if livePane.fgRejected || livePane.paneUnverified || livePane.paneUnverifiedPi {
-								return Location{}, "", fmt.Errorf("source pane %s has no active Session", a.Pane)
-							}
-						} else if !PaneMatchesRegisteredEntry(livePane, live.Snapshot()[a.Agent], a.Harness, harnessNames, cfg.Harnesses) {
-							return Location{}, "", fmt.Errorf("source pane %s does not identify Session %q", a.Pane, a.Agent)
-						}
-					}
+				allowMismatch, reject := verifyLocalMovePane(livePane, a.Pane, livePane.Tag, a.NativePID, a, cfg, t.ReadScreen, false)
+				switch reject {
+				case movePaneOtherSession:
+					return Location{}, "", fmt.Errorf("source pane %s belongs to another Session", a.Pane)
+				case movePaneWrongDisplay:
+					return Location{}, "", fmt.Errorf("source pane %s no longer displays Session %q", a.Pane, a.Agent)
+				case movePaneWrongHarness:
+					return Location{}, "", fmt.Errorf("source pane %s is no longer running harness %q", a.Pane, a.Harness)
+				case movePaneNoActiveSession:
+					return Location{}, "", fmt.Errorf("source pane %s has no active Session", a.Pane)
+				case movePaneUnidentified:
+					return Location{}, "", fmt.Errorf("source pane %s does not identify Session %q", a.Pane, a.Agent)
+				}
+				if allowMismatch {
+					a.AllowMismatchedTag = true
 				}
 			}
 		}
@@ -328,7 +473,7 @@ func (t tmux) PlaceAgentPane(dst Location, a AgentPlacement) (Location, string, 
 
 func (t tmux) FocusLocation(dst Location) (string, error) {
 	if !dst.IsTarget() {
-		return "", errors.New("select a target to focus")
+		return "", errors.New("select a concrete Location to focus")
 	}
 	window, err := tmuxDestination(dst)
 	if err != nil {
@@ -356,13 +501,8 @@ func (t tmux) StagePane(dst Location, command string) error {
 // pane closes cleanly instead of leaving a stray shell split. Returns a restore
 // func if the caller aborts before stopping the process.
 func DisarmTmuxPaneExit(paneID string, expectedPID int) func() {
-	if owner, raw, ok := unwrapComposite(paneID); ok {
-		if owner != "tmux" {
-			return nil
-		}
-		paneID = raw
-	}
-	if !strings.HasPrefix(paneID, "%") || expectedPID <= 0 {
+	paneID, ok := RawTmuxPaneID(paneID)
+	if !ok || expectedPID <= 0 {
 		return nil
 	}
 	out, err := tmuxOutput("display-message", "-p", "-t", paneID, "#{pane_pid}\t#{remain-on-exit}\t#{pane_current_command}")
@@ -424,7 +564,7 @@ func IsTmuxPaneID(paneID string) bool {
 func PrepareTmuxPaneReplace(sock, sessionID, windowID, paneID string, expectedPID int) (int, func(), error) {
 	rawPane, ok := RawTmuxPaneID(paneID)
 	if !ok || expectedPID <= 0 || sessionID == "" || windowID == "" {
-		return 0, nil, errors.New("invalid tmux pane replacement target")
+		return 0, nil, errors.New("invalid tmux pane replacement Location")
 	}
 	out, err := tmuxOutput(tmuxWithSocket(sock, "display-message", "-p", "-t", rawPane, "#{session_id}\t#{window_id}\t#{pane_pid}\t#{remain-on-exit}\t#{pane_dead}")...)
 	if err != nil {
@@ -436,7 +576,7 @@ func PrepareTmuxPaneReplace(sock, sessionID, windowID, paneID string, expectedPI
 	}
 	panePID, err := strconv.Atoi(parts[2])
 	if err != nil || panePID <= 0 || parts[0] != sessionID || parts[1] != windowID || parts[4] != "0" {
-		return 0, nil, errors.New("original pane or Target changed; nothing stopped")
+		return 0, nil, errors.New("original pane or Location changed; nothing stopped")
 	}
 	if panePID != expectedPID && !live.IsAncestorPID(panePID, expectedPID) {
 		return 0, nil, errors.New("original pane process changed; nothing stopped")
@@ -478,7 +618,7 @@ func RespawnTmuxPane(sock, sessionID, windowID, paneID string, origPanePID int, 
 	}
 	parts := strings.SplitN(out, "\t", 4)
 	if len(parts) != 4 || parts[0] != sessionID || parts[1] != windowID {
-		return errors.New("original pane or Target changed before respawn")
+		return errors.New("original pane or Location changed before respawn")
 	}
 	gotPID, _ := strconv.Atoi(parts[2])
 	if parts[3] != "1" && (origPanePID <= 0 || gotPID != origPanePID) {
@@ -524,6 +664,20 @@ func RespawnTmuxShell(sock, paneID, dir string) (bool, error) {
 	return true, nil
 }
 
+func tagTmuxPane(pane, sessionID, endpoint string) {
+	if sessionID != "" {
+		_ = runTmux("set-option", "-p", "-t", pane, "@ax_session", sessionID)
+		if endpoint != "" {
+			_ = runTmux("set-option", "-p", "-t", pane, "@ax_endpoint", endpoint)
+		} else {
+			_ = runTmux("set-option", "-pu", "-t", pane, "@ax_endpoint")
+		}
+		return
+	}
+	_ = runTmux("set-option", "-pu", "-t", pane, "@ax_session")
+	_ = runTmux("set-option", "-pu", "-t", pane, "@ax_endpoint")
+}
+
 // ArmTmuxPaneExit configures a freshly staged replacement pane with the same
 // @ax_session tag and shell-respawn hook used by normal AX launches.
 func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
@@ -531,17 +685,11 @@ func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
 	if !ok {
 		return
 	}
+	ep := ""
 	if sessionID != "" {
-		_ = runTmux("set-option", "-p", "-t", rawPane, "@ax_session", sessionID)
-		if ep := remoteEndpointTagForSession(cfg, sessionID); ep != "" {
-			_ = runTmux("set-option", "-p", "-t", rawPane, "@ax_endpoint", ep)
-		} else {
-			_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_endpoint")
-		}
-	} else {
-		_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_session")
-		_ = runTmux("set-option", "-pu", "-t", rawPane, "@ax_endpoint")
+		ep = remoteEndpointTagForSession(cfg, sessionID)
 	}
+	tagTmuxPane(rawPane, sessionID, ep)
 	if !cfg.TmuxCloseOnExit && !cfg.MuxCloseOnExit {
 		hook := tmuxPaneDiedHook()
 		_ = runTmux("set-option", "-p", "-t", rawPane, "remain-on-exit", "on")
@@ -554,7 +702,7 @@ func ArmTmuxPaneExit(paneID, sessionID string, cfg config.Config) {
 
 func (t tmux) splitTarget(dst Location, command string, focus bool) error {
 	if !dst.IsTarget() {
-		return errors.New("select a target to split")
+		return errors.New("select a concrete Location to split")
 	}
 	window, err := tmuxDestination(dst)
 	if err != nil {
@@ -572,10 +720,6 @@ func (t tmux) splitTarget(dst Location, command string, focus bool) error {
 		return nil
 	}
 	return t.Focus(window.tmuxTarget() + "." + pane)
-}
-
-func rememberPlacedPane(dst Location, pane, agent string) (Location, error) {
-	return rememberPlacedPaneWithPlacement(dst, pane, AgentPlacement{Agent: agent})
 }
 
 func rememberPlacedPaneWithPlacement(dst Location, pane string, a AgentPlacement) (Location, error) {
@@ -621,80 +765,52 @@ type WindowRestorer interface {
 }
 
 func (t tmux) RestoreWindow(saved Location, a AgentPlacement, focus bool) error {
-	lockPath := resolvedTmuxRestoreLockPath(a.Socket)
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	if err = axdir.Lock(lock, true); err != nil {
-		return err
-	}
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	hosts := hostreg.Merge(cfg.Hosts)
-	inv, err := t.inventoryWithConfigAndHosts(a.Socket, cfg, hosts)
-	if err != nil {
-		return err
-	}
-	wantEP := cmp.Or(a.Endpoint, remoteEndpointTagForSessionHostsInDir(hosts, a.Agent, a.Dir))
-	endpointChanged := wantEP != "" && strings.Contains(a.Agent, "/") && !sessionEndpointMatchesHosts(hosts, a.Agent, wantEP, a.Dir)
-	if pane, ok := liveSessionPaneForEndpointHosts(inv, a.Agent, wantEP, endpointChanged, hosts); ok {
-		if focus {
-			return t.Focus(pane.Target())
-		}
-		return ErrAlreadyLive
-	}
-	if endpointChanged {
-		for _, p := range inv.Panes {
-			if p.Tag == a.Agent && p.Endpoint == wantEP && !p.Shell() {
-				return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
-			}
-		}
-	} else {
-		if inv.unverifiedTags[a.Agent] {
-			return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
-		}
-		if strings.Contains(a.Agent, "/") {
-			for _, p := range inv.Panes {
-				if p.Tag == a.Agent && sessionEndpointIsLegacyRelativeHosts(hosts, a.Agent, p.Endpoint) && isRestoreWrapperPaneForEndpoint(p, a.Agent, "") {
-					return fmt.Errorf("could not verify live foreground transport for %q", a.Agent)
-				}
-			}
-		}
-	}
-	if inv.unverifiedPi && !strings.Contains(a.Agent, "/") && (a.Harness == "" || isPiHarnessName(a.Harness, cfg.Harnesses)) {
-		return fmt.Errorf("could not verify live Pi session for %q", a.Agent)
-	}
-	dst, err := restoreDestination(saved, inv.Windows)
-	if err != nil {
-		return err
-	}
-	if dst.SessionID != "" {
-		if _, err := tmuxDestination(dst); err != nil {
+	return withEnsuredLock(resolvedTmuxRestoreLockPath(a.Socket), func() error {
+		cfg, err := config.Load()
+		if err != nil {
 			return err
 		}
-	}
-	if a.Endpoint == "" && wantEP != "" {
-		a.Endpoint = wantEP
-	}
-	pane, err := launchAtLocation(dst, a, cfg)
-	if err != nil {
-		return err
-	}
-	placed, err := rememberPlacedPaneWithPlacement(dst, pane, a)
-	if err != nil {
-		return err
-	}
-	if focus {
-		return t.Focus(placed.tmuxTarget() + "." + pane)
-	}
-	return nil
+		hosts := hostreg.Merge(cfg.Hosts)
+		inv, err := t.inventoryWithConfigAndHosts(a.Socket, cfg, hosts)
+		if err != nil {
+			return err
+		}
+		wantEP := cmp.Or(a.Endpoint, remoteEndpointTagForSessionHostsInDir(hosts, a.Agent, a.Dir))
+		endpointChanged := wantEP != "" && strings.Contains(a.Agent, "/") && !sessionEndpointMatchesHosts(hosts, a.Agent, wantEP, a.Dir)
+		if pane, ok := liveSessionPaneForEndpointHosts(inv, a.Agent, wantEP, endpointChanged, hosts); ok {
+			if focus {
+				return t.Focus(pane.Target())
+			}
+			return ErrAlreadyLive
+		}
+		if err := checkUnverifiedRestoreSession(inv, a.Agent, a.Harness, wantEP, endpointChanged, cfg.Harnesses, hosts, isRestoreWrapperPane); err != nil {
+			return err
+		}
+		dst, err := restoreDestination(saved, inv.Windows)
+		if err != nil {
+			return err
+		}
+		if dst.SessionID != "" {
+			if _, err := tmuxDestination(dst); err != nil {
+				return err
+			}
+		}
+		if a.Endpoint == "" && wantEP != "" {
+			a.Endpoint = wantEP
+		}
+		pane, err := launchAtLocation(dst, a, cfg)
+		if err != nil {
+			return err
+		}
+		placed, err := rememberPlacedPaneWithPlacement(dst, pane, a)
+		if err != nil {
+			return err
+		}
+		if focus {
+			return t.Focus(placed.tmuxTarget() + "." + pane)
+		}
+		return nil
+	})
 }
 
 func restoreDestination(saved Location, windows map[string]LocationRecord) (Location, error) {
@@ -743,7 +859,7 @@ func paneAtDestinationDetail(dst Location, pane, sock string) (Location, Pane, s
 	if sessionTarget == "" {
 		sessionTarget = "=" + dst.Session
 	}
-	out, err := tmuxOutput(tmuxWithSocket(sock, "list-panes", "-s", "-t", sessionTarget+":", "-F", "#{pane_id}\t"+tmuxPaneDetailFormat)...)
+	out, err := tmuxOutput(tmuxWithSocket(sock, "-u", "list-panes", "-s", "-t", sessionTarget+":", "-F", "#{pane_id}\t"+tmuxPaneDetailFormat)...)
 	if err != nil {
 		return Location{}, Pane{}, "", false, err
 	}
@@ -752,59 +868,57 @@ func paneAtDestinationDetail(dst Location, pane, sock string) (Location, Pane, s
 		if id != pane {
 			continue
 		}
-		f := strings.SplitN(data, "\t", 11)
-		if len(f) < 5 {
-			return Location{}, Pane{}, "", false, fmt.Errorf("tmux location no longer exists")
-		}
-		found, err := parseTmuxLocation(strings.Join(f[:5], "\t"))
+		found, detail, gotSock, err := parseTmuxPaneDetail(pane, data)
 		if err != nil {
 			return Location{}, Pane{}, "", false, err
 		}
 		if dst.SessionID == "" && found.Session != dst.Session || dst.SessionID != "" && found.ParentKey() != dst.ParentKey() {
 			return Location{}, Pane{}, "", false, fmt.Errorf("tmux destination changed")
 		}
-		detail := Pane{Location: found, ID: pane}
-		var gotSock string
-		if len(f) >= 6 {
-			detail.WindowIndex, _ = strconv.Atoi(f[5])
-		}
-		if len(f) >= 7 {
-			detail.PaneIndex, _ = strconv.Atoi(f[6])
-		}
-		if len(f) >= 8 {
-			detail.Cwd = f[7]
-		}
-		if len(f) >= 9 {
-			detail.Title = f[8]
-		}
-		if len(f) >= 10 {
-			gotSock = strings.TrimSpace(f[9])
-		}
-		if len(f) >= 11 {
-			detail.Endpoint = strings.TrimSpace(f[10])
-		}
 		return found, detail, gotSock, dst.WindowID == "" || dst.WindowID == found.WindowID, nil
 	}
 	return Location{}, Pane{}, "", false, nil
 }
 
-func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string, error) {
-	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil || wd == "" {
-			return "", fmt.Errorf("resolve working directory for remote launch %q: %w", a.Agent, wdErr)
+// Read native names at the last possible point, under the closed launch lock.
+// A linked window counts in every parent. new-session itself refuses a
+// duplicate parent name; new-window would silently add a duplicate child.
+func createTmuxChild(dst Location, title string, args []string) (string, error) {
+	if dst.WindowID != "" || dst.Session == "" || title == "" {
+		return "", errClosedChanged
+	}
+	out, err := tmuxStdout("-u", "list-windows", "-a", "-F", tmuxLocationFormat)
+	if err != nil {
+		return "", err
+	}
+	found := false
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
+		loc, err := parseTmuxLocation(line)
+		if err != nil || loc.Instance != dst.Instance {
+			return "", errClosedChanged
 		}
-		a.Dir = wd
+		if loc.SessionID == dst.SessionID {
+			if loc.Session != dst.Session || loc.Window == title {
+				return "", errClosedChanged
+			}
+			found = true
+		} else if loc.Session == dst.Session {
+			return "", errClosedChanged
+		}
+	}
+	if dst.SessionID != "" && !found {
+		return "", errClosedChanged
+	}
+	return tmuxOutput(args...)
+}
+
+func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string, error) {
+	var err error
+	a.Dir, err = resolveRemoteLaunchDir(cfg, a.Agent, a.Endpoint, a.Dir, "remote launch")
+	if err != nil {
+		return "", err
 	}
 	endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
-	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
-	if err != nil {
-		return "", err
-	}
-	command, cleanup, err := spillLongCmd(command)
-	if err != nil {
-		return "", err
-	}
 	args := []string{"new-window", "-d", "-t", dst.tmuxTarget(), "-n", tmuxLiteralName(a.Title)}
 	if dst.SessionID == "" {
 		args = []string{"new-session", "-d", "-s", tmuxLiteralName(dst.Session), "-n", tmuxLiteralName(a.Title)}
@@ -815,22 +929,34 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 	if a.Dir != "" {
 		args = append(args, "-c", tmuxLiteralName(a.Dir))
 	}
-	shellArgs := []string{"/bin/sh", "-c", command}
-	if a.Agent != "" {
-		shellArgs = append(shellArgs, restoreWrapperMarker(a.Agent))
+	if a.CreateOnly && a.Command == "" {
+		// No command arguments: let tmux start its configured shell.
+		return createTmuxChild(dst, a.Title, args)
 	}
-	pane, err := tmuxOutput(append(args, shellArgs...)...)
+	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
+	if err != nil {
+		return "", err
+	}
+	command, cleanup, err := spillLongCmd(command)
+	if err != nil {
+		return "", err
+	}
+	args = append(args, "/bin/sh", "-c", command)
+	if a.Agent != "" {
+		args = append(args, restoreWrapperMarker(a.Agent))
+	}
+	var pane string
+	if a.CreateOnly {
+		pane, err = createTmuxChild(dst, a.Title, args)
+	} else {
+		pane, err = tmuxOutput(args...)
+	}
 	if err != nil {
 		cleanup()
 		return "", err
 	}
 	if pane != "" && a.Agent != "" {
-		_ = runTmux("set-option", "-p", "-t", pane, "@ax_session", a.Agent)
-		if endpoint != "" {
-			_ = runTmux("set-option", "-p", "-t", pane, "@ax_endpoint", endpoint)
-		} else {
-			_ = runTmux("set-option", "-pu", "-t", pane, "@ax_endpoint")
-		}
+		tagTmuxPane(pane, a.Agent, endpoint)
 	}
 	if dst.WindowID != "" {
 		if err = runTmux("select-pane", "-t", pane, "-T", tmuxLiteralName(a.Title)); err != nil {
@@ -841,13 +967,7 @@ func launchAtLocation(dst Location, a AgentPlacement, cfg config.Config) (string
 }
 
 func escapeTmuxFormatLiteral(s string) string {
-	r := strings.NewReplacer("#", "##", ",", "#,", "}", "#}")
-	return r.Replace(s)
-}
-
-func tmuxQuoteCmdArg(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`)
-	return `"` + r.Replace(s) + `"`
+	return strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(s)
 }
 
 func tmuxMoveGuardCondition(a AgentPlacement, gotSession, paneCmd string, panePID int, strictEP bool) string {
@@ -892,7 +1012,7 @@ func runGuardedTmuxMove(a AgentPlacement, gotSession, paneCmd string, panePID in
 	}
 	quoted := make([]string, len(moveArgs))
 	for i, arg := range moveArgs {
-		quoted[i] = tmuxQuoteCmdArg(arg)
+		quoted[i] = tmuxQuoteArg(arg)
 	}
 	trueCmd := strings.Join(quoted, " ") + " ; display-message -p MOVED"
 	out, err := tmuxOutput("if-shell", "-t", a.Pane, "-F", cond, trueCmd, "display-message -p MISMATCH")
@@ -936,7 +1056,7 @@ func tmuxPaneForegroundPIDMatches(paneTTY string, panePID, wantPID int) bool {
 }
 
 func movePaneToLocation(dst Location, a AgentPlacement) error {
-	info, err := tmuxOutput("display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{pane_tty}\tok")
+	info, err := tmuxOutput("-u", "display-message", "-p", "-t", a.Pane, "#{pane_id}\t#{window_panes}\t#{@ax_session}\t#{@ax_endpoint}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}\t#{pane_tty}\tok")
 	if err != nil {
 		return err
 	}
@@ -997,7 +1117,7 @@ func movePaneToLocation(dst Location, a AgentPlacement) error {
 	}
 	var seed string
 	if dst.SessionID == "" {
-		out, err := tmuxOutput("new-session", "-d", "-s", tmuxLiteralName(dst.Session), "-P", "-F", "#{session_id}\t#{pane_id}", "/bin/cat")
+		out, err := tmuxOutput("-u", "new-session", "-d", "-s", tmuxLiteralName(dst.Session), "-P", "-F", "#{session_id}\t#{pane_id}", "/bin/cat")
 		if err != nil {
 			return err
 		}

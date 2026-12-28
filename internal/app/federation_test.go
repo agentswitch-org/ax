@@ -248,6 +248,7 @@ func TestFederationOfflineExponentialBackoffAndReset(t *testing.T) {
 func TestFederationPropagatesRemoteLocations(t *testing.T) {
 	locs := remoteLocationsFromWire("worker-a", []wire.Location{
 		{
+			Mux:       "tmux",
 			Instance:  "tmux",
 			SessionID: "$0",
 			Session:   "work",
@@ -264,7 +265,7 @@ func TestFederationPropagatesRemoteLocations(t *testing.T) {
 	if len(locs) != 2 {
 		t.Fatalf("remoteLocationsFromWire len = %d, want 2: %+v", len(locs), locs)
 	}
-	if locs[0].Host != "worker-a" || locs[0].Instance != "worker-a::tmux" || len(locs[0].Agents) != 1 || locs[0].Agents[0] != "worker-a/s1" {
+	if locs[0].Host != "worker-a" || locs[0].Mux != "tmux" || locs[0].Instance != "worker-a::tmux" || len(locs[0].Agents) != 1 || locs[0].Agents[0] != "worker-a/s1" {
 		t.Fatalf("unexpected converted remote location: %+v", locs[0])
 	}
 	if locs[1].SessionID != "named-only" {

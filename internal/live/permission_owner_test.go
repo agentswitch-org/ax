@@ -48,6 +48,33 @@ func TestMatchesHarnessBinary(t *testing.T) {
 	}
 }
 
+func TestManagedPermissionArgvRequiresExactNodeScript(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "cli.js")
+	node := filepath.Join(root, "node")
+	for _, path := range []string{node, script} {
+		if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := config.Harness{Format: "claude", LaunchArgv: []string{node, script}}
+	argv := []string{node, script, "--model", "my model", "--dangerously-skip-permissions"}
+	if got := ManagedPermissionArgv(h, argv); !slices.Equal(got, []string{"claude", "--model", "my model", "--dangerously-skip-permissions"}) || argv[1] != script {
+		t.Fatalf("explicit Node script lost boundaries or mutated evidence: %q, %q", got, argv)
+	}
+	for _, bad := range [][]string{
+		{node}, {node, "-e", script}, {node, "--", script}, {node, "cli.js"}, {node, root}, {node, filepath.Join(root, "missing")},
+	} {
+		if got := ManagedPermissionArgv(h, bad); got != nil {
+			t.Fatalf("trusted %q as %q", bad, got)
+		}
+	}
+	h.Format = "omp"
+	if got := ManagedPermissionArgv(h, argv); got != nil {
+		t.Fatalf("broadened interpreter support to OMP: %q", got)
+	}
+}
+
 func TestPermissionErrorRoundTrip(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	start := time.Now()

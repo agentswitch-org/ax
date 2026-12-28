@@ -22,7 +22,7 @@ import (
 func (z zellij) launchNewPath(owner string, a AgentPlacement, focus bool) error {
 	current := os.Getenv("ZELLIJ_SESSION_NAME")
 	if current == "" {
-		return errors.New("run inside Zellij to create a Target")
+		return errors.New("run inside Zellij to create a Location")
 	}
 	if strings.TrimSpace(owner) == "" || strings.HasPrefix(owner, "-") || strings.ContainsAny(owner, `/\`) || strings.IndexFunc(owner, unicode.IsControl) >= 0 || strings.TrimSpace(a.Title) == "" || strings.IndexFunc(a.Title, unicode.IsControl) >= 0 {
 		return errors.New("invalid Zellij session or tab name")
@@ -60,7 +60,7 @@ func (z zellij) launchNewPath(owner string, a AgentPlacement, focus bool) error 
 			if !p.Plugin && !p.Exited && !p.Suppressed && p.Title == mark && p.TabName == a.Title {
 				if focus {
 					if err := z.Focus(owner + "/terminal_" + strconv.Itoa(p.ID)); err != nil {
-						return fmt.Errorf("created Zellij Target %s / %s but could not focus it: %w", owner, a.Title, err)
+						return fmt.Errorf("created Zellij Location %s / %s but could not focus it: %w", owner, a.Title, err)
 					}
 				}
 				if a.Command == "" {
@@ -72,7 +72,7 @@ func (z zellij) launchNewPath(owner string, a AgentPlacement, focus bool) error 
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	return errors.Join(fmt.Errorf("Zellij could not verify the new Target %s / %s. No command launched", owner, a.Title), lastErr)
+	return errors.Join(fmt.Errorf("Zellij could not verify the new Location %s / %s. No command launched", owner, a.Title), lastErr)
 }
 
 func checkNewZellijSession(owner string) error {

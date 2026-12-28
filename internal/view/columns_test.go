@@ -21,6 +21,10 @@ func TestRunColumnKeyAndDeprecatedGroupAlias(t *testing.T) {
 			t.Errorf("columns=[%q]: NumCols = %d, want 1", key, NumCols(cfg))
 		}
 	}
+	winCfg := config.Config{Columns: []string{"win"}}
+	if got := StripANSI(Columns(winCfg, -1, -1, false)); got != "Location      │" {
+		t.Errorf("columns=[win]: header = %q, want %q", got, "Location      │")
+	}
 }
 
 func TestDefaultColumns(t *testing.T) {

@@ -107,6 +107,15 @@ esac`,
 	desktop := mux.New("herdr-app")
 	cfg := config.Default()
 	cfg.Mux, cfg.Muxes = "herdr-app", nil
+	pre, _ := start(0)
+	t.Setenv("FG", strconv.Itoa(pre))
+	empty := New(Options{Mux: desktop, LocalOnly: true, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session { return nil }})
+	snapshot, err := empty.Snapshot(ctx, ListOptions{State: "live", ExcludeNonAgent: true})
+	must(err)
+	if len(snapshot.Sessions) != 1 || !adopt.IsNativeID(snapshot.Sessions[0].Key) || snapshot.Sessions[0].Harness != "omp" || snapshot.Sessions[0].viewPaneID != "" || len(snapshot.Sessions[0].LocationKeys) != 0 {
+		t.Fatalf("versioned foreground before first save: %+v", snapshot.Sessions)
+	}
+	t.Setenv("FG", strconv.Itoa(pid))
 	svc := New(Options{Mux: desktop, LocalOnly: true, LoadConfig: func() (config.Config, error) { return cfg, nil }, IndexSessions: func(config.Config) []session.Session { return indexed }})
 	for _, terminal := range []string{"t4", "t9"} {
 		t.Setenv("TERM_ID", terminal)

@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/backup"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
+	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/service"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/google/uuid"
@@ -31,24 +33,18 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
 
 	cfg := config.Default()
-	for i := range cfg.Harnesses {
-		if cfg.Harnesses[i].Format == "claude" {
-			cfg.Harnesses[i].Glob = config.StringList{filepath.Join(home, ".claude", "projects", "*", "*.jsonl")}
-		} else {
-			cfg.Harnesses[i].Glob = nil
-			cfg.Harnesses[i].DB = nil
+	cfg.Mux = "process"
+	for _, h := range cfg.Harnesses {
+		if h.Format == "claude" {
+			h.Glob = config.StringList{filepath.Join(home, ".claude", "projects", "*", "*.jsonl")}
+			cfg.Harnesses = []config.Harness{h}
+			break
 		}
 	}
 	cfg.Backups = []config.BackupLocation{{Name: "ssd", URI: bakDir}, {Name: "remote", URI: "s3://invalid", Endpoint: "http://invalid?private-endpoint", Profile: "private-profile"}}
 	config.ResolveStores(&cfg, map[string]bool{"claude": true})
 
-	var claudeH config.Harness
-	for _, h := range cfg.Harnesses {
-		if h.Format == "claude" {
-			claudeH = h
-			break
-		}
-	}
+	claudeH := cfg.Harnesses[0]
 	sid := uuid.NewString()
 	now := time.Now().UTC().Truncate(time.Second)
 	_, err := convert.WriteWithID(convert.Conversation{
@@ -67,11 +63,11 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 	}
 
 	const tok = "0123456789abcdef0123456789abcdef"
-	srv, err := New(Options{
-		Service:    service.New(service.Options{}),
-		Token:      tok,
+	svc := service.New(service.Options{
+		Mux: mux.New("none"), PollInterval: time.Hour,
 		LoadConfig: func() (config.Config, error) { return cfg, nil },
 	})
+	srv, err := New(Options{Service: svc, Token: tok})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +146,59 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 		t.Fatalf("restore dry-run failed: %d %s", w.Code, w.Body.String())
 	}
 
+	func() {
+		events, stop := svc.Subscribe(t.Context())
+		defer stop()
+		if ev := <-events; ev.Snapshot == nil || len(ev.Snapshot.Sessions) != 1 {
+			t.Fatalf("dry run changed Sessions: %+v", ev.Snapshot)
+		}
+		w = doReq("POST", "/api/v1/backups/restore", map[string]any{
+			"from": "ssd", "archive": created.Filename, "all": true, "on_conflict": "fork",
+		})
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"forked":1`) {
+			t.Fatalf("fork failed: %d %s", w.Code, w.Body.String())
+		}
+		select {
+		case ev := <-events:
+			if ev.Snapshot == nil || len(ev.Snapshot.Sessions) != 2 {
+				t.Fatalf("stale Session snapshot after fork: %+v", ev)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Web restore did not refresh subscribed Sessions")
+		}
+	}()
+
+	// A valid checksum cannot authorize a preview for a different Session.
+	bad := backup.SessionRecord{
+		Origin:   backup.SessionOrigin{SessionID: sid, Harness: "claude", Format: "claude", Dir: proj},
+		Summary:  session.Details{ID: uuid.NewString()},
+		Messages: []backup.Message{{Role: "user", Parts: []backup.Part{{Kind: "text", Text: "must not return"}}}},
+	}
+	var broken bytes.Buffer
+	if _, err := backup.WriteArchive(&broken, backup.Manifest{}, []backup.SessionRecord{bad}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bakDir, "wrong.axbak"), broken.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w = doReq("GET", "/api/v1/backups/inspect?from=ssd&archive=wrong.axbak&session="+sid, nil)
+	if w.Code != 400 || strings.Contains(w.Body.String(), "must not return") {
+		t.Fatalf("mismatched preview: %d %s", w.Code, w.Body.String())
+	}
+	body := map[string]any{"from": "ssd", "archive": "wrong.axbak"}
+	w = doReq("POST", "/api/v1/backups/verify", body)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"ok":false`) || !strings.Contains(w.Body.String(), "identity mismatch") {
+		t.Fatalf("mismatched verification: %d %s", w.Code, w.Body.String())
+	}
+	body["all"], body["on_conflict"] = true, "fork"
+	for _, dry := range []bool{true, false} {
+		body["dry_run"] = dry
+		w = doReq("POST", "/api/v1/backups/restore", body)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"errors":1`) || !strings.Contains(w.Body.String(), "identity mismatch") || len(session.IndexSaved(cfg)) != 2 {
+			t.Fatalf("mismatched restore dry=%t: %d %s", dry, w.Code, w.Body.String())
+		}
+	}
+
 	fileURI := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(bakDir), "/")}).String()
 	for _, target := range []string{"", "-", bakDir, fileURI, "s3://invalid", "sftp://invalid"} {
 		if got := doReq("GET", "/api/v1/backups?from="+url.QueryEscape(target), nil); got.Code != 400 {
@@ -180,11 +229,6 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 		t.Fatalf("invalid endpoint %d", got.Code)
 	}
 	cfg.Mux = "none"
-	gateway, err := New(Options{Token: tok, Service: service.New(service.Options{LoadConfig: func() (config.Config, error) { return cfg, nil }})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv = gateway
 	for _, path := range []string{"", "/locations", "/inspect", "/create", "/verify", "/restore"} {
 		method := "GET"
 		if path == "/create" || path == "/verify" || path == "/restore" {
@@ -195,25 +239,28 @@ func TestBackupHTTPEndpointsAndReadOnlyGuard(t *testing.T) {
 			t.Fatalf("stateless %s: %d", path, got.Code)
 		}
 	}
-	cfg.Mux = ""
+	cfg.Mux = "process"
 
 	// 6. Read-only server rejects backup mutations.
-	roSrv, err := New(Options{
-		Service:    service.New(service.Options{}),
-		Token:      tok,
-		ReadOnly:   true,
-		LoadConfig: func() (config.Config, error) { return cfg, nil },
-	})
+	srv, err = New(Options{Service: svc, Token: tok, ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/backups/create", bytes.NewReader([]byte(`{"target":"ssd"}`)))
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Origin", "http://example.com")
-	req.Host = "example.com"
-	rec := httptest.NewRecorder()
-	roSrv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for read-only create, got %d", rec.Code)
+	for _, action := range []string{"create", "restore"} {
+		if got := doReq("POST", "/api/v1/backups/"+action, nil); got.Code != http.StatusForbidden {
+			t.Fatalf("read-only %s: %d", action, got.Code)
+		}
+	}
+	if got := doReq("POST", "/api/v1/backups/verify", map[string]any{"from": "ssd", "archive": created.Filename}); got.Code != http.StatusOK {
+		t.Fatalf("read-only verification: %d %s", got.Code, got.Body.String())
+	}
+	for _, action := range []string{"verify", "create", "restore"} {
+		req := httptest.NewRequest("POST", "/api/v1/backups/"+action, nil)
+		req.Header.Set("Origin", "http://example.com")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s: %d", action, rec.Code)
+		}
 	}
 }

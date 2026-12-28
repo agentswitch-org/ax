@@ -1,4 +1,6 @@
-import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, patchKeyedList, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, sessionArchived, sessionKey } from "./state.js";
+import { $, LOC_ICONS, S, attentionLevel, esc, flash, isMobile, patchKeyedList, rexLabel, saveLocCollapsed, saveLocGroupBy, saveSidebarPrefs, saveSplits, scrollItemIntoView, sessionArchived } from "./state.js";
+import { sessionHost, sessionKey, sessionProject } from "./client-api.js";
+import { managedSession } from "./client-session.js";
 import { recomputeAndRender, renderNavbar, renderPromptAndHints } from "./sessions.js";
 
 const GROUP_CHEV_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.25L8 9.75l3.5-3.5"/></svg>`;
@@ -8,20 +10,20 @@ export function locGroupKey(dim, name) {
   return `group:${dim}:${name}`;
 }
 
-export function toggleLocParentFold(parentKey) {
-  if (!parentKey) return;
-  if (S.locCollapsed.has(parentKey)) S.locCollapsed.delete(parentKey);
-  else S.locCollapsed.add(parentKey);
+function toggleLocFoldKey(key) {
+  if (!key) return;
+  if (S.locCollapsed.has(key)) S.locCollapsed.delete(key);
+  else S.locCollapsed.add(key);
   saveLocCollapsed();
   recomputeAndRender();
 }
 
+export function toggleLocParentFold(parentKey) {
+  toggleLocFoldKey(parentKey);
+}
+
 export function toggleLocGroupFold(groupKey) {
-  if (!groupKey) return;
-  if (S.locCollapsed.has(groupKey)) S.locCollapsed.delete(groupKey);
-  else S.locCollapsed.add(groupKey);
-  saveLocCollapsed();
-  recomputeAndRender();
+  toggleLocFoldKey(groupKey);
 }
 
 export function setAllLocParentsCollapsed(collapse) {
@@ -41,7 +43,8 @@ export function setAllLocParentsCollapsed(collapse) {
 // --- Locations Model (matching internal/finder/locations.go) ---
 export function locationOwner(loc) {
   if (loc?.remote) return "";
-  return loc?.instance?.includes("::") ? loc.instance.split("::")[0] : S.snap?.mux || "";
+  if (loc?.instance?.startsWith("rex:")) return "rex";
+  return loc?.instance?.includes("::") ? loc.instance.split("::")[0] : loc?.mux || S.snap?.mux || "";
 }
 
 // Grouping spans hosts. Keep it separate from locationOwner, which gates
@@ -55,6 +58,7 @@ export function locationMuxName(loc) {
   } else if (loc.host && loc.instance?.startsWith(loc.host + "::")) {
     const native = loc.instance.slice(loc.host.length + 2);
     if (native.startsWith("tern:")) return "tern";
+    if (native.startsWith("rex:")) return "rex";
     const sep = native.indexOf("::");
     if (sep > 0) return native.slice(0, sep);
   }
@@ -62,29 +66,56 @@ export function locationMuxName(loc) {
 }
 
 export function muxLabel(name) {
+  if (name === "Unknown mux") return "Unknown Client";
   if (name === "tern") return "Tern";
+  if (name === "rex") return "Rex";
   return name === "herdr-app" ? "Herdr Desktop" : name === "herdr" ? "Herdr" : name;
 }
 
 export function canActOnLocation(loc) {
-  return !loc?.remote || !!loc.relay_actions;
+  if (!loc) return true;
+  if (loc.remote && !loc.relay_actions) return false;
+  return !S.snap?.sessions?.some(s => managedSession(s) && s.state === "live" &&
+    sessionHost(s) === (loc.host || "") && (s.location_keys || (s.location_key ? [s.location_key] : [])).some(k => loc.window_id
+      ? k === loc.key : k.startsWith(`${loc.instance || ""}\0${loc.session_id}\0`)));
+}
+
+function locationLevel(name) {
+  // Composite inventories can supply generic hierarchy labels instead of native names.
+  return !name || /^(parent|child)( Location)?$/i.test(name) ? "Location" : name;
 }
 
 export function locationControls(loc) {
   const owner = loc ? locationMuxName(loc) : S.muxFilter || S.snap?.mux;
   if (owner === "tern") return { parent: "Tern session", child: "tab", reorder: false, swap: false };
   const ctrl = S.snap?.mux_controls?.[owner] || (owner === S.snap?.mux && S.snap?.controls) || {};
+  if (owner === "rex") return {
+    parent: "Rex session", child: "window",
+    reorder: ctrl.can_reorder ?? ctrl.reorder ?? ctrl.Reorder ?? false, swap: false,
+  };
   return {
-    parent: (ctrl.parent_name || ctrl.ParentName || "Location").replace(/^tmux /, ""),
-    child: ctrl.child_name || ctrl.ChildName || "Target",
+    parent: locationLevel(ctrl.parent_name || ctrl.ParentName),
+    child: locationLevel(ctrl.child_name || ctrl.ChildName),
     reorder: ctrl.can_reorder ?? ctrl.reorder ?? ctrl.Reorder ?? false,
     swap: ctrl.can_swap ?? ctrl.swap ?? ctrl.Swap ?? false,
   };
 }
 
+export function canMoveLocation(loc, ctrl) {
+  const owner = locationMuxName(loc);
+  return !loc.remote && owner !== "tern" && (owner !== "rex" || ctrl.reorder);
+}
+
+export function rexHistory(s) {
+  if (s?.state === "live") return false;
+  if (s?.mux === "rex" || s?.location_key?.startsWith("rex:")) return true;
+  const key = sessionKey(s);
+  return !!key && S.snap?.locations?.some(l => l.latest?.includes(key) && locationMuxName(l) === "rex");
+}
+
 export function locGroupLabel(g) {
   if (g === "host") return "Host";
-  if (g === "mux") return "Mux";
+  if (g === "mux") return "Client";
   return "None";
 }
 
@@ -128,6 +159,62 @@ export function cycleLocGroup() {
   if (dims.length > 1) flash(`Locations group: ${locGroupLabel(S.locGroupBy)}`);
 }
 
+export function matchesMux(s, places) {
+  if (!S.muxFilter) return true;
+  if (sessionHost(s)) return false;
+  if (places.length) return places.some(l => locationOwner(l) === S.muxFilter);
+  const prefix = (s.locator || "").split(":")[0];
+  return s.mux === S.muxFilter || (prefix === S.muxFilter && S.snap?.active_muxes?.includes(prefix));
+}
+
+export function clientLabel(c) {
+  if (!c || !/^[a-f0-9]{1,64}$/.test(c.id)) return "";
+  const kind = c.kind === "web" ? "Web" : c.kind === "local" ? "Local" : c.kind === "tty" ? "Terminal"
+    : ["http", "cli", "mcp", "acp", "rpc", "ssh"].includes(c.kind) ? c.kind.toUpperCase() : "";
+  return kind ? `${kind} ${c.id.length > 8 ? c.id.slice(0, 4) + "…" + c.id.slice(-4) : c.id}` : "";
+}
+
+export function localHistory(s) {
+  return s && !sessionHost(s) && !s.non_agent && !s.observed_only && s.id === sessionKey(s) ? s.client_history : null;
+}
+
+// Logical rows are filters only. Keep membership by row, not display label,
+// so two harnesses sharing a Session ID cannot inherit one another's clients.
+function appendLogicalRows(rows, sessions, membership) {
+  const projects = new Map(), clients = new Map();
+  function add(bucket, id, label, s) {
+    let item = bucket.get(id);
+    if (!item) bucket.set(id, item = { id, label, members: new Set() });
+    item.members.add(s);
+  }
+  for (const s of sessions) {
+    if (s.non_agent || (S.hostFilter && (sessionHost(s) || "local") !== S.hostFilter) ||
+        !matchesMux(s, membership.get(sessionKey(s)) || [])) continue;
+    const project = sessionProject(s);
+    if (project) add(projects, project, project, s);
+    for (const client of localHistory(s)?.clients || []) {
+      const label = clientLabel(client);
+      if (label) add(clients, `${client.kind}:${client.id}`, label, s);
+    }
+  }
+  for (const [name, bucket] of [["Projects", projects], ["Clients", clients]]) {
+    if (!bucket.size) continue;
+    const groupKey = locGroupKey("logical", name), collapsed = S.locCollapsed.has(groupKey);
+    const members = new Set();
+    rows.push({ kind: "group", key: "grp:" + groupKey, groupKey, groupDim: "logical", groupName: name,
+      label: name, path: name, count: bucket.size, collapsed, members });
+    const items = [...bucket.values()].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+    if (S.locDesc) items.reverse();
+    for (const [i, item] of items.entries()) {
+      for (const s of item.members) members.add(s);
+      const collision = items[i - 1]?.label === item.label || items[i + 1]?.label === item.label;
+      const label = collision ? `${i + 1}. ${item.label}` : item.label;
+      rows.push({ kind: "logical", key: `${groupKey}:${item.id}`, groupKey, inGroup: true, hiddenByFold: collapsed,
+        label, path: `${name} / ${label}`, members: item.members });
+    }
+  }
+}
+
 export function buildLocationRows() {
   const snap = S.snap;
   const locs = (snap && snap.locations) || [];
@@ -150,6 +237,9 @@ export function buildLocationRows() {
   for (const l of locs) {
     if (l.live || !l.window_id || !l.instance || l.remote) continue;
     const owner = locationOwner(l);
+    // A Rex server, session or window replacement is not the old Target,
+    // even if all labels, working directories and indexes happen to match.
+    if (owner === "rex") continue;
     const byName = liveTargets.filter((lt) =>
       lt.instance !== l.instance &&
       locationOwner(lt) === owner &&
@@ -182,7 +272,7 @@ export function buildLocationRows() {
   for (const l of locs) {
     for (const [ids, index] of [[l.latest, latest], [l.agents, history]]) {
       for (const id of ids || []) {
-        const key = l.host && !id.includes("/") ? sessionKey({ host: l.host, id }) : id;
+        const key = sessionKey({ host: l.host, id });
         if (!index.has(key)) index.set(key, []);
         index.get(key).push(l);
       }
@@ -197,9 +287,19 @@ export function buildLocationRows() {
       membership.set(key, places);
       continue;
     }
-    let places = s.state === "live"
-      ? (current?.live && current.session_id && current.window_id ? [current] : [])
-      : latest.get(key) || history.get(key) || (current ? [current] : []);
+    let places;
+    if (s.state !== "live") {
+      places = latest.get(key) || history.get(key) || (current ? [current] : []);
+    } else if (managedSession(s)) {
+      // Only verified viewers place a live Session. History may outlive them.
+      places = [];
+      for (const k of s.location_keys || []) {
+        const l = byKey.get(k);
+        if (l?.live && l.session_id && l.window_id && (l.host || "") === (s.host || "") && !places.includes(l)) places.push(l);
+      }
+    } else {
+      places = current?.live && current.session_id && current.window_id ? [current] : [];
+    }
     if (s.state !== "live" && places.length) {
       const expanded = [];
       const seenKeys = new Set();
@@ -288,6 +388,28 @@ export function buildLocationRows() {
     { kind: "all", key: "__all__", label: "All Locations", path: "All Locations", live: true },
     { kind: "live", key: "__live__", label: "Live Locations", path: "Live Locations", live: true },
   ];
+  const pushParentRows = (p, groupMeta = null) => {
+    const kids = (children.get(p.parent_key) || []).sort(cmpLoc);
+    const collapsed = kids.length > 0 && S.locCollapsed.has(p.parent_key);
+    const grp = groupMeta ? { groupKey: groupMeta.key, inGroup: true } : {};
+    const grpCollapsed = !!groupMeta?.collapsed;
+    rows.push({
+      kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key, ...grp,
+      label: p.session || p.session_id, path: p.session || p.session_id,
+      live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
+      childCount: kids.length, collapsed, groupHeader: groupMeta?.name || "",
+      ...(groupMeta ? { hiddenByFold: grpCollapsed } : {}),
+    });
+    kids.forEach((k, idx) => {
+      rows.push({
+        kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key, ...grp,
+        label: k.window || k.window_id, path: k.display_path,
+        live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only && !occupied.has(k.key),
+        lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc.get(k.key) || 0,
+        hiddenByFold: grpCollapsed || collapsed,
+      });
+    });
+  };
   const peerStatus = S.snap?.peer_status || {};
   if (activeLocGroup !== "none") {
     const buckets = [];
@@ -295,98 +417,49 @@ export function buildLocationRows() {
     for (const p of sortedParents) {
       const sec = groupHeaderFor(p);
       let b = byBucket.get(sec);
-      if (!b) {
-        b = { name: sec, parents: [] };
-        byBucket.set(sec, b);
-        buckets.push(b);
-      }
+      if (!b) byBucket.set(sec, b = { name: sec, parents: [] }), buckets.push(b);
       b.parents.push(p);
     }
     buckets.forEach((bucket, bIdx) => {
       const gk = locGroupKey(activeLocGroup, bucket.name);
       const grpCollapsed = S.locCollapsed.has(gk);
-      let leafCount = 0;
-      let grpAttn = 0;
-      let anyLive = false;
+      let leafCount = 0, grpAttn = 0, anyLive = false;
       for (const p of bucket.parents) {
-        const kids = children.get(p.parent_key) || [];
-        leafCount += Math.max(1, kids.length);
+        leafCount += Math.max(1, (children.get(p.parent_key) || []).length);
         grpAttn = Math.max(grpAttn, attnByParent.get(p.parent_key) || 0);
         if (p.live) anyLive = true;
       }
-      let hostState = "";
-      if (activeLocGroup === "host") {
-        if (bucket.name === "local") hostState = "local";
-        else hostState = peerStatus[bucket.name] || (anyLive ? "online" : "offline");
-      }
+      const hostState = activeLocGroup === "host"
+        ? (bucket.name === "local" ? "local" : peerStatus[bucket.name] || (anyLive ? "online" : "offline"))
+        : "";
       rows.push({
-        kind: "group",
-        key: "grp:" + gk,
-        groupKey: gk,
-        groupDim: activeLocGroup,
-        groupName: bucket.name,
+        kind: "group", key: "grp:" + gk, groupKey: gk, groupDim: activeLocGroup, groupName: bucket.name,
         label: activeLocGroup === "mux" ? muxLabel(bucket.name) : bucket.name,
-        path: bucket.name,
-        live: true,
-        collapsed: grpCollapsed,
-        count: leafCount,
-        attn: grpAttn,
-        hostState,
-        firstGroup: bIdx === 0,
+        path: bucket.name, live: true, collapsed: grpCollapsed, count: leafCount, attn: grpAttn,
+        hostState, firstGroup: bIdx === 0,
       });
-      for (const p of bucket.parents) {
-        const kids = (children.get(p.parent_key) || []).sort(cmpLoc);
-        const collapsed = kids.length > 0 && S.locCollapsed.has(p.parent_key);
-        rows.push({
-          kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
-          groupKey: gk, inGroup: true,
-          label: p.session || p.session_id, path: p.session || p.session_id,
-          live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
-          childCount: kids.length, collapsed, groupHeader: bucket.name,
-          hiddenByFold: grpCollapsed,
-        });
-        kids.forEach((k, idx) => {
-          rows.push({
-            kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key,
-            groupKey: gk, inGroup: true,
-            label: k.window || k.window_id, path: k.display_path,
-            live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only && !occupied.has(k.key),
-            lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc.get(k.key) || 0,
-            hiddenByFold: grpCollapsed || collapsed,
-          });
-        });
-      }
+      const meta = { key: gk, name: bucket.name, collapsed: grpCollapsed };
+      for (const p of bucket.parents) pushParentRows(p, meta);
     });
   } else {
-    for (const p of sortedParents) {
-      const kids = (children.get(p.parent_key) || []).sort(cmpLoc);
-      const collapsed = kids.length > 0 && S.locCollapsed.has(p.parent_key);
-      rows.push({
-        kind: "parent", key: "parent:" + p.parent_key, parentKey: p.parent_key,
-        label: p.session || p.session_id, path: p.session || p.session_id,
-        live: p.live, closed: !p.live, loc: p, attn: attnByParent.get(p.parent_key) || 0,
-        childCount: kids.length, collapsed, groupHeader: "",
-      });
-      kids.forEach((k, idx) => {
-        rows.push({
-          kind: "target", key: "loc:" + k.key, locKey: k.key, parentKey: k.parent_key,
-          label: k.window || k.window_id, path: k.display_path,
-          live: k.live, closed: !k.live, origin: !!k.origin, shellOnly: !!k.shell_only && !occupied.has(k.key),
-          lastChild: idx === kids.length - 1, loc: k, attn: attnByLoc.get(k.key) || 0,
-          hiddenByFold: collapsed,
-        });
-      });
-    }
+    for (const p of sortedParents) pushParentRows(p);
   }
   rows.push({ kind: "none", key: "__none__", label: "No Location", path: "No Location", live: true });
+  appendLogicalRows(rows, sessions, membership);
 
+  for (const row of rows) {
+    if (!row.loc || locationMuxName(row.loc) !== "rex") continue;
+    row.label = rexLabel(row.label);
+    row.path = rexLabel(row.path || row.label);
+  }
   S.allLocRows = rows;
   const q = S.locQuery.trim().toLowerCase();
   S.locRows = q
     ? rows.filter((r) => {
         if (r.kind === "group") return false;
         const mux = r.loc && locationMuxName(r.loc);
-        return [r.path, r.label, r.loc?.host, mux, muxLabel(mux)].some(v => v?.toLowerCase().includes(q));
+        return [r.path, r.label, r.loc?.display_path, r.loc?.session_id, r.loc?.window_id, r.loc?.instance,
+          r.loc?.host, mux, muxLabel(mux)].some(v => v?.toLowerCase().includes(q));
       })
     : rows.filter((r) => !r.hiddenByFold);
   if (S.locRows.length && !S.locRows.some((r) => r.key === S.locSelectedKey)) {
@@ -461,26 +534,15 @@ export function locIndex() {
   return i >= 0 ? i : 0;
 }
 
-function scrollLocationRowIntoView(list, activeEl, idx) {
-  if (!list || !activeEl) return;
-  const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
-  if (idx <= 0) {
-    list.scrollTop = 0;
-    return;
-  }
-  if (idx >= S.locRows.length - 1) {
-    list.scrollTop = maxTop;
-    return;
-  }
-  const listRect = list.getBoundingClientRect();
-  const visTop = listRect.top;
-  const visBottom = listRect.top + list.clientHeight;
-  const rowRect = activeEl.getBoundingClientRect();
-  if (rowRect.top < visTop) {
-    list.scrollTop = Math.max(0, list.scrollTop - Math.ceil(visTop - rowRect.top));
-  } else if (rowRect.bottom > visBottom) {
-    list.scrollTop = Math.min(maxTop, list.scrollTop + Math.ceil(rowRect.bottom - visBottom));
-  }
+// The global drawer rows change the time range, not a Top-level opt-out.
+export function mobileLocationKey(state) {
+  return state === "Live" || state === "Live + subagents" ? "__live__" : "__all__";
+}
+
+export function globalLocationState(key, state) {
+  const topOnly = state === "All" || state === "Live";
+  if (key === "__live__") return topOnly ? "Live" : "Live + subagents";
+  return topOnly ? "All" : "All + subagents";
 }
 
 export function selectLocByIndex(idx) {
@@ -489,7 +551,7 @@ export function selectLocByIndex(idx) {
   const nextKey = S.locRows[idx].key;
   if (isMobile() && (nextKey === "__all__" || nextKey === "__live__")) {
     S.locQuery = "";
-    S.stateFilter = nextKey === "__live__" ? "Live" : "All";
+    S.stateFilter = globalLocationState(nextKey, S.stateFilter);
     S.marks.clear();
     S.visual = null;
   }
@@ -610,7 +672,8 @@ export function renderLocations() {
       let gAttn = "";
       if (r.collapsed && r.attn === 2) gAttn = `<span class="attn-dot red" title="Session needs your attention"></span>`;
       else if (r.collapsed && r.attn === 1) gAttn = `<span class="attn-dot yellow" title="Updated Session"></span>`;
-      const tip = `${r.label} (${r.count} Location${r.count === 1 ? "" : "s"} · click or Space to ${r.collapsed ? "expand" : "collapse"})`;
+      const unit = r.members ? "filter" : "Location";
+      const tip = `${r.label} (${r.count} ${unit}${r.count === 1 ? "" : "s"} · click or Space to ${r.collapsed ? "expand" : "collapse"})`;
       const rowIdx = i;
       const html = `<div class="${gCls}" role="button" aria-expanded="${!r.collapsed}" title="${esc(tip)}">
         <span class="loc-group-chev" aria-hidden="true">${GROUP_CHEV_SVG}</span>
@@ -641,9 +704,11 @@ export function renderLocations() {
       marked ? "marked" : "",
     ].filter(Boolean).join(" ");
 
-    const icon = LOC_ICONS[r.kind] || LOC_ICONS.target;
+    const icon = r.kind === "logical" ? "#" : LOC_ICONS[r.kind] || LOC_ICONS.target;
     const isRemote = !!(r.loc && r.loc.remote);
-    const closedTag = r.closed ? `<span class="loc-closed-tag" title="Closed mux Location (history)">closed</span>` : "";
+    const ctrl = r.loc && locationControls(r.loc);
+    const level = r.kind === "parent" ? ctrl.parent : ctrl?.child;
+    const closedTag = r.closed ? `<span class="loc-closed-tag" title="Closed ${esc(level)} (history)">closed</span>` : "";
     const multiMux = ((S.snap && S.snap.active_muxes) || []).length > 1;
     const peerHostTag = isRemote && activeLocGroup !== "host" && r.kind === "parent" && r.loc.host
       ? `<span class="loc-mux-tag" title="Peer host: ${esc(r.loc.host)}">${esc(r.loc.host)}</span>`
@@ -653,21 +718,24 @@ export function renderLocations() {
     const showMux = filtering || (activeLocGroup !== "mux" && (isRemote || multiMux) && r.kind === "parent");
     const mux = showMux && !S.muxFilter && r.loc && locationMuxName(r.loc);
     const muxOwner = mux
-      ? `<span class="loc-mux-tag" title="Multiplexer: ${esc(muxLabel(mux))}">${esc(muxLabel(mux))}</span>`
+      ? `<span class="loc-mux-tag" title="Client: ${esc(muxLabel(mux))}">${esc(muxLabel(mux))}</span>`
       : "";
     const lblCls = r.closed ? "c-dim" : "";
 
+    const countLabel = r.childCount ? `${r.childCount} ${ctrl.child}${r.childCount === 1 ? "" : "s"}` : "";
+    const foldAction = r.collapsed ? "Expand" : "Collapse";
     const foldBtn = r.kind === "parent" && !filtering
       ? (r.childCount > 0
-          ? `<button type="button" class="loc-fold-btn${r.collapsed ? " is-collapsed" : ""}" data-fold-i="" aria-expanded="${!r.collapsed}" aria-label="${r.collapsed ? "Expand" : "Collapse"} ${esc(r.label)}" title="${r.collapsed ? `Expand ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / l)` : `Collapse ${r.childCount} Target${r.childCount === 1 ? "" : "s"} (Space / h)`}">${FOLD_CHEV_SVG}</button>`
+          ? `<button type="button" class="loc-fold-btn${r.collapsed ? " is-collapsed" : ""}" data-fold-i="" aria-expanded="${!r.collapsed}" aria-label="${foldAction} ${esc(r.label)}" title="${foldAction} ${esc(countLabel)} (Space / ${r.collapsed ? "l" : "h"})">${FOLD_CHEV_SVG}</button>`
           : `<span class="loc-fold-spacer"></span>`)
       : "";
     const countTag = r.kind === "parent" && r.collapsed && r.childCount > 0 && !filtering
-      ? `<button type="button" class="loc-count-tag" data-fold-i="" title="Expand ${r.childCount} collapsed Target${r.childCount === 1 ? "" : "s"}">${r.childCount}</button>`
+      ? `<button type="button" class="loc-count-tag" data-fold-i="" title="Expand ${esc(countLabel)}">${r.childCount}</button>`
       : "";
 
     let suffix = "";
-    if (r.origin) suffix += `<span class="c-cyan mono" style="font-size:11px" title="Origin Target">←</span>`;
+    if (r.members) suffix += `<span class="loc-group-cnt" title="Matching Sessions">${r.members.size}</span>`;
+    if (r.origin) suffix += `<span class="c-cyan mono" style="font-size:11px" title="Origin Location">←</span>`;
     if (r.attn === 2) suffix += `<span class="attn-dot red" title="Session needs your attention"></span>`;
     else if (r.attn === 1) suffix += `<span class="attn-dot yellow" title="Updated Session"></span>`;
 
@@ -675,13 +743,17 @@ export function renderLocations() {
     const hostPrefix = isRemote && r.loc.host ? `Peer ${r.loc.host} · ` : "";
     if (r.kind === "all") rowTip = "Show Sessions across all Locations";
     else if (r.kind === "live") rowTip = "Show live Sessions in active Locations";
-    else if (r.kind === "none") rowTip = "Show Sessions without a mux Location";
+    else if (r.kind === "none") rowTip = "Show Sessions without a Location";
     else if (r.kind === "parent") {
-      rowTip = `${hostPrefix}${r.path} · ${r.live ? "Live Location" : "Closed Location"}${r.childCount ? ` (${r.childCount} Target${r.childCount === 1 ? "" : "s"} · Space to ${r.collapsed ? "expand" : "collapse"})` : ""}`;
+      rowTip = `${hostPrefix}${r.path} · ${r.live ? "Live" : "Closed"} ${level}${countLabel ? ` (${countLabel} · Space to ${foldAction.toLowerCase()})` : ""}`;
     } else if (r.kind === "target") {
-      rowTip = `${hostPrefix}${r.path} · ${r.live ? (r.shellOnly && !isRemote ? "Live shell Target (Enter or double-click to open)" : "Live Target (click to filter Sessions)") : "Closed Target (history)"}`;
+      const hint = !r.live ? "history" : r.shellOnly && !isRemote ? "Enter or double-click to open shell" : "click to filter Sessions";
+      rowTip = `${hostPrefix}${r.path} · ${r.live ? "Live" : "Closed"} ${level} (${hint})`;
     }
 
+    if (r.loc && locationMuxName(r.loc) === "rex") {
+      rowTip += ` · ${[r.loc.session_id, r.loc.window_id].filter(Boolean).join(" / ")}`;
+    }
     const showMore = !S.readOnly && (r.kind === "parent" || r.kind === "target") && !!r.loc;
     const moreBtn = showMore
       ? `<button type="button" class="loc-more-btn" data-loc-act="" aria-label="Location actions" title="Location actions">⋯</button>`
@@ -704,13 +776,10 @@ export function renderLocations() {
       sync: (el) => {
         const si = String(rowIdx);
         if (el.dataset.i !== si) el.dataset.i = si;
-        const folds = el.querySelectorAll("[data-fold-i]");
-        for (let k = 0; k < folds.length; k++) {
-          if (folds[k].dataset.foldI !== si) folds[k].dataset.foldI = si;
-        }
-        const acts = el.querySelectorAll("[data-loc-act]");
-        for (let k = 0; k < acts.length; k++) {
-          if (acts[k].dataset.locAct !== si) acts[k].dataset.locAct = si;
+        for (const [sel, prop] of [["[data-fold-i]", "foldI"], ["[data-loc-act]", "locAct"]]) {
+          for (const node of el.querySelectorAll(sel)) {
+            if (node.dataset[prop] !== si) node.dataset[prop] = si;
+          }
         }
       },
     });
@@ -732,7 +801,7 @@ export function renderLocations() {
     S.forceScrollLoc = false;
     S.lastScrolledLocKey = S.locSelectedKey;
     const activeEl = list._keyedMap ? list._keyedMap.get(S.locSelectedKey) : list.querySelector(`.loc-row[data-i="${idx}"]`);
-    if (activeEl) scrollLocationRowIntoView(list, activeEl, idx);
+    scrollItemIntoView(list, activeEl, idx, S.locRows.length);
   }
 }
 

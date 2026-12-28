@@ -13,7 +13,15 @@ type ptyManager struct{}
 
 func newPTYManager(_ string) *ptyManager { return &ptyManager{} }
 
-func (m *ptyManager) open(_ context.Context, _ *service.Service, conn *peerlink.Conn, streamID uint64, _ peerlink.PTYOpenReq) {
+func (m *ptyManager) open(_ context.Context, svc *service.Service, conn *peerlink.Conn, streamID uint64, req peerlink.PTYOpenReq) {
+	if err := checkPTYOpenPolicy(svc, req); err != nil {
+		_ = conn.SendFrame(peerlink.Frame{
+			Type:     peerlink.FramePTYClose,
+			StreamID: streamID,
+			Error:    err.Error(),
+		})
+		return
+	}
 	_ = conn.SendFrame(peerlink.Frame{
 		Type:     peerlink.FramePTYClose,
 		StreamID: streamID,

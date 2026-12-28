@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,14 +16,11 @@ import (
 )
 
 func runAdapterCommand(cfg config.Config, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
+	if len(args) == 0 || isHelpArg(args[0]) {
 		adapterUsage(stdout)
 		return 0
 	}
 	switch args[0] {
-	case "-h", "--help", "help":
-		adapterUsage(stdout)
-		return 0
 	case "list":
 		return adapterListCommand(cfg, args[1:], stdout, stderr)
 	case "probe":
@@ -40,9 +38,11 @@ func adapterUsage(w io.Writer) {
 	fmt.Fprint(w, `ax adapter: inspect and validate built-in and external adapters
 
   ax adapter list [--json]
-                          list built-in harness/mux adapters and configured plugins
+                          list built-in harness and Client adapters and configured plugins
   ax adapter probe [name] [--json]
-                          run adapter/describe and adapter/probe on configured plugins
+                          probe configured plugins or a named built-in Client (e.g. rex)
+  ax adapter check [--json] <client>
+                          read the live inventory of a built-in Client without launching
   ax adapter check [--timeout D] [--json] <exec> [args...]
                           run the read-only JSON-RPC conformance suite on an executable
 `)
@@ -70,17 +70,12 @@ type externalAdapterRow struct {
 
 func adapterListCommand(cfg config.Config, args []string, stdout, stderr io.Writer) int {
 	asJSON := false
-	for _, arg := range args {
-		switch arg {
-		case "--json":
-			asJSON = true
-		case "-h", "--help":
-			adapterUsage(stdout)
-			return 0
-		default:
-			fmt.Fprintf(stderr, "ax adapter list: unknown flag %q\n", arg)
-			return 2
-		}
+	if code, done := parseCLI(cliSpec{
+		name:  "ax adapter list",
+		bools: map[string]func(){"--json": setBool(&asJSON)},
+		help:  adapterUsage,
+	}, args, stdout, stderr); done {
+		return code
 	}
 	payload := adapterListJSON{
 		BuiltinMuxes: mux.BuiltinNames(),
@@ -88,24 +83,16 @@ func adapterListCommand(cfg config.Config, args []string, stdout, stderr io.Writ
 	}
 	for _, b := range harness.Builtins() {
 		payload.BuiltinHarnesses = append(payload.BuiltinHarnesses, builtinHarnessInfo{
-			Name:         b.Name(),
-			Format:       b.Format(),
-			Capabilities: b.Capabilities(),
+			Name: b.Name(), Format: b.Format(), Capabilities: b.Capabilities(),
 		})
 	}
 	for _, a := range cfg.Adapters {
 		payload.External = append(payload.External, externalAdapterRow{
-			Name:      a.Name,
-			Kind:      a.Kind,
-			Enabled:   a.IsEnabled(),
-			Exec:      a.Exec,
-			TimeoutMS: a.TimeoutMS,
+			Name: a.Name, Kind: a.Kind, Enabled: a.IsEnabled(), Exec: a.Exec, TimeoutMS: a.TimeoutMS,
 		})
 	}
 	if asJSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(payload)
+		_ = encodeJSON(stdout, payload)
 		return 0
 	}
 
@@ -117,10 +104,7 @@ func adapterListCommand(cfg config.Config, args []string, stdout, stderr io.Writ
 		}
 		fmt.Fprintf(stdout, "  %-12s format=%-12s caps=%s\n", h.Name, h.Format, strings.Join(caps, ","))
 	}
-	fmt.Fprintln(stdout, "\nBuilt-in mux adapters:")
-	fmt.Fprintf(stdout, "  %s\n", strings.Join(payload.BuiltinMuxes, ", "))
-
-	fmt.Fprintln(stdout, "\nConfigured external adapters:")
+	fmt.Fprintf(stdout, "\nBuilt-in Client adapters:\n  %s\n\nConfigured external adapters:\n", strings.Join(payload.BuiltinMuxes, ", "))
 	if len(payload.External) == 0 {
 		fmt.Fprintln(stdout, "  (none; add [[adapter]] blocks in config.toml)")
 		return 0
@@ -148,46 +132,66 @@ type probeReport struct {
 	Error           string               `json:"error,omitempty"`
 }
 
+func checkBuiltinMux(name string, check, asJSON bool, stdout io.Writer) int {
+	cfg := config.Config{Mux: name}
+	m := mux.ProbeForInventory(mux.NewForConfig(cfg), cfg)
+	rep := probeReport{Name: name, Kind: adapter.KindMux, Product: name}
+	if !m.Active() {
+		rep.Reason = "no active local " + name + " server"
+	} else if inspector, ok := m.(mux.Inspector); !ok {
+		rep.Reason = "inventory unavailable"
+	} else if _, err := inspector.Inventory(); err != nil {
+		rep.Error = err.Error()
+	} else {
+		rep.Available, rep.OK = true, true
+	}
+	if asJSON {
+		if check {
+			_ = json.NewEncoder(stdout).Encode(rep)
+		} else {
+			_ = json.NewEncoder(stdout).Encode([]probeReport{rep})
+		}
+	} else if rep.OK {
+		fmt.Fprintf(stdout, "OK   %s built-in Client inventory\n", name)
+	} else {
+		fmt.Fprintf(stdout, "FAIL %s: %s%s\n", name, rep.Reason, rep.Error)
+	}
+	if !rep.OK {
+		return 1
+	}
+	return 0
+}
+
 func adapterProbeCommand(cfg config.Config, args []string, stdout, stderr io.Writer) int {
 	asJSON := false
 	filter := ""
-	for _, arg := range args {
-		switch {
-		case arg == "--json":
-			asJSON = true
-		case arg == "-h" || arg == "--help":
-			adapterUsage(stdout)
-			return 0
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "ax adapter probe: unknown flag %q\n", arg)
-			return 2
-		case filter == "":
-			filter = arg
-		default:
-			fmt.Fprintf(stderr, "ax adapter probe: unexpected argument %q\n", arg)
-			return 2
-		}
+	if code, done := parseCLI(cliSpec{
+		name:      "ax adapter probe",
+		bools:     map[string]func(){"--json": setBool(&asJSON)},
+		help:      adapterUsage,
+		singlePos: &filter,
+	}, args, stdout, stderr); done {
+		return code
 	}
 	var targets []config.Adapter
 	for _, a := range cfg.Adapters {
-		if !a.IsEnabled() {
-			continue
+		if a.IsEnabled() && (filter == "" || a.Name == filter) {
+			targets = append(targets, a)
 		}
-		if filter != "" && a.Name != filter {
-			continue
-		}
-		targets = append(targets, a)
 	}
 	if len(targets) == 0 {
+		if filter != "none" && slices.Contains(mux.BuiltinNames(), filter) {
+			return checkBuiltinMux(filter, false, asJSON, stdout)
+		}
 		if filter != "" {
-			fmt.Fprintf(stderr, "ax adapter probe: no enabled external adapter named %q\n", filter)
+			fmt.Fprintf(stderr, "ax adapter probe: no built-in Client or enabled adapter named %q\n", filter)
 			return 1
 		}
 		if asJSON {
 			fmt.Fprintln(stdout, "[]")
-			return 0
+		} else {
+			fmt.Fprintln(stdout, "No enabled external adapters configured.")
 		}
-		fmt.Fprintln(stdout, "No enabled external adapters configured.")
 		return 0
 	}
 
@@ -199,30 +203,17 @@ func adapterProbeCommand(cfg config.Config, args []string, stdout, stderr io.Wri
 		if timeout <= 0 {
 			timeout = 5 * time.Second
 		}
-		client := adapter.NewClient(adapter.Spec{
-			Name:    a.Name,
-			Exec:    a.Exec,
-			Env:     a.Env,
-			Timeout: timeout,
-		})
+		client := adapter.NewClient(adapter.Spec{Name: a.Name, Exec: a.Exec, Env: a.Env, Timeout: timeout})
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		desc, err := client.Describe(ctx)
-		if err != nil {
-			rep.Error = err.Error()
-			failed = true
+		if desc, err := client.Describe(ctx); err != nil {
+			rep.Error, failed = err.Error(), true
 		} else {
-			rep.ProtocolVersion = desc.ProtocolVersion
-			rep.Version = desc.Version
-			rep.Capabilities = desc.Capabilities
+			rep.ProtocolVersion, rep.Version, rep.Capabilities = desc.ProtocolVersion, desc.Version, desc.Capabilities
 			var probe adapter.ProbeResponse
 			if err := client.Call(ctx, adapter.MethodProbe, nil, &probe); err != nil {
-				rep.Error = err.Error()
-				failed = true
+				rep.Error, failed = err.Error(), true
 			} else {
-				rep.Available = probe.Available
-				rep.Product = probe.Product
-				rep.Reason = probe.Reason
-				rep.OK = probe.Available
+				rep.Available, rep.Product, rep.Reason, rep.OK = probe.Available, probe.Product, probe.Reason, probe.Available
 				if !probe.Available {
 					failed = true
 				}
@@ -234,16 +225,15 @@ func adapterProbeCommand(cfg config.Config, args []string, stdout, stderr io.Wri
 	}
 
 	if asJSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(reports)
+		_ = encodeJSON(stdout, reports)
 	} else {
 		for _, r := range reports {
-			if r.OK {
+			switch {
+			case r.OK:
 				fmt.Fprintf(stdout, "OK   %-14s kind=%-8s proto=v%d ver=%s product=%s\n", r.Name, r.Kind, r.ProtocolVersion, r.Version, r.Product)
-			} else if r.Error != "" {
+			case r.Error != "":
 				fmt.Fprintf(stdout, "FAIL %-14s kind=%-8s error=%s\n", r.Name, r.Kind, r.Error)
-			} else {
+			default:
 				fmt.Fprintf(stdout, "UNAV %-14s kind=%-8s reason=%s\n", r.Name, r.Kind, r.Reason)
 			}
 		}
@@ -255,6 +245,16 @@ func adapterProbeCommand(cfg config.Config, args []string, stdout, stderr io.Wri
 }
 
 func adapterCheckCommand(args []string, stdout, stderr io.Writer) int {
+	// A literal -- always selects the external JSON-RPC conformance path.
+	if len(args) == 1 || len(args) == 2 && slices.Contains(args, "--json") {
+		name := args[0]
+		if len(args) == 2 && name == "--json" {
+			name = args[1]
+		}
+		if name != "none" && slices.Contains(mux.BuiltinNames(), name) {
+			return checkBuiltinMux(name, true, len(args) == 2, stdout)
+		}
+	}
 	asJSON := false
 	timeout := 5 * time.Second
 	var execArgv []string
@@ -262,6 +262,15 @@ func adapterCheckCommand(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		if len(execArgv) > 0 {
 			execArgv = append(execArgv, arg)
+			continue
+		}
+		if raw, ok := takeFlagValue(args, &i, "--timeout"); ok {
+			d, valid := parsePositiveDuration(raw)
+			if !valid {
+				fmt.Fprintf(stderr, "ax adapter check: invalid --timeout %q\n", raw)
+				return 2
+			}
+			timeout = d
 			continue
 		}
 		switch {
@@ -273,22 +282,6 @@ func adapterCheckCommand(args []string, stdout, stderr io.Writer) int {
 		case arg == "-h" || arg == "--help":
 			adapterUsage(stdout)
 			return 0
-		case arg == "--timeout" && i+1 < len(args):
-			d, err := time.ParseDuration(args[i+1])
-			if err != nil || d <= 0 {
-				fmt.Fprintf(stderr, "ax adapter check: invalid --timeout %q\n", args[i+1])
-				return 2
-			}
-			timeout = d
-			i++
-		case strings.HasPrefix(arg, "--timeout="):
-			raw := strings.TrimPrefix(arg, "--timeout=")
-			d, err := time.ParseDuration(raw)
-			if err != nil || d <= 0 {
-				fmt.Fprintf(stderr, "ax adapter check: invalid --timeout %q\n", raw)
-				return 2
-			}
-			timeout = d
 		case strings.HasPrefix(arg, "-"):
 			fmt.Fprintf(stderr, "ax adapter check: unknown flag %q\n", arg)
 			return 2
@@ -304,11 +297,7 @@ func adapterCheckCommand(args []string, stdout, stderr io.Writer) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout*3)
 	defer cancel()
-	res, err := adapter.Check(ctx, adapter.Spec{
-		Name:    execArgv[0],
-		Exec:    execArgv,
-		Timeout: timeout,
-	})
+	res, err := adapter.Check(ctx, adapter.Spec{Name: execArgv[0], Exec: execArgv, Timeout: timeout})
 	if asJSON {
 		out := struct {
 			OK     bool                `json:"ok"`
@@ -318,9 +307,7 @@ func adapterCheckCommand(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			out.Error = err.Error()
 		}
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
+		_ = encodeJSON(stdout, out)
 		if err != nil {
 			return 1
 		}

@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -412,6 +413,238 @@ func TestPickerHeldPlainJKRepeatsAcrossSessionsLocationsAndFilter(t *testing.T) 
 	feed(tspHold("j", true))
 	if p.cursor != before || p.holdKey != 0 || p.holdTimerCh() != nil {
 		t.Fatalf("non-TSP picker accepted hold: cursor=%d (was %d) holdKey=%q", p.cursor, before, p.holdKey)
+	}
+}
+
+func decodeEditorString(t *testing.T, s string, editorOn bool) []ev {
+	t.Helper()
+	bytes := make(chan byte, len(s))
+	for i := 0; i < len(s); i++ {
+		bytes <- s[i]
+	}
+	close(bytes)
+	out := make(chan ev, len(s)+8)
+	stop := make(chan struct{})
+	var pasteOn atomic.Bool
+	pasteOn.Store(editorOn)
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	decodeInputWithPaste(func(timeout time.Duration) (byte, error) {
+		var expired <-chan time.Time
+		if timeout > 0 {
+			timer.Reset(timeout)
+			expired = timer.C
+		}
+		select {
+		case b, ok := <-bytes:
+			timer.Stop()
+			if ok {
+				return b, nil
+			}
+		case <-expired:
+			return 0, os.ErrDeadlineExceeded
+		case <-stop:
+		}
+		return 0, io.EOF
+	}, out, stop, &pasteOn)
+	close(out)
+	var evs []ev
+	for e := range out {
+		evs = append(evs, e)
+	}
+	return evs
+}
+
+func TestDecodeAXQLEditorShiftEnterKittyModifyOtherKeysAndNoRepeatRelease(t *testing.T) {
+	ctrlPunctuation := []ev{{t: evCtrl, r: '@'}, {t: evCtrl, r: '\\'}, {t: evCtrl, r: ']'}, {t: evCtrl, r: '^'}, {t: evCtrl, r: '_'}}
+	cases := []struct {
+		name     string
+		editorOn bool
+		in       string
+		want     []ev
+	}{
+		{
+			name:     "legacy control punctuation",
+			editorOn: true,
+			in:       "\x00\x1c\x1d\x1e\x1f",
+			want:     ctrlPunctuation,
+		},
+		{
+			name:     "CSI-u control punctuation including lock bits repeat and release",
+			editorOn: true,
+			in:       "\x1b[64;5u\x1b[92;5u\x1b[93;69u\x1b[94;5:2u\x1b[94;5:3u\x1b[95;133u",
+			want:     ctrlPunctuation,
+		},
+		{
+			name:     "modifyOtherKeys control punctuation and shifted symbols",
+			editorOn: true,
+			in:       "\x1b[27;5;32~\x1b[27;5;92~\x1b[27;5;93~\x1b[27;6;94~\x1b[27;6;95~",
+			want:     ctrlPunctuation,
+		},
+		{
+			name:     "shifted Ctrl keys prefer explicit layout over ASCII fallback",
+			editorOn: true,
+			in:       "\x1b[50;6u\x1b[54;6u\x1b[45;6u\x1b[54:95;6u\x1b[45:94;6u\x1b[54:38;6u",
+			want:     []ev{{t: evCtrl, r: '@'}, {t: evCtrl, r: '^'}, {t: evCtrl, r: '_'}, {t: evCtrl, r: '_'}, {t: evCtrl, r: '^'}},
+		},
+		{
+			name:     "Esc before a control prefix and adjacent keys remain separate",
+			editorOn: true,
+			in:       "\x1b\x1c\x0e\x1b[91;5u\t\r\x03\x1b[A\xf0\x1eq",
+			want:     []ev{{t: evEsc}, {t: evCtrl, r: '\\'}, {t: evCtrl, r: 'n'}, {t: evCtrl, r: '['}, {t: evTab}, {t: evEnter}, {t: evCtrlC}, {t: evUp}, {t: evCtrl, r: '^'}, {t: evRune, r: 'q'}},
+		},
+		{
+			name:     "ordinary punctuation stays text and alt control does not alias Ctrl",
+			editorOn: true,
+			in:       "@[\\]^_\x1b[54:94;2u\x1b[27;1;95~\x1b[94;7u\x1b[27;7;95~",
+			want:     []ev{{t: evRune, r: '@'}, {t: evRune, r: '['}, {t: evRune, r: '\\'}, {t: evRune, r: ']'}, {t: evRune, r: '^'}, {t: evRune, r: '_'}, {t: evRune, r: '^'}, {t: evRune, r: '_'}},
+		},
+		{
+			name:     "outside editor ignore control punctuation only",
+			editorOn: false,
+			in:       "\x00\x1c\x1d\x1e\x1f\x1b[94;5u\x1b[27;5;95~\x0e^",
+			want:     []ev{{t: evCtrl, r: 'n'}, {t: evRune, r: '^'}},
+		},
+		{
+			name:     "ordinary CR and LF never misclassified as shift-enter",
+			editorOn: true,
+			in:       "\r\n",
+			want:     []ev{{t: evEnter}, {t: evCtrl, r: 'j'}},
+		},
+		{
+			name:     "csi-u plain enter press and repeat emit evEnter, release ignored",
+			editorOn: true,
+			in:       "\x1b[13u\x1b[13;1u\x1b[13;1:1u\x1b[13;1:2u\x1b[13;1:3u\x1b[13;129u",
+			want:     []ev{{t: evEnter}, {t: evEnter}, {t: evEnter}, {t: evEnter}, {t: evEnter}},
+		},
+		{
+			name:     "csi-u shift-enter press (incl lock bits and kp_enter) emits evShiftEnter, repeat and release ignored",
+			editorOn: true,
+			in:       "\x1b[13;2u\x1b[13;2:1u\x1b[13;2:2u\x1b[13;2:3u\x1b[13;130u\x1b[57414;2u\x1b[57414;2:2u\x1b[57414;2:3u",
+			want:     []ev{{t: evShiftEnter}, {t: evShiftEnter}, {t: evShiftEnter}, {t: evShiftEnter}},
+		},
+		{
+			name:     "modifyOtherKeys shift-enter and ctrl-enter press only",
+			editorOn: true,
+			in:       "\x1b[27;2;13~\x1b[27;2:1;13~\x1b[27;2:2;13~\x1b[27;2:3;13~\x1b[27;5;13~\x1b[27;5:2;13~\x1b[27;5:3;13~",
+			want:     []ev{{t: evShiftEnter}, {t: evShiftEnter}, {t: evCtrl, r: 'r'}},
+		},
+		{
+			name:     "kitty flag-1 esc, ctrl-r (no repeat), ctrl-c (no repeat), ctrl-j, tab, backspace",
+			editorOn: true,
+			in:       "\x1b[27u\x1b[27;1:3u\x1b[114;5u\x1b[114;5:2u\x1b[114;5:3u\x1b[99;5u\x1b[99;5:2u\x1b[106;5u\x1b[9u\x1b[127u",
+			want: []ev{
+				{t: evEsc},
+				{t: evCtrl, r: 'r'},
+				{t: evCtrlC},
+				{t: evCtrl, r: 'j'},
+				{t: evTab},
+				{t: evBack},
+			},
+		},
+		{
+			name:     "ctrl-x raw, kitty and modifyOtherKeys press only; ctrl-e unchanged",
+			editorOn: true,
+			in:       "\x18\x1b[120;5u\x1b[120;5:2u\x1b[120;5:3u\x1b[27;5;120~\x05",
+			want:     []ev{{t: evCtrl, r: 'x'}, {t: evCtrl, r: 'x'}, {t: evCtrl, r: 'x'}, {t: evCtrl, r: 'e'}},
+		},
+		{
+			name:     "other enter modifier combos (alt-enter, shift-ctrl-enter) ignored safely",
+			editorOn: true,
+			in:       "\x1b[13;3u\x1b[13;6u\x1b[27;3;13~\x1b[27;6;13~",
+			want:     nil,
+		},
+		{
+			name:     "outside AXQL editor, shift-enter CSI-u and modifyOtherKeys are ignored",
+			editorOn: false,
+			in:       "\x1b[13;2u\x1b[27;2;13~j",
+			want:     []ev{{t: evRune, r: 'j'}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decodeEditorString(t, tc.in, tc.editorOn)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("event %d: got %v, want %v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestDecodeAXQLEditor4ByteUnicodeAndPasteInteractions(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want []ev
+	}{
+		{
+			name: "4-byte UTF-8 raw runes inside bracketed paste",
+			in:   "\x1b[200~'𠮷𐍈'\x1b[201~",
+			want: []ev{
+				{t: evPasteStart},
+				{t: evRune, r: '\''},
+				{t: evRune, r: '𠮷'},
+				{t: evRune, r: '𐍈'},
+				{t: evRune, r: '\''},
+				{t: evPasteEnd},
+			},
+		},
+		{
+			name: "4-byte Unicode via Kitty CSI-u including 7-digit codepoint and shifted alternate key",
+			in:   "\x1b[134071u\x1b[66376u\x1b[1048576u\x1b[59:58;2u\x1b[97:65;2u",
+			want: []ev{
+				{t: evRune, r: '𠮷'},
+				{t: evRune, r: '𐍈'},
+				{t: evRune, r: rune(0x100000)},
+				{t: evRune, r: ':'},
+				{t: evRune, r: 'A'},
+			},
+		},
+		{
+			name: "Kitty PUA functional keys, surrogates, and C1 controls remain rejected",
+			in:   "\x1b[57344u\x1b[57441u\x1b[55296u\x1b[155u\x1b[134071;1:3u",
+			want: nil,
+		},
+		{
+			name: "truncated 4-byte UTF-8 before paste end does not swallow paste-end escape",
+			in:   "\x1b[200~ok\xf0\xa0\x1b[201~x",
+			want: []ev{
+				{t: evPasteStart},
+				{t: evRune, r: 'o'},
+				{t: evRune, r: 'k'},
+				{t: evPasteEnd},
+				{t: evRune, r: 'x'},
+			},
+		},
+		{
+			name: "Esc immediately followed by 4-byte UTF-8 preserves both Esc and rune",
+			in:   "\x1b𠮷",
+			want: []ev{
+				{t: evEsc},
+				{t: evRune, r: '𠮷'},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decodeEditorString(t, tc.in, true)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("event %d: got %v, want %v", i, got[i], tc.want[i])
+				}
+			}
+		})
 	}
 }
 

@@ -234,6 +234,7 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 			return config.Config{NodeID: "peer-node-1", Harnesses: []config.Harness{
 				{Name: "claude", Format: "claude"},
 				{Name: "agy", Format: "antigravity", DB: config.StringList{filepath.Join(workDir, "agy", "conversation_summaries.db")}},
+				{Name: "codex", Format: "codex", Glob: config.StringList{filepath.Join(workDir, "codex", "sessions", "*", "*", "*", "rollout-*.jsonl")}},
 			}}, nil
 		},
 		Mux:       mux.New("none"),
@@ -364,6 +365,16 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 	}
 	if !foundRelayConn {
 		t.Fatalf("connections = %+v, want online relay laptop-a", hostsPayload.Connections)
+	}
+
+	page, err := serverSvc.ReadHistoryPage(ctx, "laptop-a/sess-relay-1", "0", 1)
+	if err != nil || !page.More || len(page.Turns) != 1 || page.Turns[0].Text != "hello from laptop-a" {
+		t.Fatalf("first forward relay page: %+v, %v", page, err)
+	}
+	page, err = serverSvc.ReadHistoryPage(ctx, "laptop-a/sess-relay-1", page.Cursor, 10)
+	if err != nil || page.More || page.Reset || len(page.Turns) != 2 || page.Turns[1].Text != "relay reply confirmed" ||
+		len(page.Turns[0].Trace) != 1 || page.Turns[0].Trace[0].Output != "" {
+		t.Fatalf("second forward relay page: %+v, %v", page, err)
 	}
 
 	// Measure the connector uplink, not just the already-filtered HTTP body.
@@ -540,6 +551,31 @@ func TestPeerRelayEndToEndRPCMediaAndLifecycle(t *testing.T) {
 	if err != nil || attempt.ID == "" || attempt.ID == fork.ID || attempt.LaunchError == "" || attempt.Launched ||
 		attempt.Key != "laptop-a/"+attempt.ID || attempt.Messages != fork.Messages || attempt.Name != "offline fork" || attempt.Model != "fixture" {
 		t.Fatalf("same-host saved fork with failed launch: %+v, %v", attempt, err)
+	}
+
+	// Explicit directory uses fork_local; inheriting it requires export and
+	// chunked re-import. Both must reject before writing or attempting resume.
+	lossy := strings.Replace(transcriptBody, `"tool_use_id":"a"`, `"tool_use_id":"a","is_error":true`, 1)
+	if err := os.WriteFile(transcriptPath, []byte(lossy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{workDir, ""} {
+		opts := service.ForkOptions{ID: "laptop-a/sess-relay-1", Harness: "codex", Dir: dir, AllowLoss: new(false)}
+		if res, err := serverSvc.Fork(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "unsupported content") || res.ID != "" {
+			t.Fatalf("strict fork dir=%q: %+v, %v", dir, res, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "codex", "sessions")); !os.IsNotExist(err) {
+		t.Fatalf("strict fork touched Codex store: %v", err)
+	}
+	for _, dir := range []string{workDir, ""} {
+		opts := service.ForkOptions{ID: "laptop-a/sess-relay-1", Harness: "codex", Dir: dir, AllowLoss: new(true), Launch: new(false)}
+		if res, err := serverSvc.Fork(t.Context(), opts); err != nil || len(res.Losses) == 0 || res.ID == "" || res.Launched {
+			t.Fatalf("opted-in fork dir=%q: %+v, %v", dir, res, err)
+		}
+	}
+	if got, err := os.ReadFile(transcriptPath); err != nil || string(got) != lossy {
+		t.Fatalf("source changed after fork: %v", err)
 	}
 
 	metricsRec := httptest.NewRecorder()
@@ -827,7 +863,7 @@ func TestPeerLinkPTYStreamMultiplexing(t *testing.T) {
 	defer cancel()
 	go func() { _ = client.Run(ctx) }()
 
-	st, err := client.OpenPTY(peerlink.PTYOpenReq{
+	st, err := client.OpenPTY(t.Context(), peerlink.PTYOpenReq{
 		SessionID: "demo-1",
 		Cols:      100,
 		Rows:      30,

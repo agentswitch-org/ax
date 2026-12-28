@@ -104,15 +104,22 @@ func (t ternMux) output(ctx context.Context, verb string, args ...string) ([]byt
 
 type ternBlock struct {
 	ID                        uint64
-	Title, Cwd                string
+	Title, Cwd, Command       string
 	Focused, Live, Hibernated bool
 	Exited                    *int
+	PIP                       *ternPIP
+}
+type ternPIP struct {
+	Owner   uint64
+	Stashed *json.RawMessage
 }
 type ternTab struct {
 	ID     uint64
 	Name   string
 	Number int
+	Shown  bool
 	Blocks []ternBlock
+	origin string
 }
 type ternSession struct {
 	ID    uint64
@@ -124,6 +131,8 @@ type ternSnapshot struct {
 	Sessions []ternSession
 	Detached []json.RawMessage
 	instance string
+	ids      map[uint64]bool
+	origin   string
 }
 
 func ternID(id uint64) string { return strconv.FormatUint(id, 10) }
@@ -162,6 +171,7 @@ func (t ternMux) snapshotContext(ctx context.Context) (*ternSnapshot, error) {
 		return nil, errors.New("invalid Tern session inventory")
 	}
 	ids := map[uint64]bool{0: true}
+	s.ids = ids
 	for _, p := range s.Sessions {
 		if ids[p.ID] || p.Tabs == nil {
 			return nil, errors.New("invalid Tern session ID or missing tabs")
@@ -181,14 +191,107 @@ func (t ternMux) snapshotContext(ctx context.Context) (*ternSnapshot, error) {
 		}
 	}
 	if t.exe == "" {
-		if _, _, err := s.find(s.instance + "-" + os.Getenv("TERN_PANE")); err != nil {
-			return nil, errors.New("the calling Tern block is no longer in this window; reopen AX from its current window")
+		caller := os.Getenv("TERN_PANE")
+		if os.Getenv("AX_TERN_COPY") != "" {
+			s.origin, err = s.copyOrigin(caller)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			_, block, err := s.find(s.instance + "-" + caller)
+			if err != nil {
+				return nil, errors.New("the calling Tern block is no longer in this window; reopen AgentSwitch from its current window")
+			}
+			s.origin = s.launcherOrigin(block, os.Getenv("AX_ORIGIN_TERN_PANE"))
 		}
 	}
 	if now, err := t.instance(); err != nil || now != inst {
 		return nil, errors.New("Tern daemon changed during inventory")
 	}
 	return s, nil
+}
+
+// Copy runs in the window process, not a floating picker. The handle is
+// opaque unless it names a known daemon object, in which case it must agree
+// with the one focused live block of the shown session and tab.
+func (s *ternSnapshot) copyOrigin(handle string) (string, error) {
+	_, b := s.shownBlock()
+	id, err := strconv.ParseUint(handle, 10, 64)
+	if err != nil || id == 0 || !b.running() || b.PIP != nil || s.ids[id] && b.ID != id {
+		return "", errors.New("cannot verify the focused Tern block")
+	}
+	return ternID(b.ID), nil
+}
+
+// TernCopySource rechecks the daemon, focus and foreground after indexing.
+// Never accept another mux's origin or a stale shell as permission to use
+// the last opened Session.
+func TernCopySource(inv *Inventory) (Pane, error) {
+	changed := errors.New("focused Tern block changed or unavailable")
+	if _, ok := os.LookupEnv("TERN_WINDOW_KEY"); !ok || inv == nil || !ternCaller() || !inv.Origin.IsTarget() {
+		return Pane{}, changed
+	}
+	t := currentTern()
+	s, err := t.snapshot()
+	if err != nil {
+		return Pane{}, err
+	}
+	src, b := s.shownBlock()
+	owner, loc, wrapped := unwrapCompositeLocation(inv.Origin)
+	id := s.paneID(b.ID)
+	if wrapped {
+		if owner != "tern" {
+			return Pane{}, changed
+		}
+		id = wrapComposite(owner, id)
+	}
+	if loc.Instance != s.instance || loc.SessionID != ternID(src.Session) || loc.WindowID != ternID(src.Tab) || inv.OriginPane != id || s.origin != ternID(b.ID) {
+		return Pane{}, changed
+	}
+	for _, p := range inv.Panes {
+		if p.ID == id && !p.Dead && p.Location.Key() == inv.Origin.Key() && p.PID > 1 && t.foregroundGroup(context.Background(), s.origin) == p.PID {
+			return p, nil
+		}
+	}
+	return Pane{}, changed
+}
+
+// Tern's window Lua can expose an opaque handle instead of the daemon's
+// uint64 ID. Do not unpack it or look it up as a Target. Only the launch
+// command of this exact floating block can identify it as a plugin hint.
+// The daemon supplies the actual owner and both must be live in one tab.
+func (s *ternSnapshot) launcherOrigin(block ternBlock, hint string) string {
+	caller := ternID(block.ID)
+	if hint == "" || hint == caller {
+		return caller
+	}
+	if block.PIP == nil || block.PIP.Stashed != nil || block.PIP.Owner == block.ID {
+		return hint
+	}
+	owner := ternID(block.PIP.Owner)
+	if hint == owner {
+		return owner
+	}
+	id, err := strconv.ParseUint(hint, 10, 64)
+	if err != nil || id == 0 || s.ids[id] || !strings.HasPrefix(block.Command, "exec env AX_ORIGIN_TERN_PANE="+hint+" ") {
+		return hint
+	}
+	for _, parent := range s.Sessions {
+		for i := range parent.Tabs {
+			tab := &parent.Tabs[i]
+			if !slices.ContainsFunc(tab.Blocks, func(b ternBlock) bool { return b.ID == block.ID }) {
+				continue
+			}
+			for _, b := range tab.Blocks {
+				if b.ID == block.PIP.Owner && b.PIP == nil && b.running() {
+					tab.origin = owner
+					return owner
+				}
+			}
+			return hint
+		}
+	}
+	return hint
 }
 
 func (s *ternSnapshot) find(id string) (Location, ternBlock, error) {
@@ -238,7 +341,7 @@ func (s *ternSnapshot) named(name string) (Location, error) {
 
 func (tab ternTab) anchor() (string, error) {
 	caller := os.Getenv("TERN_PANE")
-	origin := os.Getenv("AX_ORIGIN_TERN_PANE")
+	origin := cmp.Or(tab.origin, os.Getenv("AX_ORIGIN_TERN_PANE"))
 	skipCaller := caller != "" && origin != "" && origin != caller
 	var fallback string
 	for _, b := range tab.Blocks {
@@ -306,22 +409,23 @@ func (t ternMux) foreground(ctx context.Context, id string, p *Pane, cfg config.
 	if pid == 0 {
 		return
 	}
+	p.PID = pid
 	argv := processArgvFn(pid)
 	if len(argv) == 0 {
 		return
 	}
-	p.PID = pid
 	p.Cmd = strings.TrimPrefix(filepath.Base(argv[0]), "-")
 	if p.Shell() {
 		return
 	}
 	p.Start = quoteShellArgv(argv)
-	if interpreter(p.Cmd) && len(argv) > 1 {
-		if script, ok := interpreterScriptArg(p.Cmd, argv[1:]); ok {
-			if h := matchInterpreterScriptHarness(script, names, cfg.Harnesses); h != "" {
-				p.Cmd = h
-			}
-		}
+	candidate := paneCandidateHarness(*p, argv, names, cfg.Harnesses)
+	if candidate != "" && isNonInteractiveHarnessArgv(candidate, argv, cfg.Harnesses, true) {
+		p.fgRejected = true
+		return
+	}
+	if interpreter(p.Cmd) && candidate != "" {
+		p.Cmd = candidate
 	}
 	if normalizeExecBase(p.Cmd) == "omp" {
 		if names["omp"] {
@@ -334,7 +438,9 @@ func (t ternMux) foreground(ctx context.Context, id string, p *Pane, cfg config.
 	}
 }
 
-func (t ternMux) Inventory() (Inventory, error) {
+func (t ternMux) Inventory() (Inventory, error) { return managedInventory(t) }
+
+func (t ternMux) nativeInventory() (Inventory, error) {
 	return t.inventory(context.Background(), nil)
 }
 
@@ -352,7 +458,7 @@ func (t ternMux) inventory(ctx context.Context, blocksOnly map[uint64]bool) (Inv
 	var caller, origin string
 	if t.exe == "" {
 		caller = os.Getenv("TERN_PANE")
-		origin = cmp.Or(os.Getenv("AX_ORIGIN_TERN_PANE"), caller)
+		origin = s.origin
 	}
 	var panes []Pane
 	var blocks []string
@@ -408,7 +514,7 @@ func (t ternMux) inventory(ctx context.Context, blocksOnly map[uint64]bool) (Inv
 	if err := ctx.Err(); err != nil {
 		return inv, err
 	}
-	inv.Finalize(panes, names, cfg.Harnesses)
+	inv.FinalizeForConfig(panes, cfg)
 	inv.Complete = blocksOnly == nil && s.Detached != nil && len(s.Detached) == 0
 	return inv, nil
 }
@@ -538,20 +644,10 @@ func (t ternMux) checkedBlock(target, expected string, verify PaneVerifier) (str
 	}
 	p, ok := SessionPane(inv.Panes, target)
 	if !ok || p.PID <= 0 || p.Cmd == "" || p.Dead || !p.Location.IsTarget() {
-		return "", Pane{}, errors.New("no live Tern harness at the selected Target")
+		return "", Pane{}, errors.New("no live Tern harness at the selected Location")
 	}
-	expected = effectiveExpectedSessionID(p, target, expected)
-	if expected == "" && verify == nil {
-		expected = p.SessionID
-		if expected == "" {
-			return "", Pane{}, errors.New("no identified Session in Tern block")
-		}
-	}
-	if err := verifyPaneOwner(p, expected, loadHarnessNamesForSend(), verify); err != nil {
+	if err := verifyBlockOwner("Tern", p, target, expected, false, verify); err != nil {
 		return "", Pane{}, err
-	}
-	if IsOMPPane(p) && !VerifiedOMP(p, cmp.Or(expected, p.SessionID)) {
-		return "", Pane{}, errors.New("omp has not confirmed the Tern Session")
 	}
 	inst, err := t.instance()
 	block, found := strings.CutPrefix(p.ID, inst+"-")
@@ -629,7 +725,7 @@ func ternName(name string) error {
 
 func (t ternMux) changeLocation(loc Location, verb, value string, _ Location) error {
 	if verb != "rename" && verb != "close" {
-		return fmt.Errorf("Tern does not support Location action %q from AX", verb)
+		return fmt.Errorf("Tern does not support Location action %q from AgentSwitch", verb)
 	}
 	if verb == "rename" {
 		if err := ternName(value); err != nil {
@@ -712,7 +808,7 @@ func (t ternMux) Open(dir, title, command, agent, target string, focus bool) err
 			}
 		}
 		if dst.SessionID == "" {
-			return errors.New("no Tern session shown; choose a Target")
+			return errors.New("no Tern session shown; choose a Location")
 		}
 	} else {
 		dst, err = s.named(prefixName(target))
@@ -737,7 +833,7 @@ func (t ternMux) openAt(dst Location, dir, title, command, agent string, focus b
 // Only restore to a live, exact tab. A recycled label is not a destination.
 func (t ternMux) RestoreWindow(loc Location, a AgentPlacement, focus bool) error {
 	if !loc.IsTarget() || a.Command == "" || a.Pane != "" {
-		return errors.New("select a live Tern Target to resume this Session")
+		return errors.New("select a live Tern Location to resume this Session")
 	}
 	_, id, err := t.PlaceAgentPane(loc, a)
 	if err == nil && focus {
@@ -812,9 +908,16 @@ func (t ternMux) launch(s *ternSnapshot, dst Location, a AgentPlacement) (Locati
 		}
 		args = []string{"session", dst.Session}
 	} else {
-		_, tab, err := s.lookup(dst)
+		parent, tab, err := s.lookup(dst)
 		if err != nil {
 			return Location{}, "", err
+		}
+		if a.CreateOnly {
+			if parent.Name != dst.Session || slices.ContainsFunc(parent.Tabs, func(tab ternTab) bool {
+				return s.location(parent, tab).Window == a.Title
+			}) {
+				return Location{}, "", errClosedChanged
+			}
 		}
 		if dst.IsTarget() {
 			anchor, err := tab.anchor()
@@ -843,7 +946,7 @@ func (t ternMux) launch(s *ternSnapshot, dst Location, a AgentPlacement) (Locati
 		return Location{}, "", err
 	}
 	if r.Block == 0 || r.Session == 0 || r.Tab == 0 || (dst.SessionID != "" && ternID(r.Session) != dst.SessionID) || (dst.IsTarget() && ternID(r.Tab) != dst.WindowID) {
-		return Location{}, "", errors.New("Tern did not confirm the requested Target; inspect before retrying")
+		return Location{}, "", errors.New("Tern did not confirm the requested Location; inspect before retrying")
 	}
 	if !dst.IsTarget() && a.Title != "" {
 		if err = t.blockAction("rename", ternID(r.Block), a.Title); err != nil {
@@ -860,7 +963,7 @@ func (t ternMux) launch(s *ternSnapshot, dst Location, a AgentPlacement) (Locati
 		return Location{}, "", err
 	}
 	if placed.SessionID != ternID(r.Session) || placed.WindowID != ternID(r.Tab) || (dst.SessionID == "" && placed.Session != dst.Session) || (!dst.IsTarget() && a.Title != "" && placed.Window != a.Title) {
-		return Location{}, "", errors.New("Tern Target changed during launch; inspect before retrying")
+		return Location{}, "", errors.New("Tern Location changed during launch; inspect before retrying")
 	}
 	return placed, id, nil
 }

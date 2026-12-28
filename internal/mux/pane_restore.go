@@ -86,7 +86,7 @@ func (tmux) ReadScrollback(target string, lines int) (string, error) {
 		target = raw
 	}
 	if strings.TrimSpace(target) == "" {
-		return "", errors.New("missing tmux pane target")
+		return "", errors.New("missing tmux pane Location")
 	}
 	if lines <= 0 {
 		lines = 250
@@ -239,7 +239,7 @@ func spillRestoreScript(agent, dir, cmd string) (string, func(), error) {
 
 func buildAtomicRestoreCond(dst Location, expectedPID int) (string, error) {
 	if !isValidTmuxID(dst.SessionID, '$') || !isValidTmuxID(dst.WindowID, '@') {
-		return "", errors.New("invalid tmux Target IDs for in-place pane restore")
+		return "", errors.New("invalid tmux Location IDs for in-place pane restore")
 	}
 	cond := fmt.Sprintf("#{&&:#{==:#{session_id},%s},#{&&:#{==:#{window_id},%s},#{==:#{pane_dead},1}}}", dst.SessionID, dst.WindowID)
 	rawInst := dst.Instance
@@ -260,14 +260,14 @@ func buildAtomicRestoreCond(dst Location, expectedPID int) (string, error) {
 
 func buildAtomicSplitCond(dst Location) (string, error) {
 	if !isValidTmuxID(dst.SessionID, '$') || !isValidTmuxID(dst.WindowID, '@') {
-		return "", errors.New("invalid tmux Target IDs for live Target split")
+		return "", errors.New("invalid tmux Location IDs for live Location split")
 	}
 	rawInst := dst.Instance
 	if _, raw, ok := unwrapComposite(rawInst); ok {
 		rawInst = raw
 	}
 	if !isValidTmuxInstance(rawInst) {
-		return "", errors.New("missing or invalid tmux Instance ID for live Target split")
+		return "", errors.New("missing or invalid tmux Instance ID for live Location split")
 	}
 	return fmt.Sprintf("#{&&:#{==:#{pid}:#{start_time},%s},#{&&:#{==:#{session_id},%s},#{==:#{window_id},%s}}}", rawInst, dst.SessionID, dst.WindowID), nil
 }
@@ -278,6 +278,59 @@ func IsRestoreWrapperPane(p Pane, agent string) bool {
 
 func isRestoreWrapperPane(p Pane, agent string) bool {
 	return isRestoreWrapperPaneForEndpoint(p, agent, "")
+}
+
+func withEnsuredLock(path string, fn func() error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return axdir.WithLock(path, fn)
+}
+
+func resolveRemoteLaunchDir(cfg config.Config, agent, endpoint, dir, label string) (string, error) {
+	if dir != "" || endpoint != "" || !remoteEndpointUsesRelativePaths(cfg, agent) {
+		return dir, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil || wd == "" {
+		return "", fmt.Errorf("resolve working directory for %s %q: %w", label, agent, err)
+	}
+	return wd, nil
+}
+
+func checkUnverifiedRestoreSession(
+	inv Inventory,
+	agent, harness, wantEP string,
+	endpointChanged bool,
+	harnesses []config.Harness,
+	hosts []config.Host,
+	legacyWrapper func(Pane, string) bool,
+) error {
+	if agent == "" {
+		return nil
+	}
+	if endpointChanged {
+		for _, p := range inv.Panes {
+			if p.Tag == agent && p.Endpoint == wantEP && !p.Shell() {
+				return fmt.Errorf("could not verify live foreground transport for %q", agent)
+			}
+		}
+	} else {
+		if inv.unverifiedTags[agent] {
+			return fmt.Errorf("could not verify live foreground transport for %q", agent)
+		}
+		if strings.Contains(agent, "/") {
+			for _, p := range inv.Panes {
+				if p.Tag == agent && sessionEndpointIsLegacyRelativeHosts(hosts, agent, p.Endpoint) && legacyWrapper(p, agent) {
+					return fmt.Errorf("could not verify live foreground transport for %q", agent)
+				}
+			}
+		}
+	}
+	if inv.unverifiedPi && !strings.Contains(agent, "/") && (harness == "" || isPiHarnessName(harness, harnesses)) {
+		return fmt.Errorf("could not verify live Pi session for %q", agent)
+	}
+	return nil
 }
 
 func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
@@ -292,7 +345,7 @@ func isRestoreWrapperPaneForEndpoint(p Pane, agent, wantEndpoint string) bool {
 	}
 	if isSpillRestoreScriptStart(p.Start, agent) && !isInteractiveShell(p.Cmd) {
 		names := loadHarnessNamesForSend()
-		base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(p.Cmd))), ".exe")
+		base := normalizeExecBase(p.Cmd)
 		if p.Agent == "grok" || live.IsGrokBinary(base) || strings.HasPrefix(base, "grok-") || p.Agent == "agy" || base == "agy" {
 			return true
 		}
@@ -383,53 +436,30 @@ func (t tmux) sessionAlreadyLive(sock, agent, harness, wantEndpoint, dir string,
 	if _, ok := liveSessionPaneForEndpointHosts(inv, agent, wantEndpoint, endpointChanged, hosts); ok {
 		return true, nil
 	}
-	if endpointChanged {
-		for _, p := range inv.Panes {
-			if p.Tag == agent && p.Endpoint == wantEndpoint && !p.Shell() {
-				return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
-			}
-		}
-	} else {
-		if inv.unverifiedTags[agent] {
-			return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
-		}
-		if strings.Contains(agent, "/") {
-			for _, p := range inv.Panes {
-				if p.Tag == agent && sessionEndpointIsLegacyRelativeHosts(hosts, agent, p.Endpoint) && isRestoreWrapperPaneForEndpoint(p, agent, "") {
-					return false, fmt.Errorf("could not verify live foreground transport for %q", agent)
-				}
-			}
-		}
-	}
-	if inv.unverifiedPi && !strings.Contains(agent, "/") && (harness == "" || isPiHarnessName(harness, nil)) {
-		return false, fmt.Errorf("could not verify live Pi session for %q", agent)
-	}
-	return false, nil
+	return false, checkUnverifiedRestoreSession(inv, agent, harness, wantEndpoint, endpointChanged, nil, hosts, isRestoreWrapperPane)
 }
 
 func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPlacement) error {
 	if _, ok := backend.(*externalMux); ok {
-		return errors.New("multiplexer does not support splitting live Targets for restore")
+		return errors.New("Client does not support splitting live Locations for restore")
 	}
 	if sr, ok := backend.(SplitRestorer); ok {
 		return sr.RestoreSplit(dst, req)
 	}
 	placer, ok := backend.(AgentPlacer)
 	if !ok {
-		return errors.New("multiplexer does not support splitting live Targets for restore")
+		return errors.New("Client does not support splitting live Locations for restore")
 	}
 	lockKey := "default"
 	if req.Agent != "" {
 		lockKey = restoreAgentTag(req.Agent)
 	}
 	lockPath := filepath.Join(axdir.State("locks"), "restore-split-"+lockKey+".lock")
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return err
-	}
-	return axdir.WithLock(lockPath, func() error {
-		if checker, ok := backend.(interface {
+	return withEnsuredLock(lockPath, func() error {
+		checker, hasStrictChecker := backend.(interface {
 			hasLiveSessionForRestore(string, string, string, string) (bool, error)
-		}); ok {
+		})
+		if hasStrictChecker {
 			liveNow, err := checker.hasLiveSessionForRestore(req.Agent, req.Harness, req.Endpoint, req.Dir)
 			if err != nil {
 				return err
@@ -443,9 +473,7 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 			if err != nil {
 				return err
 			}
-			if _, hasStrictChecker := backend.(interface {
-				hasLiveSessionForRestore(string, string, string, string) (bool, error)
-			}); !hasStrictChecker {
+			if !hasStrictChecker {
 				if _, ok := liveSessionPaneForEndpoint(inv, req.Agent, req.Endpoint); ok {
 					return ErrAlreadyLive
 				}
@@ -457,13 +485,66 @@ func RestoreSplitWithAgentPlacer(backend Multiplexer, dst Location, req AgentPla
 				}
 			}
 			if _, exists := inv.Windows[dst.Key()]; !exists {
-				return errors.New("confirmed target no longer exists")
+				return errors.New("confirmed Location no longer exists")
 			}
 		}
 		req.NoRelocate = true
 		_, err := placer.PlaceAgent(dst, req)
 		return err
 	})
+}
+
+func appendTmuxSafeDirFlag(b *strings.Builder, dir string) {
+	if dir != "" && !strings.ContainsAny(dir, "\x00\r\n") {
+		b.WriteString(" -c ")
+		b.WriteString(tmuxQuoteArg(tmuxLiteralName(dir)))
+	}
+}
+
+func (t tmux) restoreWithLock(a AgentPlacement, wdLabel string, execFn func(a AgentPlacement, scriptPath, endpoint string) error) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	a.Dir, err = resolveRemoteLaunchDir(cfg, a.Agent, a.Endpoint, a.Dir, wdLabel)
+	if err != nil {
+		return err
+	}
+	endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
+	a.Endpoint = endpoint
+	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
+	if err != nil {
+		return err
+	}
+	scriptPath, cleanup, err := spillRestoreScript(a.Agent, a.Dir, command)
+	if err != nil {
+		return err
+	}
+	alreadyLive := false
+	err = withEnsuredLock(resolvedTmuxRestoreLockPath(a.Socket), func() error {
+		invCfg, cfgErr := config.Load()
+		if cfgErr != nil {
+			return cfgErr
+		}
+		liveNow, err := t.sessionAlreadyLive(a.Socket, a.Agent, a.Harness, endpoint, a.Dir, invCfg)
+		if err != nil {
+			return err
+		}
+		if liveNow {
+			alreadyLive = true
+			return nil
+		}
+		return execFn(a, scriptPath, endpoint)
+	})
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if alreadyLive {
+		cleanup()
+		return ErrAlreadyLive
+	}
+	return nil
 }
 
 func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentPlacement) error {
@@ -475,77 +556,25 @@ func (t tmux) RestorePane(dst Location, paneID string, expectedPID int, a AgentP
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil || wd == "" {
-			return fmt.Errorf("resolve working directory for remote restore %q: %w", a.Agent, wdErr)
-		}
-		a.Dir = wd
-	}
-	endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
-	a.Endpoint = endpoint
-	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
-	if err != nil {
-		return err
-	}
-	scriptPath, cleanup, err := spillRestoreScript(a.Agent, a.Dir, command)
-	if err != nil {
-		return err
-	}
 	qualifiedPane := dst.SessionID + ":" + dst.WindowID + "." + rawPane
-	var respawn strings.Builder
-	respawn.WriteString("respawn-pane -t ")
-	respawn.WriteString(qualifiedPane)
-	if a.Dir != "" && !strings.ContainsAny(a.Dir, "\x00\r\n") {
-		respawn.WriteString(" -c ")
-		respawn.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Dir)))
-	}
-	respawn.WriteString(" /bin/sh ")
-	respawn.WriteString(tmuxQuoteArg(scriptPath))
-	appendPaneTagCommands(&respawn, qualifiedPane, a, endpoint)
-
-	sock := a.Socket
-	lockPath := resolvedTmuxRestoreLockPath(sock)
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		cleanup()
-		return err
-	}
-	alreadyLive := false
-	if err := axdir.WithLock(lockPath, func() error {
-		invCfg, cfgErr := config.Load()
-		if cfgErr != nil {
-			return cfgErr
-		}
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, invCfg)
-		if err != nil {
-			return err
-		}
-		if liveNow {
-			alreadyLive = true
-			return nil
-		}
-		out, err := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", qualifiedPane, cond, respawn.String(), "display-message -p AX_RESTORE_REJECTED")...)
+	return t.restoreWithLock(a, "remote restore", func(a AgentPlacement, scriptPath, endpoint string) error {
+		var respawn strings.Builder
+		respawn.WriteString("respawn-pane -t ")
+		respawn.WriteString(qualifiedPane)
+		appendTmuxSafeDirFlag(&respawn, a.Dir)
+		respawn.WriteString(" /bin/sh ")
+		respawn.WriteString(tmuxQuoteArg(scriptPath))
+		appendPaneTagCommands(&respawn, qualifiedPane, a, endpoint)
+		out, err := tmuxOutput(tmuxWithSocket(a.Socket, "if-shell", "-F", "-t", qualifiedPane, cond, respawn.String(), "display-message -p AX_RESTORE_REJECTED")...)
 		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(out) == "AX_RESTORE_REJECTED" {
-			return errors.New("target pane moved or is still active; refusing to overwrite")
+			return errors.New("destination pane moved or is still active; refusing to overwrite")
 		}
 		_, err = rememberPlacedPaneWithPlacement(dst, rawPane, a)
 		return err
-	}); err != nil {
-		cleanup()
-		return err
-	}
-	if alreadyLive {
-		cleanup()
-		return ErrAlreadyLive
-	}
-	return nil
+	})
 }
 
 func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
@@ -556,87 +585,35 @@ func (t tmux) RestoreSplit(dst Location, a AgentPlacement) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	if a.Dir == "" && a.Endpoint == "" && remoteEndpointUsesRelativePaths(cfg, a.Agent) {
-		wd, wdErr := os.Getwd()
-		if wdErr != nil || wd == "" {
-			return fmt.Errorf("resolve working directory for remote split restore %q: %w", a.Agent, wdErr)
-		}
-		a.Dir = wd
-	}
-	endpoint := cmp.Or(a.Endpoint, remoteEndpointTagForSessionInDir(cfg, a.Agent, a.Dir))
-	a.Endpoint = endpoint
-	command, err := tmuxWindowCommandWithEndpoint(a.Command, a.Agent, endpoint, cfg)
-	if err != nil {
-		return err
-	}
-	scriptPath, cleanup, err := spillRestoreScript(a.Agent, a.Dir, command)
-	if err != nil {
-		return err
-	}
 	target := dst.SessionID + ":" + dst.WindowID
-	var split strings.Builder
-	split.WriteString("split-window -d -t ")
-	split.WriteString(target)
-	if a.Dir != "" && !strings.ContainsAny(a.Dir, "\x00\r\n") {
-		split.WriteString(" -c ")
-		split.WriteString(tmuxQuoteArg(tmuxLiteralName(a.Dir)))
-	}
-	split.WriteString(" -P -F '#{pane_id}' /bin/sh ")
-	split.WriteString(tmuxQuoteArg(scriptPath))
-
-	sock := a.Socket
-	lockPath := resolvedTmuxRestoreLockPath(sock)
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		cleanup()
-		return err
-	}
-	alreadyLive := false
-	if err := axdir.WithLock(lockPath, func() error {
-		invCfg, cfgErr := config.Load()
-		if cfgErr != nil {
-			return cfgErr
-		}
-		liveNow, err := t.sessionAlreadyLive(sock, a.Agent, a.Harness, endpoint, a.Dir, invCfg)
-		if err != nil {
-			return err
-		}
-		if liveNow {
-			alreadyLive = true
-			return nil
-		}
-		out, err := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", target, cond, split.String(), "display-message -p AX_RESTORE_REJECTED")...)
+	return t.restoreWithLock(a, "remote split restore", func(a AgentPlacement, scriptPath, endpoint string) error {
+		var split strings.Builder
+		split.WriteString("split-window -d -t ")
+		split.WriteString(target)
+		appendTmuxSafeDirFlag(&split, a.Dir)
+		split.WriteString(" -P -F '#{pane_id}' /bin/sh ")
+		split.WriteString(tmuxQuoteArg(scriptPath))
+		out, err := tmuxOutput(tmuxWithSocket(a.Socket, "if-shell", "-F", "-t", target, cond, split.String(), "display-message -p AX_RESTORE_REJECTED")...)
 		if err != nil {
 			return err
 		}
 		pane := strings.TrimSpace(out)
 		if pane == "AX_RESTORE_REJECTED" || !isValidTmuxID(pane, '%') {
-			return errors.New("confirmed tmux target changed or no longer exists")
+			return errors.New("confirmed tmux Location changed or no longer exists")
 		}
 		qualifiedPane := target + "." + pane
 		var tagCmd strings.Builder
 		appendPaneTagCommands(&tagCmd, qualifiedPane, a, endpoint)
 		if cmds := strings.TrimPrefix(tagCmd.String(), " ; "); cmds != "" {
-			tagOut, tagErr := tmuxOutput(tmuxWithSocket(sock, "if-shell", "-F", "-t", qualifiedPane, cond, cmds, "display-message -p AX_RESTORE_REJECTED")...)
+			tagOut, tagErr := tmuxOutput(tmuxWithSocket(a.Socket, "if-shell", "-F", "-t", qualifiedPane, cond, cmds, "display-message -p AX_RESTORE_REJECTED")...)
 			if tagErr != nil {
 				return tagErr
 			}
 			if strings.TrimSpace(tagOut) == "AX_RESTORE_REJECTED" {
-				return errors.New("confirmed tmux target changed before tagging restored pane")
+				return errors.New("confirmed tmux Location changed before tagging restored pane")
 			}
 		}
 		_, err = rememberPlacedPaneWithPlacement(dst, pane, a)
 		return err
-	}); err != nil {
-		cleanup()
-		return err
-	}
-	if alreadyLive {
-		cleanup()
-		return ErrAlreadyLive
-	}
-	return nil
+	})
 }

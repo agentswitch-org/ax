@@ -18,11 +18,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agentswitch-org/ax/internal/adopt"
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/axql"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/build"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/convert"
-	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/mux"
 	"github.com/agentswitch-org/ax/internal/peerlink"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -81,22 +83,6 @@ func (h *relayHub) get(name string) *relayPeer {
 	return h.peers[name]
 }
 
-func (h *relayHub) snapshot() map[string]*relayPeer {
-	if h == nil {
-		return nil
-	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if len(h.peers) == 0 {
-		return nil
-	}
-	out := make(map[string]*relayPeer, len(h.peers))
-	for k, v := range h.peers {
-		out[k] = v
-	}
-	return out
-}
-
 func (h *relayHub) names() []string {
 	if h == nil {
 		return nil
@@ -119,9 +105,27 @@ func (s *Service) LocalNodeID() string {
 	return axdir.LoadOrCreateNodeID(cfg.NodeID)
 }
 
+func (s *Service) checkDynamicRelaySlotLocked(name string) error {
+	if s.relay == nil {
+		return nil
+	}
+	if s.relay.peers[name] != nil {
+		return fmt.Errorf("%w: peer alias %q is already active", ErrInvalidInput, name)
+	}
+	dynCount := 0
+	for _, existing := range s.relay.peers {
+		if existing != nil && !existing.pinned {
+			dynCount++
+		}
+	}
+	if dynCount >= maxDynamicRelayPeers {
+		return fmt.Errorf("%w: dynamic peer limit reached", ErrInvalidInput)
+	}
+	return nil
+}
+
 func (s *Service) PrepareRelayPeer(name, nodeID string, pinned bool) error {
-	name = strings.TrimSpace(name)
-	nodeID = strings.TrimSpace(nodeID)
+	name, nodeID = strings.TrimSpace(name), strings.TrimSpace(nodeID)
 	if !peerlink.ValidPeerName(name) || nodeID == "" {
 		return fmt.Errorf("%w: invalid relay peer identity", ErrInvalidInput)
 	}
@@ -149,20 +153,10 @@ func (s *Service) PrepareRelayPeer(name, nodeID string, pinned bool) error {
 		}
 		if s.relay != nil {
 			s.relay.mu.RLock()
-			dynCount := 0
-			existingPeer := s.relay.peers[name]
-			if existingPeer != nil {
-				s.relay.mu.RUnlock()
-				return fmt.Errorf("%w: peer alias %q is already active", ErrInvalidInput, name)
-			}
-			for _, existing := range s.relay.peers {
-				if existing != nil && !existing.pinned {
-					dynCount++
-				}
-			}
+			err = s.checkDynamicRelaySlotLocked(name)
 			s.relay.mu.RUnlock()
-			if existingPeer == nil && dynCount >= maxDynamicRelayPeers {
-				return fmt.Errorf("%w: dynamic peer limit reached", ErrInvalidInput)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -170,8 +164,7 @@ func (s *Service) PrepareRelayPeer(name, nodeID string, pinned bool) error {
 }
 
 func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peerlink.Conn, cap wire.Capability) (func(), error) {
-	name = strings.TrimSpace(name)
-	nodeID = strings.TrimSpace(nodeID)
+	name, nodeID = strings.TrimSpace(name), strings.TrimSpace(nodeID)
 	if conn == nil {
 		return nil, fmt.Errorf("%w: invalid relay peer connection", ErrInvalidInput)
 	}
@@ -183,14 +176,7 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 	}
 
 	now := time.Now().UTC()
-	rp := &relayPeer{
-		name:        name,
-		nodeID:      nodeID,
-		pinned:      pinned,
-		connectedAt: now,
-		conn:        conn,
-		cap:         cap,
-	}
+	rp := &relayPeer{name: name, nodeID: nodeID, pinned: pinned, connectedAt: now, conn: conn, cap: cap}
 
 	s.relay.mu.Lock()
 	if s.relay.peers == nil {
@@ -198,48 +184,21 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 	}
 	prev := s.relay.peers[name]
 	if !pinned {
-		if prev != nil {
+		if err := s.checkDynamicRelaySlotLocked(name); err != nil {
 			s.relay.mu.Unlock()
-			return nil, fmt.Errorf("%w: peer alias %q is already active", ErrInvalidInput, name)
-		}
-		dynCount := 0
-		for _, existing := range s.relay.peers {
-			if existing != nil && !existing.pinned {
-				dynCount++
-			}
-		}
-		if prev == nil && dynCount >= maxDynamicRelayPeers {
-			s.relay.mu.Unlock()
-			return nil, fmt.Errorf("%w: dynamic peer limit reached", ErrInvalidInput)
+			return nil, err
 		}
 	}
 	s.relay.peers[name] = rp
 	s.peers.mu.Lock()
-	if s.peers.entries == nil {
-		s.peers.entries = map[string]*peerSnapshot{}
-	}
-	e, ok := s.peers.entries[name]
-	if !ok {
-		e = &peerSnapshot{}
-		s.peers.entries[name] = e
-	}
-	e.ownerKind = "relay"
-	e.ownerConn = conn
-	e.ownerTarget = ""
-	e.ownerGen++
-	e.fetchSeq = 0
-	e.appliedSeq = 0
+	e := s.peers.ensureEntryLocked(name)
+	e.resetOwnerLocked("relay", conn, "")
+	e.nextRefresh = time.Time{}
 	e.nodeID = nodeID
 	cp := cap
 	e.capability = &cp
-	e.sessions = nil
-	e.runtimes = nil
-	e.locations = nil
-	e.pendingLaunches = nil
-	e.launchAliases = nil
-	e.status = "online"
-	e.failCount = 0
-	e.lastFetched = now
+	e.sessions, e.runtimes, e.locations, e.inputTargets, e.verifiedLocations = nil, nil, nil, nil, nil
+	e.status, e.failCount, e.lastFetched = "online", 0, now
 	s.peers.mu.Unlock()
 	s.relay.mu.Unlock()
 
@@ -258,13 +217,8 @@ func (s *Service) ActivateRelayPeer(name, nodeID string, pinned bool, conn *peer
 			s.peers.mu.Lock()
 			if e := s.peers.entries[name]; e != nil && e.ownerConn == conn {
 				if pinned {
-					e.status = "offline"
-					e.ownerConn = nil
-					e.sessions = nil
-					e.runtimes = nil
-					e.locations = nil
-					e.pendingLaunches = nil
-					e.launchAliases = nil
+					e.status, e.ownerConn = "offline", nil
+					e.sessions, e.runtimes, e.locations, e.inputTargets, e.verifiedLocations, e.pendingLaunches, e.launchAliases = nil, nil, nil, nil, nil, nil, nil
 				} else {
 					delete(s.peers.entries, name)
 				}
@@ -311,18 +265,15 @@ func (s *Service) ApplyRelayReport(name string, conn *peerlink.Conn, rep wire.Re
 		e = &peerSnapshot{ownerKind: "relay", ownerConn: conn}
 		s.peers.entries[name] = e
 	} else if e.ownerKind != "relay" || e.ownerConn != conn {
-		e.ownerKind = "relay"
-		e.ownerConn = conn
-		e.ownerTarget = ""
-		e.ownerGen++
-		e.fetchSeq = 0
-		e.appliedSeq = 0
-		e.pendingLaunches = nil
-		e.launchAliases = nil
+		e.resetOwnerLocked("relay", conn, "")
 	}
 	applyPeerReportLocked(e, name, rep, nil, now)
+	record := cfgErr == nil && e.contactDue(now)
 	s.peers.mu.Unlock()
 	s.relay.mu.RUnlock()
+	if record {
+		_ = RecordHostReport(cfg, config.Host{Name: name, Transport: relayTransportMarker}, rep, now)
+	}
 	s.NotifyRefresh()
 }
 
@@ -434,18 +385,24 @@ func mapRelayErr(action, host string, err error) error {
 			return fmt.Errorf("%w: %s", ErrNotFound, re.Message)
 		case peerlink.ErrCodeInvalidInput:
 			return fmt.Errorf("%w: %s", ErrInvalidInput, re.Message)
+		case peerlink.ErrCodeForbidden:
+			return fmt.Errorf("%w: %s", ErrForbidden, re.Message)
 		case peerlink.ErrCodeAmbiguous:
 			return fmt.Errorf("%w: %s", ErrAmbiguousID, re.Message)
 		case peerlink.ErrCodeThreadUnverified:
 			return mux.ErrThreadUnverified
 		case peerlink.ErrCodeDeliveryUnknown:
-			return live.ErrCodexDeliveryUnknown
+			return ErrDeliveryUnknown
+		case "run_changed":
+			return ErrRunChanged
 		case peerlink.ErrCodeTextStaged:
 			return mux.ErrTextStaged
 		case peerlink.ErrCodeSessionInUse:
 			return mux.ErrSessionInUse
 		case peerlink.ErrCodeNoMux:
 			return fmt.Errorf("%w: %s", ErrNoMux, re.Message)
+		case "peer_unavailable":
+			return fmt.Errorf("%w: %s", ErrPeerUnavailable, re.Message)
 		default:
 			return fmt.Errorf("%s on %s: %s", action, host, re.Message)
 		}
@@ -464,14 +421,18 @@ func ClassifyServiceErr(err error) (string, string) {
 		return "", ""
 	}
 	switch {
-	case errors.Is(err, live.ErrCodexDeliveryUnknown):
+	case IsDeliveryUnknown(err):
 		return peerlink.ErrCodeDeliveryUnknown, err.Error()
+	case errors.Is(err, ErrRunChanged):
+		return "run_changed", err.Error()
 	case errors.Is(err, mux.ErrTextStaged):
 		return peerlink.ErrCodeTextStaged, err.Error()
 	case errors.Is(err, mux.ErrThreadUnverified):
 		return peerlink.ErrCodeThreadUnverified, err.Error()
 	case errors.Is(err, mux.ErrSessionInUse):
 		return peerlink.ErrCodeSessionInUse, err.Error()
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrAXQLReadOnly):
+		return peerlink.ErrCodeForbidden, err.Error()
 	case errors.Is(err, ErrNotFound):
 		return peerlink.ErrCodeNotFound, err.Error()
 	case errors.Is(err, ErrInvalidInput):
@@ -480,6 +441,8 @@ func ClassifyServiceErr(err error) (string, string) {
 		return peerlink.ErrCodeAmbiguous, err.Error()
 	case errors.Is(err, ErrNoMux):
 		return peerlink.ErrCodeNoMux, err.Error()
+	case errors.Is(err, ErrPeerUnavailable), errors.Is(err, ErrAXQLPeerUnavailable):
+		return "peer_unavailable", err.Error()
 	default:
 		return peerlink.ErrCodeInternal, err.Error()
 	}
@@ -508,7 +471,7 @@ func fromPeerLinkLocation(loc *peerlink.TargetLocation, host string) *TargetLoca
 		return nil
 	}
 	inst := strings.TrimSpace(loc.Instance)
-	if host != "" && !strings.HasPrefix(inst, host+"::") {
+	if host != "" {
 		inst = host + "::" + cmp.Or(inst, "tmux")
 	}
 	return &TargetLocation{
@@ -631,56 +594,89 @@ func (s *Service) relaySend(ctx context.Context, host, id string, opts SendOptio
 		Enter:           opts.Enter,
 		Interrupt:       opts.Interrupt,
 	}, nil)
-	return mapRelayErr("send to peer Session", host, err)
+	return relayDeliveryErr("send to peer Session", host, err)
 }
 
-func (s *Service) ternRelayHost(cfg config.Config, loc mux.Location) (string, bool) {
+// A lost RPC response, unlike a typed refusal from the owner, cannot
+// establish that the input was rejected. Never retry it on a new connection.
+func relayDeliveryErr(action, host string, err error) error {
+	var rpc *peerlink.RPCError
+	if err != nil && !errors.As(err, &rpc) && !errors.Is(err, peerlink.ErrFrameTooLarge) {
+		return fmt.Errorf("%w: %v", ErrDeliveryUnknown, mapRelayErr(action, host, err))
+	}
+	return mapRelayErr(action, host, err)
+}
+
+func (s *Service) locationRelayHost(cfg config.Config, loc mux.Location) (string, bool) {
 	host, native, tagged := mux.UnwrapValue(loc.Instance)
-	return host, tagged && strings.HasPrefix(native, "tern:") && s.isRelayHost(cfg, host)
+	return host, tagged && (strings.HasPrefix(native, "tern:") || strings.HasPrefix(native, "rex:")) && s.isRelayHost(cfg, host)
 }
 
 // Only address a Location advertised by the current connection. Never retry
 // a mutation on a replacement connector, or fall back to the gateway's mux.
-func (s *Service) relayTernLocation(ctx context.Context, host string, loc mux.Location, verb, value string) (peerlink.TernLocationRes, error) {
-	var out peerlink.TernLocationRes
-	rp, err := s.requireRelayConn(host)
+func (s *Service) relayLocation(ctx context.Context, host string, expected *peerlink.Conn, loc mux.Location, verb, value string) (peerlink.LocationRes, error) {
+	var out peerlink.LocationRes
+	rp, err := s.requireExpectedRelayConn(host, expected)
 	if err != nil {
 		return out, err
 	}
 	s.peers.mu.Lock()
 	e := s.peers.entries[host]
-	allowed := e != nil && e.ownerKind == "relay" && e.ownerConn == rp.conn && e.status == "online" &&
-		slices.ContainsFunc(e.locations, func(v LocationView) bool {
-			if !v.RelayActions || v.Instance != loc.Instance || !v.Live {
-				return false
+	var method string
+	if e != nil && e.ownerKind == "relay" && e.ownerConn == rp.conn && e.status == "online" {
+		for _, v := range e.locations {
+			if !v.RelayActions || !v.Live {
+				continue
 			}
-			if verb == "create" && loc.WindowID == "" {
-				return loc.SessionID == "" || v.SessionID == loc.SessionID
+			if verb == "focus-session" {
+				if v.Mux != "rex" || v.WindowID == "" || !slices.Contains(v.Agents, host+"/"+value) {
+					continue
+				}
+				if method != "" {
+					s.peers.mu.Unlock()
+					return out, fmt.Errorf("%w: multiple live Rex Locations for Session %q", ErrAmbiguousID, value)
+				}
+				loc = locationFromView(v)
+			} else if v.Instance != loc.Instance || !(verb == "create" && loc.WindowID == "" && (loc.SessionID == "" || v.SessionID == loc.SessionID) ||
+				v.SessionID == loc.SessionID && v.WindowID == loc.WindowID) {
+				continue
 			}
-			return v.SessionID == loc.SessionID && v.WindowID == loc.WindowID
-		})
+			switch v.Mux {
+			case "tern":
+				method = peerlink.MethodTernLocation
+			case "rex":
+				method = peerlink.MethodRexLocation
+			}
+		}
+	}
 	s.peers.mu.Unlock()
-	if !allowed {
-		return out, fmt.Errorf("%w: refresh the live Tern Location on %s", ErrInvalidInput, host)
+	if method == "" {
+		return out, fmt.Errorf("%w: refresh the live Location on %s", ErrInvalidInput, host)
 	}
 	target := toTargetLocation(loc)
-	req := peerlink.TernLocationReq{Location: *toPeerLinkLocation(&target, host), Verb: verb, Value: value}
+	req := peerlink.LocationReq{Location: *toPeerLinkLocation(&target, host), Verb: verb, Value: value}
+	// Old connectors performed raw Location edits without checking AX
+	// clients. Require the guarded verb, never retry with a legacy edit.
+	if verb != "create" {
+		req.Verb = "native-" + verb
+	}
 	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
 	defer cancel()
-	if err := rp.conn.Call(rctx, peerlink.MethodTernLocation, req, &out); err != nil {
-		return out, mapRelayErr(verb+" Tern Location", host, err)
+	if err := rp.conn.Call(rctx, method, req, &out); err != nil {
+		return out, mapRelayErr(verb+" Location", host, err)
 	}
 	if verb == "create" && (out.Location.Instance != req.Location.Instance || out.Location.SessionID == "" ||
 		(loc.SessionID != "" && (out.Location.SessionID != loc.SessionID || out.Location.WindowID == ""))) {
-		return out, fmt.Errorf("peer did not confirm the requested Tern Location; refresh before retrying")
+		return out, fmt.Errorf("peer did not confirm the requested Location; refresh before retrying")
 	}
 	return out, nil
 }
 
-// LocalTernLocation handles one hop only. Require the connector's exact
-// native address form; an unqualified ID must not select a composite default.
-func (s *Service) LocalTernLocation(ctx context.Context, req peerlink.TernLocationReq) (peerlink.TernLocationRes, error) {
-	var out peerlink.TernLocationRes
+// LocalRelayLocation handles one hop only. For legacy tern/rex methods it
+// requires the connector's exact native address form; for MethodLocation it
+// supports any active local multiplexer backend while enforcing [peer_policy].
+func (s *Service) LocalRelayLocation(ctx context.Context, method string, req peerlink.LocationReq) (peerlink.LocationRes, error) {
+	var out peerlink.LocationRes
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
@@ -688,23 +684,62 @@ func (s *Service) LocalTernLocation(ctx context.Context, req peerlink.TernLocati
 	if err != nil {
 		return out, err
 	}
+	rawVerb := strings.ToLower(strings.TrimSpace(req.Verb))
+	verb := strings.TrimPrefix(rawVerb, "native-")
+	neededScope := ScopeLocationWrite
+	if verb == "focus" || verb == "focus-session" {
+		neededScope = ScopeSessionInteract
+	}
+	if err := requirePeerPolicyScope(cfg, neededScope); err != nil {
+		return out, err
+	}
+	if method == peerlink.MethodLocation {
+		return s.localGenericLocation(ctx, cfg, m, req, verb)
+	}
 	loc := fromPeerLinkLocation(&req.Location, "").ToMux()
 	owner, raw, wrapped := mux.UnwrapLocation(loc)
 	backend := mux.BackendName(m, cfg)
-	if !strings.HasPrefix(raw.Instance, "tern:") || strings.Contains(raw.Instance, "::") ||
-		!(backend == "composite" && wrapped && owner == "tern" || backend == "tern" && !wrapped) {
-		return out, fmt.Errorf("%w: expected a local Tern Location", ErrInvalidInput)
+	var name string
+	switch method {
+	case peerlink.MethodTernLocation:
+		name = "tern"
+	case peerlink.MethodRexLocation:
+		name = "rex"
+	default:
+		return out, fmt.Errorf("%w: unsupported Location method", ErrInvalidInput)
 	}
+	if !strings.HasPrefix(raw.Instance, name+":") || strings.Contains(raw.Instance, "::") ||
+		!(backend == "composite" && wrapped && owner == name || backend == name && !wrapped) {
+		return out, fmt.Errorf("%w: expected a local %s Location", ErrInvalidInput, name)
+	}
+	req.Verb = verb
+	local := LocalLocations{Config: cfg, Mux: m}
 	switch req.Verb {
-	case "focus":
-		wa, ok := m.(mux.WindowActions)
-		if !ok || !loc.IsTarget() {
-			return out, fmt.Errorf("%w: select a live Tern tab", ErrInvalidInput)
+	case "focus-session":
+		if name != "rex" || !loc.IsTarget() || !validPeerSessionID(req.Value) {
+			return out, fmt.Errorf("%w: select a live Rex Session", ErrInvalidInput)
 		}
-		out.PaneID, err = wa.FocusLocation(loc)
+		if _, managed := broker.Lookup(req.Value); managed {
+			return out, managedFocusError(req.Value)
+		}
+		p, err := discoverSessionPane(m, s.indexFn(cfg), cfg.HarnessNames(), req.Value)
+		if err != nil {
+			return out, err
+		}
+		if isManagedClient(p) {
+			return out, managedFocusError(req.Value)
+		}
+		if p.ID == "" || p.Dead || p.Shell() || p.Location.Key() != loc.Key() ||
+			!adopt.IsNativeID(req.Value) && p.SessionID != req.Value {
+			return out, fmt.Errorf("%w: Rex Session changed; refresh before focusing", ErrNotFound)
+		}
+		out.PaneID = p.ID
+		return out, m.Focus(p.ID)
+	case "focus":
+		out.PaneID, err = local.Focus(loc)
 	case "create":
 		if loc.WindowID != "" {
-			return out, fmt.Errorf("%w: select a Tern session for a new tab", ErrInvalidInput)
+			return out, fmt.Errorf("%w: select a %s session for a new %s", ErrInvalidInput, name, mux.Controls(name).ChildName)
 		}
 		loc.Session = "" // never resolve a parent by a forwarded label
 		var created mux.Location
@@ -713,15 +748,280 @@ func (s *Service) LocalTernLocation(ctx context.Context, req peerlink.TernLocati
 			result := toTargetLocation(created)
 			out.Location = *toPeerLinkLocation(&result, "")
 		}
+	case "left", "right":
+		if !mux.Controls(name).Reorder || !loc.IsTarget() {
+			return out, fmt.Errorf("%w: select a reorderable Location", ErrInvalidInput)
+		}
+		fallthrough
 	case "rename", "close":
-		err = mux.ChangeLocation(m, loc, req.Verb, req.Value, mux.Location{})
+		if loc.SessionID == "" {
+			return out, fmt.Errorf("%w: select a live Location", ErrInvalidInput)
+		}
+		err = local.Change("", loc, req.Verb, req.Value, mux.Location{})
 	default:
-		return out, fmt.Errorf("%w: unsupported Tern Location action", ErrInvalidInput)
+		return out, fmt.Errorf("%w: unsupported %s Location action", ErrInvalidInput, name)
 	}
 	if err == nil {
 		s.NotifyRefresh()
 	}
 	return out, err
+}
+
+func normalizePeerLocationForBackend(backend string, loc mux.Location) mux.Location {
+	if backend == "zellij" {
+		if loc.Instance == "mux" || loc.Instance == "zellij" || loc.Instance == "tmux" {
+			loc.Instance = ""
+		}
+	}
+	return loc
+}
+
+func validateLocalWireLocationFields(loc peerlink.TargetLocation) error {
+	for _, raw := range []string{loc.Instance, loc.SessionID, loc.Session, loc.WindowID, loc.Window, loc.DisplayPath} {
+		if !noControlChars(raw) {
+			return fmt.Errorf("%w: invalid location field", ErrInvalidInput)
+		}
+	}
+	if _, raw, wrapped := mux.UnwrapLocation(fromPeerLinkLocation(&loc, "").ToMux()); wrapped && strings.Contains(raw.Instance, "::") {
+		return fmt.Errorf("%w: multi-hop location address is not allowed", ErrInvalidInput)
+	}
+	return nil
+}
+
+func (s *Service) localGenericLocation(ctx context.Context, cfg config.Config, m mux.Multiplexer, req peerlink.LocationReq, verb string) (peerlink.LocationRes, error) {
+	var out peerlink.LocationRes
+	if m == nil || !m.Active() {
+		return out, ErrNoMux
+	}
+	if !noControlChars(req.Mux) || !noControlChars(req.Value) {
+		return out, fmt.Errorf("%w: invalid location request", ErrInvalidInput)
+	}
+	if err := validateLocalWireLocationFields(req.Location); err != nil {
+		return out, err
+	}
+	if err := validateLocalWireLocationFields(req.Dest); err != nil {
+		return out, err
+	}
+	backend := mux.BackendName(m, cfg)
+	active := activeLocalMuxMembers(m, cfg)
+	reqMux := strings.TrimSpace(req.Mux)
+	loc := fromPeerLinkLocation(&req.Location, "").ToMux()
+	dest := fromPeerLinkLocation(&req.Dest, "").ToMux()
+	local := LocalLocations{Config: cfg, Mux: m}
+
+	var err error
+	switch verb {
+	case "focus-session":
+		if !loc.IsTarget() || !validPeerSessionID(req.Value) {
+			return out, fmt.Errorf("%w: select a live Rex Session", ErrInvalidInput)
+		}
+		if _, raw, _ := mux.UnwrapLocation(loc); !strings.HasPrefix(raw.Instance, "rex:") {
+			return out, fmt.Errorf("%w: focus-session requires a live Rex Location", ErrInvalidInput)
+		}
+		if _, managed := broker.Lookup(req.Value); managed {
+			return out, managedFocusError(req.Value)
+		}
+		p, dErr := discoverSessionPane(m, s.indexFn(cfg), cfg.HarnessNames(), req.Value)
+		if dErr != nil {
+			return out, dErr
+		}
+		if isManagedClient(p) {
+			return out, managedFocusError(req.Value)
+		}
+		if p.ID == "" || p.Dead || p.Shell() || p.Location.Key() != loc.Key() ||
+			!adopt.IsNativeID(req.Value) && p.SessionID != req.Value {
+			return out, fmt.Errorf("%w: Rex Session changed; refresh before focusing", ErrNotFound)
+		}
+		out.PaneID = p.ID
+		return out, m.Focus(p.ID)
+
+	case "focus":
+		loc = normalizePeerLocationForBackend(backend, loc)
+		out.PaneID, err = local.Focus(loc)
+
+	case "create":
+		if loc.WindowID != "" {
+			return out, fmt.Errorf("%w: select a parent Location to create a child Location", ErrInvalidInput)
+		}
+		name := req.Value
+		if strings.TrimSpace(name) == "" {
+			return out, fmt.Errorf("%w: location name is required", ErrInvalidInput)
+		}
+		if loc.SessionID == "" {
+			if strings.Contains(name, "::") {
+				explicitMux, literalName, _, specErr := axql.ParseLocationSpec(name)
+				if specErr != nil {
+					return out, fmt.Errorf("%w: %v", ErrInvalidInput, specErr)
+				}
+				if reqMux != "" && reqMux != explicitMux {
+					return out, fmt.Errorf("%w: conflicting Client %q and %q", ErrInvalidInput, reqMux, explicitMux)
+				}
+				reqMux = explicitMux
+				name = literalName
+			}
+			owner, raw, wrapped := mux.UnwrapLocation(loc)
+			if wrapped {
+				if reqMux != "" && reqMux != owner {
+					return out, fmt.Errorf("%w: conflicting Client %q and %q", ErrInvalidInput, reqMux, owner)
+				}
+				reqMux = owner
+				if backend != "composite" {
+					loc.Instance = raw.Instance
+				}
+			}
+			if backend == "composite" {
+				if reqMux != "" {
+					if !slices.Contains(active, reqMux) {
+						return out, fmt.Errorf("%w: Client %q is not active (active: %s)", ErrInvalidInput, reqMux, strings.Join(active, ", "))
+					}
+					if !wrapped {
+						loc.Instance = reqMux + "::" + loc.Instance
+					}
+				} else if len(active) == 1 {
+					if !wrapped {
+						loc.Instance = active[0] + "::" + loc.Instance
+					}
+				} else if len(active) == 0 {
+					return out, ErrNoMux
+				} else {
+					return out, fmt.Errorf("%w: multiple active Clients (%s); set the mux field to the Client type or use <client>::<name>", ErrInvalidInput, strings.Join(active, ", "))
+				}
+			} else {
+				if reqMux != "" && reqMux != backend {
+					return out, fmt.Errorf("%w: Client %q is not active (active: %s)", ErrInvalidInput, reqMux, backend)
+				}
+				loc = normalizePeerLocationForBackend(backend, loc)
+			}
+			loc.Session = "" // never resolve empty parent by forwarded label
+		} else {
+			if owner, _, wrapped := mux.UnwrapLocation(loc); wrapped {
+				if reqMux != "" && reqMux != owner {
+					return out, fmt.Errorf("%w: conflicting Client %q and %q", ErrInvalidInput, reqMux, owner)
+				}
+			} else if reqMux != "" {
+				if backend == "composite" {
+					if !slices.Contains(active, reqMux) {
+						return out, fmt.Errorf("%w: Client %q is not active", ErrInvalidInput, reqMux)
+					}
+					loc.Instance = reqMux + "::" + loc.Instance
+				} else if reqMux != backend {
+					return out, fmt.Errorf("%w: Client %q is not active (active: %s)", ErrInvalidInput, reqMux, backend)
+				}
+			}
+			loc = normalizePeerLocationForBackend(backend, loc)
+		}
+		var created mux.Location
+		created, err = local.Create(loc, name)
+		if err == nil {
+			result := toTargetLocation(created)
+			out.Location = *toPeerLinkLocation(&result, "")
+		}
+
+	case "rename", "close", "move", "swap", "left", "right":
+		if loc.SessionID == "" {
+			return out, fmt.Errorf("%w: select a live Location", ErrInvalidInput)
+		}
+		if (verb == "move" || verb == "swap") && dest.SessionID == "" {
+			return out, fmt.Errorf("%w: destination Location is required for %s", ErrInvalidInput, verb)
+		}
+		loc = normalizePeerLocationForBackend(backend, loc)
+		if dest != (mux.Location{}) {
+			dest = normalizePeerLocationForBackend(backend, dest)
+		}
+		err = local.Change("", loc, verb, req.Value, dest)
+
+	default:
+		return out, fmt.Errorf("%w: unsupported Location action %q", ErrInvalidInput, req.Verb)
+	}
+	if err == nil {
+		s.NotifyRefresh()
+	}
+	return out, err
+}
+
+func validateRelayDestination(host string, loc *TargetLocation) error {
+	if loc != nil && loc.Instance != "" && !strings.HasPrefix(loc.Instance, host+"::") {
+		return fmt.Errorf("%w: Location does not belong to host %q", ErrInvalidInput, host)
+	}
+	return nil
+}
+
+func relayCloseHandle(conn *peerlink.Conn, method string, req any) {
+	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = conn.Call(cctx, method, req, nil)
+	cancel()
+}
+
+func relayCallOn[Res any](ctx context.Context, rp *relayPeer, host string, timeout time.Duration, method, action string, req any) (Res, error) {
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var res Res
+	if err := rp.conn.Call(rctx, method, req, &res); err != nil {
+		return res, mapRelayErr(action, host, err)
+	}
+	return res, nil
+}
+
+func (s *Service) relayDoPinned(ctx context.Context, host string, expected *peerlink.Conn, timeout time.Duration, method, action string, req any) error {
+	rp, err := s.requireExpectedRelayConn(host, expected)
+	if err != nil {
+		return err
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return mapRelayErr(action, host, rp.conn.Call(rctx, method, req, nil))
+}
+
+func relayPushChunks(host, action string, data []byte, sendChunk func([]byte) error, abort func()) error {
+	for off := 0; off < len(data); off += peerlink.TransferChunkCap {
+		end := min(off+peerlink.TransferChunkCap, len(data))
+		if err := sendChunk(data[off:end]); err != nil {
+			abort()
+			return mapRelayErr(action, host, err)
+		}
+	}
+	return nil
+}
+
+func relayPullChunks(host, action string, initial []byte, eof bool, maxBytes, expectedBytes int64, initLimitMsg, chunkLimitMsg, truncMsg string, nextChunk func() ([]byte, bool, error)) ([]byte, error) {
+	var buf bytes.Buffer
+	check := func(n int, msg string) error {
+		next := int64(buf.Len()) + int64(n)
+		if next > maxBytes || (expectedBytes >= 0 && next > expectedBytes) {
+			return fmt.Errorf("%w: %s", ErrInvalidInput, msg)
+		}
+		return nil
+	}
+	if err := check(len(initial), initLimitMsg); err != nil {
+		return nil, err
+	}
+	if len(initial) > 0 {
+		buf.Write(initial)
+	}
+	for !eof {
+		chunk, done, err := nextChunk()
+		if err != nil {
+			return nil, mapRelayErr(action, host, err)
+		}
+		if err := check(len(chunk), chunkLimitMsg); err != nil {
+			return nil, err
+		}
+		if len(chunk) > 0 {
+			buf.Write(chunk)
+		}
+		if done {
+			break
+		}
+		if len(chunk) == 0 {
+			return nil, fmt.Errorf("%s on %s: %s", action, host, truncMsg)
+		}
+	}
+	return buf.Bytes(), nil
+}
+
+func isUnknownRPCMethod(err error) bool {
+	var re *peerlink.RPCError
+	return errors.As(err, &re) && strings.Contains(re.Message, "unknown rpc method")
 }
 
 func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host string, opts LaunchOptions) (LaunchResult, *peerlink.Conn, error) {
@@ -731,20 +1031,12 @@ func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host strin
 	}
 	hName := cmp.Or(strings.TrimSpace(opts.Harness), cfg.DefaultHarness)
 	if strings.EqualFold(hName, "shell") {
-		return LaunchResult{}, nil, fmt.Errorf("%w: plain shell launch is only supported on local multiplexer Targets; choose an agent harness for remote hosts", ErrInvalidInput)
+		return LaunchResult{}, nil, fmt.Errorf("%w: plain shell launch is only supported on local Locations; choose an agent harness for remote hosts", ErrInvalidInput)
 	}
-	if opts.Location != nil {
-		if inst := strings.TrimSpace(opts.Location.Instance); inst != "" {
-			prefix, _, tagged := strings.Cut(inst, "::")
-			if !tagged || prefix != host {
-				return LaunchResult{}, nil, fmt.Errorf("%w: target location does not belong to host %q", ErrInvalidInput, host)
-			}
-		}
+	if err := validateRelayDestination(host, opts.Location); err != nil {
+		return LaunchResult{}, nil, err
 	}
-	rctx, cancel := context.WithTimeout(ctx, peerLaunchTimeout)
-	defer cancel()
-	var res peerlink.LaunchRes
-	err = rp.conn.Call(rctx, peerlink.MethodLaunch, peerlink.LaunchReq{
+	res, err := relayCallOn[peerlink.LaunchRes](ctx, rp, host, peerLaunchTimeout, peerlink.MethodLaunch, "launch peer Session", peerlink.LaunchReq{
 		Harness:  hName,
 		Dir:      strings.TrimSpace(opts.Dir),
 		Model:    strings.TrimSpace(opts.Model),
@@ -753,16 +1045,17 @@ func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host strin
 		Target:   strings.TrimSpace(opts.Target),
 		Location: toPeerLinkLocation(opts.Location, host),
 		Focus:    opts.Focus,
-	}, &res)
+	})
 	if err != nil {
-		return LaunchResult{}, nil, mapRelayErr("launch peer Session", host, err)
+		return LaunchResult{}, nil, err
 	}
 	if !validPeerSessionID(res.ID) {
 		return LaunchResult{}, nil, fmt.Errorf("launch peer Session on %s: invalid returned Session id %q", host, res.ID)
 	}
 	return LaunchResult{
-		ID:       res.ID,
-		Host:     host,
+		ID:              res.ID,
+		Host:            host,
+		ManagedLaunchID: res.ManagedLaunchID, ManagedRunID: res.ManagedRunID,
 		Harness:  cmp.Or(res.Harness, hName),
 		Format:   res.Format,
 		Dir:      cmp.Or(res.Dir, strings.TrimSpace(opts.Dir)),
@@ -772,13 +1065,10 @@ func (s *Service) relayLaunch(ctx context.Context, cfg config.Config, host strin
 }
 
 func (s *Service) relayResume(ctx context.Context, host, id string, opts ResumeOptions, expectedConn *peerlink.Conn) error {
-	rp, err := s.requireExpectedRelayConn(host, expectedConn)
-	if err != nil {
+	if err := validateRelayDestination(host, opts.Location); err != nil {
 		return err
 	}
-	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
-	defer cancel()
-	err = rp.conn.Call(rctx, peerlink.MethodResume, peerlink.ResumeReq{
+	return s.relayDoPinned(ctx, host, expectedConn, peerActionTimeout, peerlink.MethodResume, "resume peer Session", peerlink.ResumeReq{
 		SessionID:     id,
 		Model:         strings.TrimSpace(opts.Model),
 		Yolo:          opts.Yolo,
@@ -787,51 +1077,29 @@ func (s *Service) relayResume(ctx context.Context, host, id string, opts ResumeO
 		Location:      toPeerLinkLocation(opts.Location, host),
 		NoFocus:       opts.NoFocus,
 		RestoreTarget: opts.RestoreTarget,
-	}, nil)
-	return mapRelayErr("resume peer Session", host, err)
+	})
 }
 
 func (s *Service) relayKill(ctx context.Context, host, id string, expectedConn *peerlink.Conn) error {
-	rp, err := s.requireExpectedRelayConn(host, expectedConn)
-	if err != nil {
-		return err
-	}
-	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
-	defer cancel()
-	err = rp.conn.Call(rctx, peerlink.MethodKill, peerlink.KillReq{SessionID: id}, nil)
-	return mapRelayErr("kill peer Session", host, err)
+	return s.relayDoPinned(ctx, host, expectedConn, peerActionTimeout, peerlink.MethodKill, "kill peer Session", peerlink.KillReq{SessionID: id})
 }
 
 func (s *Service) relayUpdateMeta(ctx context.Context, host, id string, patch MetaPatch, expectedConn *peerlink.Conn) error {
-	rp, err := s.requireExpectedRelayConn(host, expectedConn)
-	if err != nil {
-		return err
-	}
-	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
-	defer cancel()
-	err = rp.conn.Call(rctx, peerlink.MethodSetMeta, peerlink.SetMetaReq{
+	return s.relayDoPinned(ctx, host, expectedConn, peerActionTimeout, peerlink.MethodSetMeta, "update peer Session metadata", peerlink.SetMetaReq{
 		SessionID:    id,
 		Name:         patch.Name,
 		Group:        patch.Group,
 		AddLabels:    patch.AddLabels,
 		RemoveLabels: patch.RemoveLabels,
 		Archived:     patch.Archived,
-	}, nil)
-	return mapRelayErr("update peer Session metadata", host, err)
+	})
 }
 
 func (s *Service) relaySetPermissions(ctx context.Context, host, id, mode string, expectedConn *peerlink.Conn) error {
-	rp, err := s.requireExpectedRelayConn(host, expectedConn)
-	if err != nil {
-		return err
-	}
-	rctx, cancel := context.WithTimeout(ctx, peerActionTimeout)
-	defer cancel()
-	err = rp.conn.Call(rctx, peerlink.MethodSetPermissions, peerlink.SetPermissionsReq{
+	return s.relayDoPinned(ctx, host, expectedConn, peerActionTimeout, peerlink.MethodSetPermissions, "update peer Session permissions", peerlink.SetPermissionsReq{
 		SessionID: id,
 		Mode:      mode,
-	}, nil)
-	return mapRelayErr("update peer Session permissions", host, err)
+	})
 }
 
 func (s *Service) relaySearchHost(ctx context.Context, host, query string, limit int) ([]SearchHit, error) {
@@ -839,31 +1107,18 @@ func (s *Service) relaySearchHost(ctx context.Context, host, query string, limit
 	if err != nil {
 		return nil, err
 	}
-	rctx, cancel := context.WithTimeout(ctx, peerFetchTimeout)
-	defer cancel()
-	var res peerlink.SearchRes
-	err = rp.conn.Call(rctx, peerlink.MethodSearch, peerlink.SearchReq{Query: query, Limit: limit}, &res)
+	res, err := relayCallOn[peerlink.SearchRes](ctx, rp, host, peerFetchTimeout, peerlink.MethodSearch, "search peer Sessions", peerlink.SearchReq{Query: query, Limit: limit})
 	if err != nil {
-		return nil, mapRelayErr("search peer Sessions", host, err)
+		return nil, err
 	}
 	out := make([]SearchHit, 0, len(res.Hits))
 	for _, h := range res.Hits {
 		if !validPeerSessionID(h.ID) {
 			continue
 		}
-		m := h.Matches
-		if m < 1 {
-			m = 1
-		}
 		out = append(out, SearchHit{
-			ID:      h.ID,
-			Host:    host,
-			Harness: h.Harness,
-			Title:   h.Title,
-			Name:    h.Name,
-			Dir:     h.Dir,
-			Matches: m,
-			Lines:   h.Lines,
+			ID: h.ID, Host: host, Harness: h.Harness, Title: h.Title, Name: h.Name, Dir: h.Dir,
+			Matches: max(1, h.Matches), Lines: h.Lines,
 		})
 	}
 	return out, nil
@@ -874,32 +1129,16 @@ func (s *Service) relayCheckHost(ctx context.Context, host string) HostCheckResu
 	if rp == nil {
 		return HostCheckResult{Host: host, Online: false, Error: "host is offline"}
 	}
-	rctx, cancel := context.WithTimeout(ctx, remoteProbeTimeout)
-	defer cancel()
 	start := time.Now()
-	var res peerlink.CheckRes
-	err := rp.conn.Call(rctx, peerlink.MethodCheck, nil, &res)
+	res, err := relayCallOn[peerlink.CheckRes](ctx, rp, host, remoteProbeTimeout, peerlink.MethodCheck, "check host", nil)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		return HostCheckResult{
-			Host:      host,
-			Online:    false,
-			LatencyMS: latency,
-			Error:     mapRelayErr("check host", host, err).Error(),
-		}
+		return HostCheckResult{Host: host, Online: false, LatencyMS: latency, Error: err.Error()}
 	}
 	return HostCheckResult{
-		Host:                  host,
-		NodeID:                cmp.Or(res.NodeID, rp.nodeID),
-		Online:                true,
-		LatencyMS:             latency,
-		OS:                    res.OS,
-		Shell:                 res.Shell,
-		Home:                  res.Home,
-		Harnesses:             res.Harnesses,
-		RecentDirs:            res.RecentDirs,
-		RecentDirsByHarness:   res.RecentDirsByHarness,
-		RecentModelsByHarness: res.RecentModelsByHarness,
+		Host: host, NodeID: cmp.Or(res.NodeID, rp.nodeID), Online: true, LatencyMS: latency,
+		OS: res.OS, Shell: res.Shell, Home: res.Home, Harnesses: res.Harnesses,
+		RecentDirs: res.RecentDirs, RecentDirsByHarness: res.RecentDirsByHarness, RecentModelsByHarness: res.RecentModelsByHarness,
 	}
 }
 
@@ -908,51 +1147,27 @@ func (s *Service) relayBrowseDirs(ctx context.Context, host, query string) HostD
 	if rp == nil {
 		return HostDirsResult{Host: host, Online: false, Prefix: query, Dirs: []string{}, Error: "host is offline"}
 	}
-	rctx, cancel := context.WithTimeout(ctx, remoteProbeTimeout)
-	defer cancel()
-	var res peerlink.DirsRes
-	err := rp.conn.Call(rctx, peerlink.MethodDirs, peerlink.DirsReq{Prefix: query}, &res)
+	res, err := relayCallOn[peerlink.DirsRes](ctx, rp, host, remoteProbeTimeout, peerlink.MethodDirs, "browse dirs", peerlink.DirsReq{Prefix: query})
 	if err != nil {
-		return HostDirsResult{
-			Host:   host,
-			Online: false,
-			Prefix: query,
-			Dirs:   []string{},
-			Error:  mapRelayErr("browse dirs", host, err).Error(),
-		}
+		return HostDirsResult{Host: host, Online: false, Prefix: query, Dirs: []string{}, Error: err.Error()}
 	}
 	dirs := res.Dirs
 	if dirs == nil {
 		dirs = []string{}
 	}
-	return HostDirsResult{
-		Host:       host,
-		Online:     true,
-		Home:       res.Home,
-		Prefix:     res.Prefix,
-		Exists:     res.Exists,
-		Dirs:       dirs,
-		RecentDirs: res.RecentDirs,
-	}
+	return HostDirsResult{Host: host, Online: true, Home: res.Home, Prefix: res.Prefix, Exists: res.Exists, Dirs: dirs, RecentDirs: res.RecentDirs}
 }
 
 func sanitizePortableConversation(conv convert.Conversation) convert.Conversation {
 	return convert.Conversation{
 		Source: session.Session{
 			Details: session.Details{
-				Harness: conv.Source.Harness,
-				Dir:     conv.Source.Dir,
-				Model:   conv.Source.Model,
-				Name:    conv.Source.Name,
-				Title:   conv.Source.Title,
-				Last:    conv.Source.Last,
+				Harness: conv.Source.Harness, Dir: conv.Source.Dir, Model: conv.Source.Model,
+				Name: conv.Source.Name, Title: conv.Source.Title, Last: conv.Source.Last,
 			},
 			Format: conv.Source.Format,
 		},
-		PiEntries: conv.PiEntries,
-		Messages:  conv.Messages,
-		Losses:    conv.Losses,
-		Notes:     conv.Notes,
+		PiEntries: conv.PiEntries, Messages: conv.Messages, Losses: conv.Losses, Notes: conv.Notes,
 	}
 }
 
@@ -965,8 +1180,7 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string, expectedCo
 	defer cancel()
 	var beginRes peerlink.ExportIRBeginRes
 	if err := rp.conn.Call(rctx, peerlink.MethodExportIRBegin, peerlink.ExportIRReq{SessionID: id}, &beginRes); err != nil {
-		var re *peerlink.RPCError
-		if errors.As(err, &re) && strings.Contains(re.Message, "unknown rpc method") {
+		if isUnknownRPCMethod(err) {
 			var legacy peerlink.ExportIRRes
 			if lErr := rp.conn.Call(rctx, peerlink.MethodExportIR, peerlink.ExportIRReq{SessionID: id}, &legacy); lErr != nil {
 				return convert.Conversation{}, nil, mapRelayErr("export peer Session", host, lErr)
@@ -975,59 +1189,43 @@ func (s *Service) relayExportIR(ctx context.Context, host, id string, expectedCo
 		}
 		return convert.Conversation{}, nil, mapRelayErr("export peer Session", host, err)
 	}
+	limitMsg := fmt.Sprintf("peer transcript exceeds %d MiB fork limit", maxForkIRBytes>>20)
 	if beginRes.Size < 0 || beginRes.Size > maxForkIRBytes {
 		if beginRes.HandleID != "" {
-			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = rp.conn.Call(cctx, peerlink.MethodExportIRClose, peerlink.ExportIRCloseReq{HandleID: beginRes.HandleID}, nil)
-			ccancel()
+			relayCloseHandle(rp.conn, peerlink.MethodExportIRClose, peerlink.ExportIRCloseReq{HandleID: beginRes.HandleID})
 		}
-		return convert.Conversation{}, nil, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
+		return convert.Conversation{}, nil, fmt.Errorf("%w: %s", ErrInvalidInput, limitMsg)
 	}
 	if beginRes.HandleID != "" && !beginRes.EOF {
-		defer func() {
-			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer ccancel()
-			_ = rp.conn.Call(cctx, peerlink.MethodExportIRClose, peerlink.ExportIRCloseReq{HandleID: beginRes.HandleID}, nil)
-		}()
+		defer relayCloseHandle(rp.conn, peerlink.MethodExportIRClose, peerlink.ExportIRCloseReq{HandleID: beginRes.HandleID})
 	}
-	var buf bytes.Buffer
-	if int64(len(beginRes.Data)) > maxForkIRBytes {
-		return convert.Conversation{}, nil, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
+	raw, err := relayPullChunks(host, "export peer Session", beginRes.Data, beginRes.EOF || beginRes.HandleID == "", maxForkIRBytes, -1, limitMsg, limitMsg, "truncated transfer", func() ([]byte, bool, error) {
+		var chunk peerlink.ExportIRChunkRes
+		err := rp.conn.Call(rctx, peerlink.MethodExportIRChunk, peerlink.ExportIRChunkReq{
+			HandleID: beginRes.HandleID, Limit: peerlink.TransferChunkCap,
+		}, &chunk)
+		return chunk.Data, chunk.EOF, err
+	})
+	if err != nil {
+		return convert.Conversation{}, nil, err
 	}
-	if len(beginRes.Data) > 0 {
-		buf.Write(beginRes.Data)
-	}
-	if !beginRes.EOF && beginRes.HandleID != "" {
-		for {
-			var chunk peerlink.ExportIRChunkRes
-			if err := rp.conn.Call(rctx, peerlink.MethodExportIRChunk, peerlink.ExportIRChunkReq{
-				HandleID: beginRes.HandleID,
-				Limit:    peerlink.TransferChunkCap,
-			}, &chunk); err != nil {
-				return convert.Conversation{}, nil, mapRelayErr("export peer Session", host, err)
-			}
-			if int64(buf.Len())+int64(len(chunk.Data)) > maxForkIRBytes {
-				return convert.Conversation{}, nil, fmt.Errorf("%w: peer transcript exceeds %d MiB fork limit", ErrInvalidInput, maxForkIRBytes>>20)
-			}
-			if len(chunk.Data) > 0 {
-				buf.Write(chunk.Data)
-			}
-			if chunk.EOF {
-				break
-			}
-			if len(chunk.Data) == 0 {
-				return convert.Conversation{}, nil, fmt.Errorf("export peer Session on %s: truncated transfer", host)
-			}
-		}
-	}
-	if beginRes.Size > 0 && int64(buf.Len()) != beginRes.Size {
-		return convert.Conversation{}, nil, fmt.Errorf("export peer Session on %s: incomplete transfer (%d/%d bytes)", host, buf.Len(), beginRes.Size)
+	if beginRes.Size > 0 && int64(len(raw)) != beginRes.Size {
+		return convert.Conversation{}, nil, fmt.Errorf("export peer Session on %s: incomplete transfer (%d/%d bytes)", host, len(raw), beginRes.Size)
 	}
 	var conv convert.Conversation
-	if err := json.Unmarshal(buf.Bytes(), &conv); err != nil {
+	if err := json.Unmarshal(raw, &conv); err != nil {
 		return convert.Conversation{}, nil, fmt.Errorf("export peer Session on %s: decode transcript: %w", host, err)
 	}
 	return sanitizePortableConversation(conv), rp.conn, nil
+}
+
+// Older connectors accept both write RPCs but silently ignore allow_loss.
+// Only the destination connection's hello can authorize a strict fork.
+func (rp *relayPeer) checkForkLossPolicy(allowLoss *bool) error {
+	if !rp.cap.StrictFork && !forkAllowsLoss(allowLoss) {
+		return fmt.Errorf("%w: peer %s cannot enforce a strict fork; upgrade its connector", ErrInvalidInput, rp.name)
+	}
+	return nil
 }
 
 func (s *Service) relayForkLocal(ctx context.Context, host, id string, req peerlink.ImportIRReq, expected *peerlink.Conn) (ForkResult, error) {
@@ -1035,11 +1233,14 @@ func (s *Service) relayForkLocal(ctx context.Context, host, id string, req peerl
 	if err != nil {
 		return ForkResult{}, err
 	}
-	rctx, cancel := context.WithTimeout(ctx, forkTransferTimeout)
-	defer cancel()
-	var res peerlink.ImportIRRes
-	if err := rp.conn.Call(rctx, peerlink.MethodForkLocal, peerlink.ForkLocalReq{SessionID: id, Destination: req.Begin(0)}, &res); err != nil {
-		return ForkResult{}, mapRelayErr("fork Session", host, err)
+	if err := rp.checkForkLossPolicy(req.AllowLoss); err != nil {
+		return ForkResult{}, err
+	}
+	res, err := relayCallOn[peerlink.ImportIRRes](ctx, rp, host, forkTransferTimeout, peerlink.MethodForkLocal, "fork Session", peerlink.ForkLocalReq{
+		SessionID: id, Destination: req.Begin(0),
+	})
+	if err != nil {
+		return ForkResult{}, err
 	}
 	return relayForkResult(host, req, res), nil
 }
@@ -1052,6 +1253,9 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 	if expectedConn != nil && rp.conn != expectedConn {
 		return ForkResult{}, nil, fmt.Errorf("%w: peer connection changed during fork on %s", ErrNotFound, host)
 	}
+	if err := rp.checkForkLossPolicy(req.AllowLoss); err != nil {
+		return ForkResult{}, nil, err
+	}
 	payload, err := json.Marshal(sanitizePortableConversation(req.Conversation))
 	if err != nil {
 		return ForkResult{}, nil, err
@@ -1063,8 +1267,7 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 	defer cancel()
 	var beginRes peerlink.ImportIRBeginRes
 	if err := rp.conn.Call(rctx, peerlink.MethodImportIRBegin, req.Begin(int64(len(payload))), &beginRes); err != nil {
-		var re *peerlink.RPCError
-		if errors.As(err, &re) && strings.Contains(re.Message, "unknown rpc method") {
+		if forkAllowsLoss(req.AllowLoss) && isUnknownRPCMethod(err) {
 			legacyReq := req
 			legacyReq.Conversation = sanitizePortableConversation(req.Conversation)
 			var legacyRes peerlink.ImportIRRes
@@ -1075,26 +1278,17 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 		}
 		return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
 	}
-	abortImport := func() {
-		actx, acancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer acancel()
-		_ = rp.conn.Call(actx, peerlink.MethodImportIRAbort, peerlink.ImportIRAbortReq{TransferID: beginRes.TransferID}, nil)
+	abort := func() {
+		relayCloseHandle(rp.conn, peerlink.MethodImportIRAbort, peerlink.ImportIRAbortReq{TransferID: beginRes.TransferID})
 	}
-	for off := 0; off < len(payload); off += peerlink.TransferChunkCap {
-		end := min(off+peerlink.TransferChunkCap, len(payload))
-		if err := rp.conn.Call(rctx, peerlink.MethodImportIRChunk, peerlink.ImportIRChunkReq{
-			TransferID: beginRes.TransferID,
-			Data:       payload[off:end],
-		}, nil); err != nil {
-			abortImport()
-			return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
-		}
+	if err := relayPushChunks(host, "import peer Session", payload, func(chunk []byte) error {
+		return rp.conn.Call(rctx, peerlink.MethodImportIRChunk, peerlink.ImportIRChunkReq{TransferID: beginRes.TransferID, Data: chunk}, nil)
+	}, abort); err != nil {
+		return ForkResult{}, nil, err
 	}
 	var res peerlink.ImportIRRes
-	if err := rp.conn.Call(rctx, peerlink.MethodImportIRCommit, peerlink.ImportIRCommitReq{
-		TransferID: beginRes.TransferID,
-	}, &res); err != nil {
-		abortImport()
+	if err := rp.conn.Call(rctx, peerlink.MethodImportIRCommit, peerlink.ImportIRCommitReq{TransferID: beginRes.TransferID}, &res); err != nil {
+		abort()
 		return ForkResult{}, nil, mapRelayErr("import peer Session", host, err)
 	}
 	return relayForkResult(host, req, res), rp.conn, nil
@@ -1102,20 +1296,12 @@ func (s *Service) relayImportIR(ctx context.Context, host string, req peerlink.I
 
 func relayForkResult(host string, req peerlink.ImportIRReq, res peerlink.ImportIRRes) ForkResult {
 	return ForkResult{
-		ID:          res.ID,
-		Key:         host + "/" + res.ID,
-		Host:        host,
-		Harness:     cmp.Or(res.Harness, req.Harness),
-		Dir:         cmp.Or(res.Dir, req.Dir),
-		Model:       cmp.Or(res.Model, req.Model),
-		Name:        cmp.Or(res.Name, req.Name),
-		Messages:    res.Messages,
-		Launched:    res.Launched,
-		LaunchError: res.LaunchError,
-		PaneID:      res.PaneID,
-		Location:    fromPeerLinkLocation(res.Location, host),
-		Losses:      res.Losses,
-		Notes:       res.Notes,
+		ID: res.ID, Key: host + "/" + res.ID, Host: host,
+		Harness: cmp.Or(res.Harness, req.Harness), Dir: cmp.Or(res.Dir, req.Dir),
+		Model: cmp.Or(res.Model, req.Model), Name: cmp.Or(res.Name, req.Name),
+		Messages: res.Messages, Launched: res.Launched, LaunchError: res.LaunchError,
+		PaneID: res.PaneID, Location: fromPeerLinkLocation(res.Location, host),
+		Losses: res.Losses, Notes: res.Notes,
 	}
 }
 
@@ -1126,50 +1312,35 @@ func (s *Service) relaySaveAttachments(ctx context.Context, host, remoteID strin
 	}
 	results := make([]AttachmentResult, 0, len(batch))
 	for _, item := range batch {
-		rctx, cancel := context.WithTimeout(ctx, peerUploadTimeout)
-		var beginRes peerlink.UploadBeginRes
-		err := rp.conn.Call(rctx, peerlink.MethodUploadBegin, peerlink.UploadBeginReq{
-			SessionID: remoteID,
-			Name:      item.Name,
-			MIME:      item.MIME,
-			Size:      int64(len(item.Data)),
-		}, &beginRes)
-		if err != nil {
-			cancel()
-			return nil, mapRelayErr("upload attachment", host, err)
-		}
-		abortUpload := func() {
-			actx, acancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer acancel()
-			_ = rp.conn.Call(actx, peerlink.MethodUploadAbort, peerlink.UploadAbortReq{UploadID: beginRes.UploadID}, nil)
-		}
-		for off := 0; off < len(item.Data); off += peerlink.TransferChunkCap {
-			end := min(off+peerlink.TransferChunkCap, len(item.Data))
-			if err := rp.conn.Call(rctx, peerlink.MethodUploadChunk, peerlink.UploadChunkReq{
-				UploadID: beginRes.UploadID,
-				Data:     item.Data[off:end],
-			}, nil); err != nil {
-				cancel()
-				abortUpload()
-				return nil, mapRelayErr("upload attachment", host, err)
+		att, err := func() (peerlink.AttachmentResult, error) {
+			rctx, cancel := context.WithTimeout(ctx, peerUploadTimeout)
+			defer cancel()
+			var beginRes peerlink.UploadBeginRes
+			if err := rp.conn.Call(rctx, peerlink.MethodUploadBegin, peerlink.UploadBeginReq{
+				SessionID: remoteID, Name: item.Name, MIME: item.MIME, Size: int64(len(item.Data)),
+			}, &beginRes); err != nil {
+				return peerlink.AttachmentResult{}, mapRelayErr("upload attachment", host, err)
 			}
-		}
-		var att peerlink.AttachmentResult
-		err = rp.conn.Call(rctx, peerlink.MethodUploadCommit, peerlink.UploadCommitReq{
-			UploadID: beginRes.UploadID,
-		}, &att)
-		cancel()
+			abort := func() {
+				cancel()
+				relayCloseHandle(rp.conn, peerlink.MethodUploadAbort, peerlink.UploadAbortReq{UploadID: beginRes.UploadID})
+			}
+			if err := relayPushChunks(host, "upload attachment", item.Data, func(chunk []byte) error {
+				return rp.conn.Call(rctx, peerlink.MethodUploadChunk, peerlink.UploadChunkReq{UploadID: beginRes.UploadID, Data: chunk}, nil)
+			}, abort); err != nil {
+				return peerlink.AttachmentResult{}, err
+			}
+			var att peerlink.AttachmentResult
+			if err := rp.conn.Call(rctx, peerlink.MethodUploadCommit, peerlink.UploadCommitReq{UploadID: beginRes.UploadID}, &att); err != nil {
+				abort()
+				return peerlink.AttachmentResult{}, mapRelayErr("upload attachment", host, err)
+			}
+			return att, nil
+		}()
 		if err != nil {
-			abortUpload()
-			return nil, mapRelayErr("upload attachment", host, err)
+			return nil, err
 		}
-		results = append(results, AttachmentResult{
-			Path: att.Path,
-			Name: att.Name,
-			MIME: att.MIME,
-			Size: att.Size,
-			Kind: att.Kind,
-		})
+		results = append(results, AttachmentResult(att))
 	}
 	return results, nil
 }
@@ -1182,22 +1353,7 @@ type relaySliceReadSeeker struct {
 }
 
 func (r *relaySliceReadSeeker) Seek(offset int64, whence int) (int64, error) {
-	var next int64
-	switch whence {
-	case io.SeekStart:
-		next = offset
-	case io.SeekCurrent:
-		next = r.pos + offset
-	case io.SeekEnd:
-		next = r.size + offset
-	default:
-		return 0, fmt.Errorf("%w: invalid seek whence", ErrInvalidInput)
-	}
-	if next < 0 {
-		return 0, fmt.Errorf("%w: negative seek position", ErrInvalidInput)
-	}
-	r.pos = next
-	return r.pos, nil
+	return seekBounded(&r.pos, r.size, offset, whence)
 }
 
 func (r *relaySliceReadSeeker) Read(p []byte) (int, error) {
@@ -1313,9 +1469,7 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 	}
 	if openRes.Size < 0 || openRes.Size > MaxMediaBytes {
 		if openRes.HandleID != "" {
-			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = rp.conn.Call(cctx, peerlink.MethodMediaClose, peerlink.MediaCloseReq{HandleID: openRes.HandleID}, nil)
-			ccancel()
+			relayCloseHandle(rp.conn, peerlink.MethodMediaClose, peerlink.MediaCloseReq{HandleID: openRes.HandleID})
 		}
 		return nil, fmt.Errorf("%w: media file exceeds %d MiB limit", ErrInvalidInput, MaxMediaBytes>>20)
 	}
@@ -1325,16 +1479,11 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 	}
 	if opts.MetaOnly {
 		return &MediaFile{
-			Name:        safeName,
-			ContentType: mediaMIME,
-			Kind:        kind,
-			ModTime:     openRes.ModTime,
-			Size:        openRes.Size,
-			Reader:      &relaySliceReadSeeker{size: openRes.Size},
+			Name: safeName, ContentType: mediaMIME, Kind: kind, ModTime: openRes.ModTime, Size: openRes.Size,
+			Reader: &relaySliceReadSeeker{size: openRes.Size},
 		}, nil
 	}
-	sliceStart := int64(0)
-	expectedBytes := openRes.Size
+	sliceStart, expectedBytes := int64(0), openRes.Size
 	if opts.HasRange && openRes.Size > 0 {
 		start := max(opts.RangeStart, 0)
 		end := opts.RangeEnd
@@ -1342,11 +1491,9 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 			end = openRes.Size - 1
 		}
 		if start > end || start >= openRes.Size {
-			sliceStart = openRes.Size
-			expectedBytes = 0
+			sliceStart, expectedBytes = openRes.Size, 0
 		} else {
-			sliceStart = start
-			expectedBytes = end - start + 1
+			sliceStart, expectedBytes = start, end-start+1
 		}
 	}
 	if kind == "video" && !openRes.EOF && openRes.HandleID != "" {
@@ -1362,47 +1509,21 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 		return &MediaFile{Name: safeName, ContentType: mediaMIME, Kind: kind, ModTime: r.modTime, Size: r.size, Reader: r}, nil
 	}
 	if openRes.HandleID != "" && !openRes.EOF {
-		defer func() {
-			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer ccancel()
-			_ = rp.conn.Call(cctx, peerlink.MethodMediaClose, peerlink.MediaCloseReq{HandleID: openRes.HandleID}, nil)
-		}()
+		defer relayCloseHandle(rp.conn, peerlink.MethodMediaClose, peerlink.MediaCloseReq{HandleID: openRes.HandleID})
 	}
-	var buf bytes.Buffer
-	if int64(len(openRes.Data)) > MaxMediaBytes || int64(len(openRes.Data)) > expectedBytes {
-		return nil, fmt.Errorf("%w: peer media response exceeds expected size", ErrInvalidInput)
+	limit := peerlink.TransferChunkCap
+	if opts.Thumbnail {
+		limit = peerlink.MediaChunkSize
 	}
-	if len(openRes.Data) > 0 {
-		buf.Write(openRes.Data)
-	}
-	if !openRes.EOF && openRes.HandleID != "" {
-		limit := peerlink.TransferChunkCap
-		if opts.Thumbnail {
-			limit = peerlink.MediaChunkSize
-		}
-		for {
+	data, err := relayPullChunks(host, "read peer media", openRes.Data, openRes.EOF || openRes.HandleID == "", MaxMediaBytes, expectedBytes,
+		"peer media response exceeds expected size", "peer media response exceeds size limit", "truncated stream", func() ([]byte, bool, error) {
 			var chunk peerlink.MediaReadRes
-			if err := rp.conn.Call(rctx, peerlink.MethodMediaRead, peerlink.MediaReadReq{
-				HandleID: openRes.HandleID,
-				Limit:    limit,
-			}, &chunk); err != nil {
-				return nil, mapRelayErr("read peer media", host, err)
-			}
-			if int64(buf.Len())+int64(len(chunk.Data)) > MaxMediaBytes || int64(buf.Len())+int64(len(chunk.Data)) > expectedBytes {
-				return nil, fmt.Errorf("%w: peer media response exceeds size limit", ErrInvalidInput)
-			}
-			if len(chunk.Data) > 0 {
-				buf.Write(chunk.Data)
-			}
-			if chunk.EOF {
-				break
-			}
-			if len(chunk.Data) == 0 {
-				return nil, fmt.Errorf("read peer media on %s: truncated stream", host)
-			}
-		}
+			err := rp.conn.Call(rctx, peerlink.MethodMediaRead, peerlink.MediaReadReq{HandleID: openRes.HandleID, Limit: limit}, &chunk)
+			return chunk.Data, chunk.EOF, err
+		})
+	if err != nil {
+		return nil, err
 	}
-	data := buf.Bytes()
 	if int64(len(data)) != expectedBytes {
 		return nil, fmt.Errorf("read peer media on %s: incomplete stream (%d/%d bytes)", host, len(data), expectedBytes)
 	}
@@ -1413,16 +1534,8 @@ func (s *Service) relayOpenMedia(ctx context.Context, host, remoteID, cleanReq, 
 		}
 	}
 	return &MediaFile{
-		Name:        safeName,
-		ContentType: mediaMIME,
-		Kind:        kind,
-		ModTime:     openRes.ModTime,
-		Reader: &relaySliceReadSeeker{
-			size:       openRes.Size,
-			sliceStart: sliceStart,
-			slice:      data,
-		},
-		Size: openRes.Size,
+		Name: safeName, ContentType: mediaMIME, Kind: kind, ModTime: openRes.ModTime, Size: openRes.Size,
+		Reader: &relaySliceReadSeeker{size: openRes.Size, sliceStart: sliceStart, slice: data},
 	}, nil
 }
 
@@ -1430,17 +1543,28 @@ func (s *Service) OpenRelayPTY(ctx context.Context, plan TerminalPlan, cols, row
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	host, remoteID, isPeer, err := splitPeerKey(plan.SessionID)
-	if err != nil || !isPeer {
-		return nil, fmt.Errorf("%w: invalid relay terminal session", ErrInvalidInput)
+	if err := checkTerminalPlanCapabilities(ctx, plan); err != nil {
+		return nil, err
 	}
-	expected, _ := plan.peerRelayConn.(*peerlink.Conn)
-	rp, err := s.requireExpectedRelayConn(host, expected)
+	cfg, err := s.loadCfg()
 	if err != nil {
 		return nil, err
 	}
-	st, err := rp.conn.OpenPTY(peerlink.PTYOpenReq{
-		SessionID:  remoteID,
+	r, peer, err := s.resolvePeerRouteInfo(cfg, plan.SessionID, checkPeerControl)
+	if err != nil {
+		return nil, err
+	}
+	expected, _ := plan.peerRelayConn.(*peerlink.Conn)
+	if !peer || !r.relay || r.conn != expected || r.host+"/"+r.id != plan.SessionID {
+		return nil, fmt.Errorf("%w: relay Session changed before attach", ErrNotFound)
+	}
+	rp, err := s.requireExpectedRelayConn(r.host, expected)
+	if err != nil {
+		return nil, err
+	}
+	st, err := rp.conn.OpenPTY(ctx, peerlink.PTYOpenReq{
+		SessionID:  r.id,
+		RunID:      plan.RunID,
 		Cols:       cols,
 		Rows:       rows,
 		Yolo:       plan.Options.Yolo,
@@ -1449,7 +1573,7 @@ func (s *Service) OpenRelayPTY(ctx context.Context, plan TerminalPlan, cols, row
 		AttachOnly: plan.Options.AttachOnly,
 	})
 	if err != nil {
-		return nil, mapRelayErr("open terminal", host, err)
+		return nil, mapRelayErr("open terminal", r.host, err)
 	}
 	return st, nil
 }
@@ -1467,12 +1591,7 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		return wire.Report{}, err
 	}
 	hostname, _ := os.Hostname()
-	harnesses := make([]string, 0, len(cfg.Harnesses))
-	for _, h := range cfg.Harnesses {
-		if h.Name != "" {
-			harnesses = append(harnesses, h.Name)
-		}
-	}
+	harnesses := configuredHarnessNames(cfg)
 	sessions := make([]wire.Session, 0, len(snap.Sessions))
 	// Native pane handles are deliberately absent from persisted Location
 	// history. Use observed live ownership, including pre-transcript Sessions.
@@ -1481,31 +1600,43 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		if sv.NonAgent || sv.Host != "" || sv.ID == "" || strings.Contains(sv.ID, "/") {
 			continue
 		}
-		if sv.State == state.Live && sv.LocationKey != "" {
-			liveByLoc[sv.LocationKey] = append(liveByLoc[sv.LocationKey], sv.ID)
+		if sv.State == state.Live {
+			for _, key := range sv.LocationKeys {
+				liveByLoc[key] = append(liveByLoc[key], sv.ID)
+			}
+			if !sv.Managed && sv.LocationKey != "" && !slices.Contains(sv.LocationKeys, sv.LocationKey) {
+				liveByLoc[sv.LocationKey] = append(liveByLoc[sv.LocationKey], sv.ID)
+			}
 		}
 		rt := state.Runtime{
-			State:       sv.State,
-			Activity:    sv.Activity,
-			DirExists:   sv.DirExists,
-			Yolo:        sv.Yolo,
-			YoloPending: sv.YoloPending,
-			YoloError:   sv.YoloError,
-			Waiting:     sv.Waiting,
-			Done:        sv.Done,
-			Failed:      sv.Failed,
-			TerminalAt:  sv.TerminalAt,
-			StoppedAt:   sv.StoppedAt,
+			State:        sv.State,
+			Activity:     sv.Activity,
+			DirExists:    sv.DirExists,
+			Yolo:         sv.Yolo,
+			YoloPending:  sv.YoloPending,
+			YoloError:    sv.YoloError,
+			Waiting:      sv.Waiting,
+			Done:         sv.Done,
+			Failed:       sv.Failed,
+			TerminalAt:   sv.TerminalAt,
+			StoppedAt:    sv.StoppedAt,
+			ManagedRunID: sv.ManagedRunID,
 		}
 		sessions = append(sessions, wire.Session{
-			Details:    sv.Details,
-			Runtime:    rt,
-			Format:     sv.Format,
-			Lifecycle:  state.Lifecycle(rt),
-			Ephemeral:  state.Ephemeral(sv.Parent),
-			IdleSince:  sv.Last,
-			LastOpened: sv.LastOpened,
-			ViewPaneID: sv.viewPaneID,
+			Details:         sv.Details,
+			Managed:         sv.Managed,
+			LocationKeys:    sv.LocationKeys,
+			ManagedLaunchID: sv.ManagedLaunchID,
+			Runtime:         rt,
+			Format:          sv.Format,
+			Lifecycle:       state.Lifecycle(rt),
+			Ephemeral:       state.Ephemeral(sv.Parent),
+			IdleSince:       sv.Last,
+			LastOpened:      sv.LastOpened,
+			ViewPaneID:      sv.viewPaneID,
+			ObservedOnly:    sv.ObservedOnly,
+
+			PreferredLocationKey: sv.PreferredLocationKey,
 		})
 	}
 	locs := make([]wire.Location, 0, len(snap.Locations))
@@ -1528,6 +1659,10 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 			Dirs:        slices.Clone(lv.Dirs),
 		})
 	}
+	peerCaps, peerCapsErr := cfg.PeerPolicy.EffectiveCapabilities()
+	if peerCapsErr != nil {
+		peerCaps = Capabilities{}
+	}
 	return wire.Report{
 		SchemaVersion: wire.SchemaVersion,
 		NodeID:        axdir.LoadOrCreateNodeID(cfg.NodeID),
@@ -1537,14 +1672,21 @@ func (s *Service) BuildLocalReport(ctx context.Context) (wire.Report, error) {
 		Locations:     locs,
 		Sessions:      sessions,
 		Capability: &wire.Capability{
-			AxVersion:     build.Version,
-			WireVersion:   wire.SchemaVersion,
-			Harnesses:     harnesses,
-			OS:            runtime.GOOS,
-			Shell:         cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
-			Mux:           mux.BackendName(m, cfg),
-			Headless:      m == nil || !m.Active(),
-			TernLocations: slices.Contains(snap.ActiveMuxes, "tern"),
+			AxVersion:       build.Version,
+			WireVersion:     wire.SchemaVersion,
+			AgentFeed:       broker.Available(),
+			StageDraft:      broker.Available(),
+			Harnesses:       harnesses,
+			OS:              runtime.GOOS,
+			Shell:           cmp.Or(cfg.Shell, strings.Join(shell.Prefix(), " ")),
+			Mux:             mux.BackendName(m, cfg),
+			Headless:        m == nil || !m.Active(),
+			TernLocations:   peerCaps.Has(ScopeLocationWrite) && slices.Contains(snap.ActiveMuxes, "tern"),
+			RexLocations:    peerCaps.Has(ScopeLocationWrite) && slices.Contains(snap.ActiveMuxes, "rex"),
+			RemoteLocations: peerCaps.Has(ScopeLocationWrite),
+			RemoteAXQL:      true,
+			AXQLSchema:      wire.AXQLSchemaVersion,
+			PeerScopes:      peerCaps.Scopes(),
 		},
 	}, nil
 }
@@ -1570,7 +1712,7 @@ func (s *Service) ImportForkIRLocal(ctx context.Context, req peerlink.ImportIRRe
 	if name := strings.TrimSpace(req.Name); name != "" {
 		conv.Source.Name = name
 	}
-	writeRes, err := convert.Write(conv, dstHarness, true)
+	writeRes, err := convert.Write(conv, dstHarness, forkAllowsLoss(req.AllowLoss))
 	if err != nil {
 		return peerlink.ImportIRRes{}, err
 	}
@@ -1629,9 +1771,12 @@ func (s *Service) ExportForkIRLocal(ctx context.Context, id, localDestination st
 	if err != nil {
 		return convert.Conversation{}, err
 	}
+	if err := checkForkSource(sess.ID, sess); err != nil {
+		return convert.Conversation{}, err
+	}
 	srcH, _ := lookupHarness(cfg.Harnesses, sess.Harness)
 	dst, _ := lookupHarness(cfg.Harnesses, localDestination)
-	conv, err := convert.LoadForForkTo(cmp.Or(srcH.Format, sess.Format, sess.Harness), sess, dst.Format)
+	conv, err := convert.LoadForForkTo(cfg, cmp.Or(srcH.Format, sess.Format, sess.Harness), sess, dst.Format)
 	if err != nil {
 		return convert.Conversation{}, err
 	}
@@ -1678,12 +1823,7 @@ func (s *Service) ListConnections(ctx context.Context) ([]ConnectionInfo, error)
 		localStatus = "gateway"
 		localMux = "none"
 	}
-	localHarnesses := make([]string, 0, len(cfg.Harnesses))
-	for _, h := range cfg.Harnesses {
-		if h.Name != "" {
-			localHarnesses = append(localHarnesses, h.Name)
-		}
-	}
+	localHarnesses := configuredHarnessNames(cfg)
 	out := []ConnectionInfo{{
 		Name:         "local",
 		Kind:         "local",
@@ -1747,44 +1887,18 @@ func (s *Service) ListConnections(ctx context.Context) ([]ConnectionInfo, error)
 		}
 		if rp := s.relay.get(name); rp != nil {
 			ci.ConnectedAt = rp.connectedAt
-			if rp.nodeID != "" {
-				ci.NodeID = rp.nodeID
-			}
-			if rp.cap.OS != "" {
-				ci.OS = rp.cap.OS
-			}
-			if rp.cap.AxVersion != "" {
-				ci.AxVersion = rp.cap.AxVersion
-			}
-			if rp.cap.Mux != "" {
-				ci.Mux = rp.cap.Mux
-			}
-			if len(rp.cap.Harnesses) > 0 {
-				ci.Harnesses = slices.Clone(rp.cap.Harnesses)
-			}
+			ci.NodeID = cmp.Or(rp.nodeID, ci.NodeID)
+			applyCapabilityToConnection(&ci, rp.cap)
 		}
 		if s.peers != nil {
 			s.peers.mu.Lock()
 			if e := s.peers.entries[name]; e != nil {
-				if e.nodeID != "" {
-					ci.NodeID = e.nodeID
-				}
+				ci.NodeID = cmp.Or(e.nodeID, ci.NodeID)
 				if !e.lastFetched.IsZero() {
 					ci.LastSeen = e.lastFetched
 				}
 				if e.capability != nil {
-					if e.capability.OS != "" {
-						ci.OS = e.capability.OS
-					}
-					if e.capability.AxVersion != "" {
-						ci.AxVersion = e.capability.AxVersion
-					}
-					if e.capability.Mux != "" {
-						ci.Mux = e.capability.Mux
-					}
-					if len(e.capability.Harnesses) > 0 {
-						ci.Harnesses = slices.Clone(e.capability.Harnesses)
-					}
+					applyCapabilityToConnection(&ci, *e.capability)
 				}
 			}
 			s.peers.mu.Unlock()
@@ -1794,4 +1908,11 @@ func (s *Service) ListConnections(ctx context.Context) ([]ConnectionInfo, error)
 	return out, nil
 }
 
-var _ io.Closer = (*MediaFile)(nil)
+func applyCapabilityToConnection(ci *ConnectionInfo, cap wire.Capability) {
+	ci.OS = cmp.Or(cap.OS, ci.OS)
+	ci.AxVersion = cmp.Or(cap.AxVersion, ci.AxVersion)
+	ci.Mux = cmp.Or(cap.Mux, ci.Mux)
+	if len(cap.Harnesses) > 0 {
+		ci.Harnesses = slices.Clone(cap.Harnesses)
+	}
+}

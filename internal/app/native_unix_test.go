@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/broker"
 	"github.com/agentswitch-org/ax/internal/config"
+	"github.com/agentswitch-org/ax/internal/harness"
 	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/agentswitch-org/ax/internal/meta"
 	"github.com/agentswitch-org/ax/internal/session"
@@ -36,7 +38,7 @@ func TestNewPiSessionFromStaleMuxPath(t *testing.T) {
 	if err := os.MkdirAll(shims, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(shims, "pi"), []byte("#!/bin/sh\nprintf '%s\\n' \"$AX_SESSION_ID\" \"$@\"\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(shims, "pi"), []byte("#!/bin/sh\nprintf '%s\\n' \"$AX_SESSION_ID\" \"$@\" > \"$HOME/pi.args\"\nprintf 'READY\\n'\nread -r line\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	// A hotkey starts AX with the mux server's PATH from before the upgrade.
@@ -51,11 +53,15 @@ func TestNewPiSessionFromStaleMuxPath(t *testing.T) {
 		t.Fatalf("expected one Pi launch, got %+v", m.opens)
 	}
 	launch := m.opens[0]
-	cmd := exec.Command("/bin/sh", "-c", launch.cmd)
-	cmd.Dir = launch.dir
-	out, err := cmd.CombinedOutput()
-	if want := launch.sessionID + "\n--session-id\n" + launch.sessionID + "\n"; err != nil || string(out) != want {
-		t.Fatalf("Pi launch: %v: %s", err, out)
+	if !broker.Available() {
+		t.Skip("managed PTY unavailable")
+	}
+	info := runManagedViewer(t, launch.cmd, launch.dir, launch.sessionID)
+	defer broker.Stop(t.Context(), info.ID, info.RunID)
+	data, err := os.ReadFile(filepath.Join(home, "pi.args"))
+	want := launch.sessionID + "\n--session-id\n" + launch.sessionID + "\n--extension\n" + axdir.StatePath("pi-tui", "route.ts") + "\n"
+	if err != nil || string(data) != want {
+		t.Fatalf("Pi launch: %v: %s", err, data)
 	}
 }
 
@@ -65,7 +71,7 @@ func TestMuxLaunchPathOnlyFallsBackForStaleMiseInstalls(t *testing.T) {
 	current := filepath.Join(mise, "installs", "tool", "current", "bin")
 	stale := filepath.Join(mise, "installs", "tool", "removed", "bin") + ":/usr/bin"
 	shims := filepath.Join(mise, "shims")
-	if got := muxLaunchPath(stale); got != stale {
+	if got := harness.MuxLaunchPath(stale); got != stale {
 		t.Fatalf("added missing shims directory: %q", got)
 	}
 	for _, dir := range []string{current, shims} {
@@ -74,11 +80,11 @@ func TestMuxLaunchPathOnlyFallsBackForStaleMiseInstalls(t *testing.T) {
 		}
 	}
 	for _, path := range []string{"", "/usr/bin", current, shims + ":" + stale} {
-		if got := muxLaunchPath(path); got != path {
+		if got := harness.MuxLaunchPath(path); got != path {
 			t.Errorf("unexpected change from %q to %q", path, got)
 		}
 	}
-	if got := muxLaunchPath(stale); got != stale+":"+shims {
+	if got := harness.MuxLaunchPath(stale); got != stale+":"+shims {
 		t.Errorf("expected shims after existing PATH entries, got %q", got)
 	}
 }
@@ -130,7 +136,19 @@ func TestNativeLauncherProcess(t *testing.T) {
 	}
 	h := config.Harness{Name: "fixture", ResumeArgv: []string{os.Args[0], "-test.run=^TestNativeHarnessProcess$", "--", "{id}", "{transcript}"}}
 	s := session.Session{Details: session.Details{ID: "native-fixture", Dir: os.Getenv("AX_NATIVE_DIR")}, File: "literal ' $(not-a-command) 界"}
-	if err := execSession(h, s, nil); err != nil {
+	if os.Getenv("AX_MANAGED_FIXTURE") == "1" {
+		if err := execSession(h, s, nil); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(99)
+	}
+	// Exercise the direct handoff independently of managed PTY support.
+	plan, err := resumePlan(h, s, nil)
+	if err == nil {
+		err = execNative(s.ID, plan)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -384,7 +402,7 @@ func TestStandalonePickerHandsTerminalToHarness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ready.PID != cmd.Process.Pid || ready.SessionID != id || ready.Cwd != canonical || ready.Cols != 120 || ready.Rows != 40 || len(ready.Args) != 2 || ready.Args[0] != id || ready.Args[1] != transcript {
+	if (ready.PID == cmd.Process.Pid) == broker.Available() || ready.SessionID != id || ready.Cwd != canonical || ready.Cols != 120 || ready.Rows != 40 || len(ready.Args) != 2 || ready.Args[0] != id || ready.Args[1] != transcript {
 		t.Fatalf("picker failed native handoff: %+v, picker PID %d", ready, cmd.Process.Pid)
 	}
 	if _, err := tty.Write([]byte{1, 'a'}); err != nil {
@@ -394,7 +412,12 @@ func TestStandalonePickerHandsTerminalToHarness(t *testing.T) {
 	if _, err := tty.Write([]byte{3}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 17 {
+	err = cmd.Wait()
+	if broker.Available() {
+		if err != nil {
+			t.Fatalf("viewer exit: %v", err)
+		}
+	} else if err == nil || cmd.ProcessState.ExitCode() != 17 {
 		t.Fatalf("native exit status was not preserved: %v / %v", err, cmd.ProcessState)
 	}
 }
@@ -421,11 +444,12 @@ func TestClaudeResumeLeavesTranscriptAndSidecarsInPlace(t *testing.T) {
 	}
 	h := harnessByName(config.Default().Harnesses)["claude"]
 	h.ResumeArgv[0] = os.Args[0]
-	old := execReplaceFn
-	t.Cleanup(func() { execReplaceFn = old })
+	old := execNativeFn
+	t.Cleanup(func() { execNativeFn = old })
 	called := false
-	execReplaceFn = func(path string, argv, env []string) error {
+	execNativeFn = func(id string, plan nativeCommand) error {
 		called = true
+		argv := plannedArgv(t, plan, true)
 		if len(argv) != 3 || argv[1] != "--resume" || argv[2] != transcript {
 			t.Fatalf("resume argv = %q", argv)
 		}

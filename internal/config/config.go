@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"os"
@@ -12,9 +13,132 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/agentswitch-org/ax/internal/notify"
+	"github.com/agentswitch-org/ax/internal/policy"
 	"github.com/agentswitch-org/ax/internal/shell"
 	"github.com/agentswitch-org/ax/internal/webtheme"
 )
+
+const (
+	DefaultAXQLMaxResultRows    = 5000
+	DefaultAXQLMaxUpdateRows    = 500
+	DefaultAXQLMaxPlacementRows = 20
+
+	MaxAllowedAXQLResultRows    = 100000
+	MaxAllowedAXQLUpdateRows    = 10000
+	MaxAllowedAXQLPlacementRows = 500
+)
+
+// AXQLConfig configures the picker worksheet and bounded AXQL execution.
+// Zero values use safe defaults.
+type AXQLConfig struct {
+	Editor           string `toml:"editor"`
+	MaxResultRows    int    `toml:"max_result_rows"`
+	MaxUpdateRows    int    `toml:"max_update_rows"`
+	MaxPlacementRows int    `toml:"max_placement_rows"`
+}
+
+func (a AXQLConfig) EffectiveMaxResultRows() int {
+	if a.MaxResultRows <= 0 {
+		return DefaultAXQLMaxResultRows
+	}
+	if a.MaxResultRows > MaxAllowedAXQLResultRows {
+		return MaxAllowedAXQLResultRows
+	}
+	return a.MaxResultRows
+}
+
+func (a AXQLConfig) EffectiveMaxUpdateRows() int {
+	if a.MaxUpdateRows <= 0 {
+		return DefaultAXQLMaxUpdateRows
+	}
+	if a.MaxUpdateRows > MaxAllowedAXQLUpdateRows {
+		return MaxAllowedAXQLUpdateRows
+	}
+	return a.MaxUpdateRows
+}
+
+func (a AXQLConfig) EffectiveMaxPlacementRows() int {
+	if a.MaxPlacementRows <= 0 {
+		return DefaultAXQLMaxPlacementRows
+	}
+	if a.MaxPlacementRows > MaxAllowedAXQLPlacementRows {
+		return MaxAllowedAXQLPlacementRows
+	}
+	return a.MaxPlacementRows
+}
+
+func (a AXQLConfig) Validate() error {
+	switch a.Editor {
+	case "", "auto", "nvim", "vim", "vi", "nano", "builtin":
+	default:
+		return fmt.Errorf("axql.editor must be auto, nvim, vim, vi, nano or builtin, got %q", a.Editor)
+	}
+	if a.MaxResultRows < 0 || a.MaxResultRows > MaxAllowedAXQLResultRows {
+		return fmt.Errorf("axql.max_result_rows must be between 0 and %d, got %d", MaxAllowedAXQLResultRows, a.MaxResultRows)
+	}
+	if a.MaxUpdateRows < 0 || a.MaxUpdateRows > MaxAllowedAXQLUpdateRows {
+		return fmt.Errorf("axql.max_update_rows must be between 0 and %d, got %d", MaxAllowedAXQLUpdateRows, a.MaxUpdateRows)
+	}
+	if a.MaxPlacementRows < 0 || a.MaxPlacementRows > MaxAllowedAXQLPlacementRows {
+		return fmt.Errorf("axql.max_placement_rows must be between 0 and %d, got %d", MaxAllowedAXQLPlacementRows, a.MaxPlacementRows)
+	}
+	return nil
+}
+
+// MCPConfig configures capability policy for the `ax mcp` stdio server (`[mcp]`).
+type MCPConfig struct {
+	ReadOnly bool     `toml:"read_only"`
+	Scopes   []string `toml:"scopes"`
+}
+
+func (m MCPConfig) EffectiveCapabilities() (policy.Capabilities, error) {
+	return policy.FromScopes(m.Scopes, m.ReadOnly)
+}
+
+func (m *MCPConfig) Validate() error {
+	parsed, err := policy.ParseScopes(m.Scopes)
+	if err != nil {
+		return fmt.Errorf("mcp.scopes: %w", err)
+	}
+	if len(m.Scopes) > 0 {
+		m.Scopes = parsed
+	}
+	return nil
+}
+
+// PeerPolicyConfig configures capability policy for inbound peer actions
+// (`[peer_policy]`).
+type PeerPolicyConfig struct {
+	ReadOnly             bool     `toml:"read_only"`
+	Scopes               []string `toml:"scopes"`
+	AllowRemoteLocations *bool    `toml:"allow_remote_locations"`
+}
+
+func (p PeerPolicyConfig) AllowRemoteLocationsOn() bool {
+	return p.AllowRemoteLocations == nil || *p.AllowRemoteLocations
+}
+
+func (p PeerPolicyConfig) EffectiveCapabilities() (policy.Capabilities, error) {
+	caps, err := policy.FromScopes(p.Scopes, p.ReadOnly)
+	if err != nil {
+		return policy.Capabilities{}, err
+	}
+	if p.AllowRemoteLocations != nil && !*p.AllowRemoteLocations {
+		caps = caps.Without(policy.ScopeLocationWrite)
+	}
+	return caps, nil
+}
+
+func (p *PeerPolicyConfig) Validate() error {
+	parsed, err := policy.ParseScopes(p.Scopes)
+	if err != nil {
+		return fmt.Errorf("peer_policy.scopes: %w", err)
+	}
+	if len(p.Scopes) > 0 {
+		p.Scopes = parsed
+	}
+	return nil
+}
 
 type Harness struct {
 	Name               string         `toml:"name"`
@@ -68,6 +192,27 @@ type Adapter struct {
 
 func (a Adapter) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
 
+func (a Adapter) Clone() Adapter {
+	a.Exec = slices.Clone(a.Exec)
+	a.Env = maps.Clone(a.Env)
+	if a.Enabled != nil {
+		v := *a.Enabled
+		a.Enabled = &v
+	}
+	return a
+}
+
+func CloneAdapters(adapters []Adapter) []Adapter {
+	if adapters == nil {
+		return nil
+	}
+	out := make([]Adapter, len(adapters))
+	for i, a := range adapters {
+		out[i] = a.Clone()
+	}
+	return out
+}
+
 // ServerConfig configures the optional `ax serve` HTTP/SSE API and Web Companion.
 type ServerConfig struct {
 	Listen         string          `toml:"listen"`
@@ -76,6 +221,7 @@ type ServerConfig struct {
 	LogLevel       string          `toml:"log_level"`
 	AllowRemote    bool            `toml:"allow_remote"`
 	ReadOnly       bool            `toml:"read_only"`
+	Scopes         []string        `toml:"scopes"`
 	NoTerminal     bool            `toml:"no_terminal"`
 	NoUI           bool            `toml:"no_ui"`
 	Poll           string          `toml:"poll"`
@@ -104,30 +250,32 @@ type ServerPeer struct {
 // ServerUser defines a local username + PBKDF2-SHA256 password hash entry for
 // `ax serve` (`[[server.user]]`).
 type ServerUser struct {
-	Username     string `toml:"username"`
-	PasswordHash string `toml:"password_hash"`
-	ReadOnly     bool   `toml:"read_only"`
+	Username     string   `toml:"username"`
+	PasswordHash string   `toml:"password_hash"`
+	ReadOnly     bool     `toml:"read_only"`
+	Scopes       []string `toml:"scopes"`
 }
 
 // ServerSSOConfig configures SSO for `ax serve` (`[server.sso]`), supporting
 // reverse-proxy trusted headers (such as oauth2-proxy + Entra ID or Tailscale)
 // and/or direct OAuth2/OIDC Authorization Code + PKCE callback login.
 type ServerSSOConfig struct {
-	Label           string   `toml:"label"`
-	Header          string   `toml:"header"`
-	LoginURL        string   `toml:"login_url"`
-	LogoutURL       string   `toml:"logout_url"`
-	AllowedUsers    []string `toml:"allowed_users"`
-	ReadOnlyUsers   []string `toml:"read_only_users"`
-	IssuerURL       string   `toml:"issuer_url"`
-	AuthorizeURL    string   `toml:"authorize_url"`
-	TokenURL        string   `toml:"token_url"`
-	UserInfoURL     string   `toml:"userinfo_url"`
-	ClientID        string   `toml:"client_id"`
-	ClientSecret    string   `toml:"client_secret"`
-	ClientSecretEnv string   `toml:"client_secret_env"`
-	CallbackURL     string   `toml:"callback_url"`
-	Scopes          []string `toml:"scopes"`
+	Label           string              `toml:"label"`
+	Header          string              `toml:"header"`
+	LoginURL        string              `toml:"login_url"`
+	LogoutURL       string              `toml:"logout_url"`
+	AllowedUsers    []string            `toml:"allowed_users"`
+	ReadOnlyUsers   []string            `toml:"read_only_users"`
+	UserScopes      map[string][]string `toml:"user_scopes"`
+	IssuerURL       string              `toml:"issuer_url"`
+	AuthorizeURL    string              `toml:"authorize_url"`
+	TokenURL        string              `toml:"token_url"`
+	UserInfoURL     string              `toml:"userinfo_url"`
+	ClientID        string              `toml:"client_id"`
+	ClientSecret    string              `toml:"client_secret"`
+	ClientSecretEnv string              `toml:"client_secret_env"`
+	CallbackURL     string              `toml:"callback_url"`
+	Scopes          []string            `toml:"scopes"`
 }
 
 // HasOIDC reports whether direct OAuth2/OIDC callback login is configured.
@@ -152,6 +300,7 @@ type Config struct {
 	LargeSkullFont     bool                  `toml:"large_skull_font"` // opt in only with the generated AX Badge terminal face
 	YoloIcon           string                `toml:"yolo_icon"`        // "", "nerd" (U+EF0E), "skull" (U+EE15), "plain" (U+2620+FE0E), or custom monochrome glyph
 	PopupVim           *bool                 `toml:"popup_vim"`
+	TernNativeChat     *bool                 `toml:"tern_native_chat"`
 	MuxBindingHistory  *bool                 `toml:"mux_binding_history"`
 	Layout             string                `toml:"layout"`
 	DefaultLocation    string                `toml:"default_location"`
@@ -167,6 +316,10 @@ type Config struct {
 	Keys               map[string]StringList `toml:"keys"`
 	Shell              string                `toml:"shell"`
 	Notify             notify.Config         `toml:"notify"`
+	AXQL               AXQLConfig            `toml:"axql"`
+	Picker             PickerConfig          `toml:"picker"`
+	MCP                MCPConfig             `toml:"mcp"`
+	PeerPolicy         PeerPolicyConfig      `toml:"peer_policy"`
 	Server             ServerConfig          `toml:"server"`
 	Advanced           AdvancedConfig        `toml:"advanced"`
 	Mux                string                `toml:"mux"`
@@ -185,6 +338,10 @@ type Config struct {
 }
 
 func (c Config) PopupVimOn() bool { return c.PopupVim == nil || *c.PopupVim }
+
+// TernNativeChatOn reports whether direct local Tern panes use AX's native TSP
+// rich chat viewer by default when capability verification succeeds.
+func (c Config) TernNativeChatOn() bool { return c.TernNativeChat == nil || *c.TernNativeChat }
 
 func (c Config) TagDelegatesOn() bool {
 	return c.Advanced.TagDelegates == nil || *c.Advanced.TagDelegates
@@ -311,6 +468,21 @@ func Load() (Config, error) {
 	if cfg.YankSeparator != "newline" && cfg.YankSeparator != "comma" {
 		return cfg, fmt.Errorf("yank_separator must be newline or comma, got %q", cfg.YankSeparator)
 	}
+	if err := cfg.AXQL.Validate(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.Picker.Validate(cfg.AXQL); err != nil {
+		return cfg, err
+	}
+	if err := cfg.MCP.Validate(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.PeerPolicy.Validate(); err != nil {
+		return cfg, err
+	}
+	if err := cfg.Server.ValidateScopes(); err != nil {
+		return cfg, err
+	}
 	userStores := map[string]bool{}
 	for _, raw := range user.Harnesses {
 		var fields struct {
@@ -384,6 +556,9 @@ func Load() (Config, error) {
 		if len(a.Exec) == 0 || strings.TrimSpace(a.Exec[0]) == "" {
 			return cfg, fmt.Errorf("adapter %q must specify a non-empty exec argv", a.Name)
 		}
+		if a.IsEnabled() && a.Kind == "mux" && a.Name == "rex" {
+			return cfg, fmt.Errorf(`Client adapter "rex" conflicts with built-in Rex; rename the external adapter and its references in mux or muxes, or disable it to use built-in Rex`)
+		}
 		a.Exec[0] = ExpandHome(strings.TrimSpace(a.Exec[0]))
 		key := a.Kind + ":" + a.Name
 		if seenAdapters[key] {
@@ -406,11 +581,7 @@ func Load() (Config, error) {
 	seenBackups := map[string]bool{}
 	for i := range cfg.Backups {
 		b := &cfg.Backups[i]
-		b.Name = strings.TrimSpace(b.Name)
-		b.URI = strings.TrimSpace(b.URI)
-		b.Region = strings.TrimSpace(b.Region)
-		b.Endpoint = strings.TrimSpace(b.Endpoint)
-		b.Profile = strings.TrimSpace(b.Profile)
+		trimAll(&b.Name, &b.URI, &b.Region, &b.Endpoint, &b.Profile)
 		if b.Name == "" {
 			return cfg, fmt.Errorf("backup entry must have a non-empty name")
 		}
@@ -440,16 +611,67 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+func trimAll(fields ...*string) {
+	for _, f := range fields {
+		*f = strings.TrimSpace(*f)
+	}
+}
+
+func isHTTPURL(raw string, forbidPath bool) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && (!forbidPath || u.Path == "")
+}
+
+// ValidateScopes validates all configured AX capability scope lists on
+// [server], [[server.user]], and [server.sso.user_scopes] (leaving OIDC
+// [server.sso].scopes untouched).
+func (s *ServerConfig) ValidateScopes() error {
+	if parsed, err := policy.ParseScopes(s.Scopes); err != nil {
+		return fmt.Errorf("server.scopes: %w", err)
+	} else if len(s.Scopes) > 0 {
+		s.Scopes = parsed
+	}
+	for i := range s.Users {
+		u := &s.Users[i]
+		if parsed, err := policy.ParseScopes(u.Scopes); err != nil {
+			label := fmt.Sprintf("server.user[%d].scopes", i)
+			if name := strings.TrimSpace(u.Username); name != "" {
+				label = fmt.Sprintf("server.user %q scopes", name)
+			}
+			return fmt.Errorf("%s: %w", label, err)
+		} else if len(u.Scopes) > 0 {
+			u.Scopes = parsed
+		}
+	}
+	if len(s.SSO.UserScopes) > 0 {
+		for _, user := range slices.Sorted(maps.Keys(s.SSO.UserScopes)) {
+			if strings.TrimSpace(user) == "" {
+				return fmt.Errorf("server.sso.user_scopes must not contain an empty user key")
+			}
+			scopes := s.SSO.UserScopes[user]
+			parsed, err := policy.ParseScopes(scopes)
+			if err != nil {
+				return fmt.Errorf("server.sso.user_scopes[%q]: %w", user, err)
+			}
+			if len(scopes) > 0 {
+				s.SSO.UserScopes[user] = parsed
+			}
+		}
+	}
+	return nil
+}
+
 // Validate validates the optional [server] configuration block. It is invoked
 // by `ax serve` so typos in optional server settings never block ordinary CLI
 // or TUI commands.
 func (s *ServerConfig) Validate() error {
-	s.Listen = strings.TrimSpace(s.Listen)
-	s.MetricsListen = strings.TrimSpace(s.MetricsListen)
-	s.Unix = strings.TrimSpace(s.Unix)
-	s.LogLevel = strings.ToLower(strings.TrimSpace(s.LogLevel))
-	s.Poll = strings.TrimSpace(s.Poll)
-	s.PublicURL = strings.TrimRight(strings.TrimSpace(s.PublicURL), "/")
+	if err := s.ValidateScopes(); err != nil {
+		return err
+	}
+	trimAll(&s.Listen, &s.MetricsListen, &s.Unix, &s.LogLevel, &s.Poll, &s.PublicURL, &s.PeerToken, &s.PeerTokenEnv, &s.Theme)
+	s.LogLevel = strings.ToLower(s.LogLevel)
+	s.PublicURL = strings.TrimRight(s.PublicURL, "/")
+	s.Theme = strings.ToLower(s.Theme)
 	switch s.LogLevel {
 	case "", "error", "info", "debug":
 	default:
@@ -470,11 +692,8 @@ func (s *ServerConfig) Validate() error {
 			return fmt.Errorf("server.poll must be a positive duration, got %q", s.Poll)
 		}
 	}
-	if s.PublicURL != "" {
-		u, err := url.Parse(s.PublicURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("server.public_url must be a valid http(s) URL, got %q", s.PublicURL)
-		}
+	if s.PublicURL != "" && !isHTTPURL(s.PublicURL, false) {
+		return fmt.Errorf("server.public_url must be a valid http(s) URL, got %q", s.PublicURL)
 	}
 	for i, raw := range s.TrustedProxies {
 		entry := strings.TrimSpace(raw)
@@ -490,23 +709,18 @@ func (s *ServerConfig) Validate() error {
 	}
 	for i, raw := range s.TrustedOrigins {
 		origin := strings.TrimRight(strings.TrimSpace(raw), "/")
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" {
+		if !isHTTPURL(origin, true) {
 			return fmt.Errorf("server.trusted_origins[%d] must be an origin like https://host, got %q", i, raw)
 		}
 		s.TrustedOrigins[i] = origin
 	}
-	s.PeerToken = strings.TrimSpace(s.PeerToken)
-	s.PeerTokenEnv = strings.TrimSpace(s.PeerTokenEnv)
 	if s.PeerTokenEnv != "" && !isValidEnvName(s.PeerTokenEnv) {
 		return fmt.Errorf("server.peer_token_env has invalid env name %q", s.PeerTokenEnv)
 	}
 	seenPeers := map[string]bool{}
 	for i := range s.Peers {
 		p := &s.Peers[i]
-		p.Name = strings.TrimSpace(p.Name)
-		p.Token = strings.TrimSpace(p.Token)
-		p.TokenEnv = strings.TrimSpace(p.TokenEnv)
+		trimAll(&p.Name, &p.Token, &p.TokenEnv)
 		if p.Name == "" || len(p.Name) > 64 || strings.EqualFold(p.Name, "local") || strings.HasPrefix(p.Name, "-") || strings.ContainsAny(p.Name, "/\\\x00\r\n\t ") {
 			return fmt.Errorf("server.peer[%d] has invalid name %q", i, p.Name)
 		}
@@ -528,8 +742,7 @@ func (s *ServerConfig) Validate() error {
 	seenUsers := map[string]bool{}
 	for i := range s.Users {
 		u := &s.Users[i]
-		u.Username = strings.TrimSpace(u.Username)
-		u.PasswordHash = strings.TrimSpace(u.PasswordHash)
+		trimAll(&u.Username, &u.PasswordHash)
 		if u.Username == "" {
 			return fmt.Errorf("server.user[%d] must have a non-empty username", i)
 		}
@@ -543,30 +756,14 @@ func (s *ServerConfig) Validate() error {
 		seenUsers[key] = true
 	}
 	sso := &s.SSO
-	sso.Label = strings.TrimSpace(sso.Label)
-	sso.Header = strings.TrimSpace(sso.Header)
-	sso.LoginURL = strings.TrimSpace(sso.LoginURL)
-	sso.LogoutURL = strings.TrimSpace(sso.LogoutURL)
-	sso.IssuerURL = strings.TrimRight(strings.TrimSpace(sso.IssuerURL), "/")
-	sso.AuthorizeURL = strings.TrimSpace(sso.AuthorizeURL)
-	sso.TokenURL = strings.TrimSpace(sso.TokenURL)
-	sso.UserInfoURL = strings.TrimSpace(sso.UserInfoURL)
-	sso.ClientID = strings.TrimSpace(sso.ClientID)
-	sso.ClientSecret = strings.TrimSpace(sso.ClientSecret)
-	sso.ClientSecretEnv = strings.TrimSpace(sso.ClientSecretEnv)
-	sso.CallbackURL = strings.TrimSpace(sso.CallbackURL)
+	trimAll(&sso.Label, &sso.Header, &sso.LoginURL, &sso.LogoutURL, &sso.IssuerURL, &sso.AuthorizeURL, &sso.TokenURL, &sso.UserInfoURL, &sso.ClientID, &sso.ClientSecret, &sso.ClientSecretEnv, &sso.CallbackURL)
+	sso.IssuerURL = strings.TrimRight(sso.IssuerURL, "/")
 	if sso.HasHeader() && len(s.TrustedProxies) == 0 {
 		return fmt.Errorf("server.sso.header requires explicit server.trusted_proxies CIDRs/IPs")
 	}
-	for _, pair := range []struct{ name, val string }{
-		{"login_url", sso.LoginURL},
-		{"logout_url", sso.LogoutURL},
-	} {
-		if pair.val == "" {
-			continue
-		}
-		if !isSafeAuthRedirectURL(pair.val) {
-			return fmt.Errorf("server.sso.%s must be a safe relative path or http(s) URL, got %q", pair.name, pair.val)
+	for _, pair := range [][2]string{{"login_url", sso.LoginURL}, {"logout_url", sso.LogoutURL}} {
+		if pair[1] != "" && !isSafeAuthRedirectURL(pair[1]) {
+			return fmt.Errorf("server.sso.%s must be a safe relative path or http(s) URL, got %q", pair[0], pair[1])
 		}
 	}
 	if sso.HasOIDC() {
@@ -576,22 +773,15 @@ func (s *ServerConfig) Validate() error {
 		if sso.IssuerURL == "" && (sso.AuthorizeURL == "" || sso.TokenURL == "") {
 			return fmt.Errorf("server.sso requires issuer_url or both authorize_url and token_url")
 		}
-		for _, pair := range []struct{ name, val string }{
-			{"issuer_url", sso.IssuerURL},
-			{"authorize_url", sso.AuthorizeURL},
-			{"token_url", sso.TokenURL},
-			{"userinfo_url", sso.UserInfoURL},
-			{"callback_url", sso.CallbackURL},
+		for _, pair := range [][2]string{
+			{"issuer_url", sso.IssuerURL}, {"authorize_url", sso.AuthorizeURL},
+			{"token_url", sso.TokenURL}, {"userinfo_url", sso.UserInfoURL}, {"callback_url", sso.CallbackURL},
 		} {
-			if pair.val == "" {
-				continue
-			}
-			if !isSecureOrLoopbackURL(pair.val) {
-				return fmt.Errorf("server.sso.%s must be an https:// URL (or loopback http:// for local dev), got %q", pair.name, pair.val)
+			if pair[1] != "" && !isSecureOrLoopbackURL(pair[1]) {
+				return fmt.Errorf("server.sso.%s must be an https:// URL (or loopback http:// for local dev), got %q", pair[0], pair[1])
 			}
 		}
 	}
-	s.Theme = strings.ToLower(strings.TrimSpace(s.Theme))
 	if s.Theme != "" && !webtheme.ValidProfileID(s.Theme) {
 		return fmt.Errorf("server.theme must be a valid theme profile id, got %q", s.Theme)
 	}
@@ -606,10 +796,7 @@ func isValidEnvName(name string) bool {
 		c := name[i]
 		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
 		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isLetter {
-			return false
-		}
-		if !isLetter && !isDigit {
+		if !isLetter && (i == 0 || !isDigit) {
 			return false
 		}
 	}
@@ -623,8 +810,7 @@ func isSafeAuthRedirectURL(raw string) bool {
 	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") && !strings.HasPrefix(raw, "/\\") {
 		return true
 	}
-	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return isHTTPURL(raw, false)
 }
 
 func isSecureOrLoopbackURL(raw string) bool {
@@ -647,18 +833,17 @@ func isSecureOrLoopbackURL(raw string) bool {
 }
 
 func ExpandHome(p string) string {
-	if p == "~" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			return home
-		}
+	if p != "~" && !(len(p) > 1 && p[0] == '~' && (p[1] == '/' || p[1] == '\\')) {
 		return p
 	}
-	if len(p) > 1 && p[0] == '~' && (p[1] == '/' || p[1] == '\\') {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			return filepath.Join(home, p[2:])
-		}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
 	}
-	return p
+	if p == "~" {
+		return home
+	}
+	return filepath.Join(home, p[2:])
 }
 
 func DirExists(p string) bool {

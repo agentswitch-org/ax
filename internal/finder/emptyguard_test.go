@@ -16,7 +16,7 @@ func TestEmptyStateFilterDoesNotBroadenResults(t *testing.T) {
 		archive  retention.ArchiveFilter
 		archived bool
 	}{
-		{"Live", scopeLive, retention.ActiveOnly, false},
+		{"Live top-level", scopeLive, retention.ActiveOnly, false},
 		{"Live + subagents", scopeLiveAll, retention.ActiveOnly, false},
 		{"Subagents", scopeSubagents, retention.ActiveOnly, false},
 		{"Needs you", scopeNeedsYou, retention.ActiveOnly, false},
@@ -44,7 +44,7 @@ func TestEmptyStateFilterDoesNotBroadenResults(t *testing.T) {
 				t.Fatal("empty table shows reset instructions")
 			}
 			p.resetView()
-			if len(p.matches) != 1 || p.stateLabel() != "All" {
+			if len(p.matches) != 1 || p.stateLabel() != "Top-level" {
 				t.Fatal("reset did not restore all sessions")
 			}
 		})

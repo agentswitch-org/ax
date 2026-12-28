@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -65,6 +66,53 @@ func TestOpenCodeInlinePluginAndGlobalHook(t *testing.T) {
 	}
 	if err := installOpenCodeHook(); err == nil {
 		t.Fatal("installer overwrote a user plugin")
+	}
+}
+
+func TestOpenCodeIdentityRespectsLaunchAndProjectSettings(t *testing.T) {
+	root := isolate(t)
+	h := harnessByName(config.Default().Harnesses)["opencode"]
+	for _, key := range []string{openCodeCLIEnv, "OPENCODE_CONFIG_DIR", "OPENCODE_CLI_CONFIG", "OPENCODE_TUI_CONFIG"} {
+		t.Setenv(key, "")
+	}
+	unchanged := func(argv, env []string) {
+		t.Helper()
+		p := nativeCommand{Dir: root, Argv: argv, Env: slices.Clone(env)}
+		prepareOpenCode(h, &p)
+		if !slices.Equal(p.Env, env) {
+			t.Fatalf("changed %q environment: %q -> %q", argv, env, p.Env)
+		}
+	}
+	argv := []string{"opencode", "--model", "fixture", "--auto"}
+	unchanged([]string{"opencode", "serve"}, nil)
+	unchanged([]string{"opencode", "run", "hello"}, nil)
+	unchanged(argv, []string{"OPENCODE_DB=selected", openCodeCLIEnv + `={"plugins":["user"]}`})
+	unchanged(argv, []string{"OPENCODE_CONFIG_DIR=" + root})
+	t.Setenv("OPENCODE_TUI_CONFIG", filepath.Join(root, "custom.json"))
+	unchanged(argv, nil)
+	t.Setenv("OPENCODE_TUI_CONFIG", "")
+	for _, dir := range []string{openCodeConfigDir(), filepath.Join(root, ".opencode")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"cli.jsonc", "tui.json", "tui.jsonc"} {
+			path := filepath.Join(dir, name)
+			for _, data := range []string{`{"plugins":["user"]}`, `{"pl\u0075gins":["user"]}`} {
+				if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+				unchanged(argv, nil)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p := nativeCommand{Dir: root, Argv: argv, Env: []string{"OPENCODE_DB=selected"}}
+	prepareOpenCode(h, &p)
+	prepareOpenCode(h, &p)
+	if len(p.Env) != 2 || p.Env[0] != "OPENCODE_DB=selected" || !strings.HasPrefix(p.Env[1], openCodeCLIEnv+"=") {
+		t.Fatalf("expected one scoped plugin alongside the selected database: %q", p.Env)
 	}
 }
 

@@ -99,11 +99,11 @@ func TestPreviousStubUpgrade(t *testing.T) {
 	home := sandbox(t)
 	path := filepath.Join(home, ".agents", "skills", "ax", "SKILL.md")
 	run(t, 0, "setup")
-	for _, old := range []string{previousStub, "!" + previousStub[1:]} {
+	for _, old := range []string{previousStub, preQueryStub, preQueryUpperStub(), preLocationStub, preClientStub, "!" + previousStub[1:], "!" + preQueryStub[1:], "!" + preLocationStub[1:], "!" + preClientStub[1:]} {
 		if err := os.WriteFile(path, []byte(old), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if old == previousStub {
+		if old == previousStub || old == preQueryStub || old == preQueryUpperStub() || old == preLocationStub || old == preClientStub {
 			if rows(t, 0, "status")[path] != "outdated" || rows(t, 0, "setup", "--dry-run")[path] != "would-update" {
 				t.Fatal("previous stub not recognized")
 			}
@@ -213,10 +213,24 @@ func TestRemovalLeavesSiblingFiles(t *testing.T) {
 func TestEmbeddedGuideCoversLiveTerminalHandoff(t *testing.T) {
 	sandbox(t)
 	guide := run(t, 0, "show")
-	for _, command := range []string{"ax preview PANE_ID", "ax antigravity --prompt-interactive", "ax read ID --since N"} {
+	for _, command := range []string{
+		"ax preview PANE_ID",
+		"ax agy -i",
+		"--prompt-interactive",
+		"ax read ID --since N",
+		"ax read ID --follow --from-now --active",
+		"integrations/zsh/ax.zsh",
+		"reachable parents within the invoking client",
+		"always stays inline",
+		"separate from the\n  Client shortcut",
+		"positioned TUIs stay left-aligned",
+	} {
 		if !strings.Contains(guide, command) {
 			t.Errorf("ax skill show missing %q", command)
 		}
+	}
+	if strings.Contains(guide, "Shell `ax pick` stays inline") {
+		t.Errorf("ax skill show still claims direct shell ax pick always stays inline")
 	}
 }
 
@@ -228,9 +242,27 @@ func TestEmbeddedGuideCoversCoordination(t *testing.T) {
 		`any(.labels[]?; test("^ax[.]parent=.+")) | not`, `Session: not linked`, `one writer per checkout`, `commit or changed files`,
 		`ax current --json`, `.source == "origin"`, `ax new --detach --parent`, `ax.parent=ID`,
 		`ax read ID --since N |`, `.turns[]?`, `.role == "user"`, `.role == "assistant"`, `user-turn echo`,
+		`ax mcp [--read-only]`, `batch:write`, `remote:write`, `ON '<host>'`, `axqlr1.`,
+		`session_locations`, `session_activity`, `location_occupancy`, `host_summary`,
+		`kind = 'concrete'`, `QUALIFY ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp DESC NULLS LAST, m.seq DESC) = 1`,
+		`GROUP BY harness`, `Prefer Location`,
+		`Programmable TUI picker controls & named views`, `[[picker.state]]`, `[[picker.filter]]`, `[[picker.group]]`, `[[picker.panes]]`, `[[picker.view]]`, `default_view`,
+		`Filters`, `AXQL views`, `AXQL View Controls`, `hosts_overview`, `picker-local and local-only`, `process basename only`, `never auto-run on startup`,
+		`one explicit peer`, `Client scope`,
 	} {
 		if !strings.Contains(guide, fragment) {
 			t.Errorf("ax skill show missing %q", fragment)
+		}
+	}
+	for _, legacy := range []string{
+		`WHERE live AND is_target`,
+		`SELECT key, last_user_timestamp`,
+		`last_sender_session_id`,
+		`Preferred Target`,
+		`visible Target`,
+	} {
+		if strings.Contains(guide, legacy) {
+			t.Errorf("ax skill show still contains legacy fragment %q", legacy)
 		}
 	}
 }

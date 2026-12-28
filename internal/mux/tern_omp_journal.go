@@ -17,12 +17,14 @@ type ternJournalQuery struct {
 }
 
 type ternJournalInspection struct {
-	Panes []struct {
-		Pane                uint64
-		Hibernated, Working bool
-		Exited              *int
-		File                string `json:"omp_session_file"`
-	}
+	Panes []ternJournalPane
+}
+
+type ternJournalPane struct {
+	Pane                uint64
+	Hibernated, Working bool
+	Exited              *int
+	File                string `json:"omp_session_file"`
 }
 
 // TernOMPReadInventory narrows foreground probes for display only. A native
@@ -87,91 +89,132 @@ type TernJournalReport struct {
 	Path, ManagedDir string
 	Working          bool
 	started          time.Time
+	window           ternMux
+	instance         string
+	block            uint64
+	pid              int
 }
 
 func TernOMPJournal(ctx context.Context, m Multiplexer, p Pane) (TernJournalReport, bool) {
-	if ctx.Err() != nil || p.Agent != "omp" || p.Dead || p.Shell() || p.PID <= 1 || p.SessionVerified || p.SessionID != "" || p.Tag != "" || !p.Location.IsTarget() {
-		return TernJournalReport{}, false
+	report := TernOMPJournalReports(ctx, m, []Pane{p})[p.ID]
+	return report, report.Foreground(ctx)
+}
+
+// TernOMPJournalReports takes one daemon inspection and one ls per window.
+// The result is for one side of a single observation only. It is not proof
+// without per-block Foreground checks and a second, independent snapshot.
+func TernOMPJournalReports(ctx context.Context, m Multiplexer, panes []Pane) map[string]TernJournalReport {
+	if ctx.Err() != nil {
+		return nil
 	}
-	if c, ok := m.(*compositeMux); ok {
-		owner, loc, ok := unwrapCompositeLocation(p.Location)
-		member, found := c.memberByName(owner)
-		if !ok || owner != "tern" || !found || !strings.HasPrefix(p.ID, "tern"+compositeSep) {
-			return TernJournalReport{}, false
+	composite, wrapped := m.(*compositeMux)
+	if wrapped {
+		member, ok := composite.memberByName("tern")
+		if !ok {
+			return nil
 		}
-		m, p.Location, p.ID = member.backend, loc, strings.TrimPrefix(p.ID, "tern"+compositeSep)
+		m = member.backend
 	}
-	if !strings.HasPrefix(p.Location.Instance, "tern:") {
-		return TernJournalReport{}, false
-	}
-	// inspect is daemon-wide. Resolve the window and journal from the same
-	// response, then bind its block via window-specific ls and process.
-	started := live.ProcessStartedAt(p.PID)
-	if started.IsZero() {
-		return TernJournalReport{}, false
-	}
-	var t ternMux
-	var raw []byte
-	switch backend := m.(type) {
-	case ternMux:
-		t = backend
-	case *probedTern:
-		windows, inspection, err := backend.inspect(ctx)
-		if err != nil {
-			return TernJournalReport{}, false
-		}
-		t, err = resolveTernWindow(windows, p.Location.Instance)
-		if err != nil {
-			return TernJournalReport{}, false
-		}
-		raw = inspection
-	default:
-		return TernJournalReport{}, false
-	}
-	s, err := t.snapshotContext(ctx)
-	if err != nil {
-		return TernJournalReport{}, false
-	}
-	loc, block, err := s.find(p.ID)
-	if err != nil || loc.Key() != p.Location.Key() {
-		return TernJournalReport{}, false
-	}
-	if raw == nil {
-		raw, err = t.output(ctx, "inspect")
-		if err != nil {
-			return TernJournalReport{}, false
-		}
-	}
-	var info ternJournalInspection
-	if json.Unmarshal(raw, &info) != nil {
-		return TernJournalReport{}, false
-	}
-	var report TernJournalReport
-	for _, pane := range info.Panes {
-		if pane.Pane != block.ID {
+	birth := make(map[string]time.Time, len(panes))
+	for _, p := range panes {
+		if _, duplicate := birth[p.ID]; duplicate || p.Agent != "omp" || p.Dead || p.Shell() || p.PID <= 1 || p.SessionVerified || p.SessionID != "" || p.Tag != "" || !p.Location.IsTarget() {
+			birth[p.ID] = time.Time{}
 			continue
 		}
-		if report.Path != "" || pane.Hibernated || pane.Exited != nil || !filepath.IsAbs(pane.File) || filepath.Clean(pane.File) != pane.File {
-			return TernJournalReport{}, false
+		birth[p.ID] = live.ProcessStartedAt(p.PID)
+	}
+	var windows []ternMux
+	var raw []byte
+	var err error
+	switch backend := m.(type) {
+	case ternMux:
+		windows = []ternMux{backend}
+		raw, err = backend.output(ctx, "inspect")
+	case *probedTern:
+		windows, raw, err = backend.inspect(ctx)
+	default:
+		return nil
+	}
+	reports := make(map[string]TernJournalReport, len(panes))
+	var info ternJournalInspection
+	if err != nil || json.Unmarshal(raw, &info) != nil {
+		return reports
+	}
+	byBlock := make(map[uint64]ternJournalPane, len(info.Panes))
+	for _, pane := range info.Panes {
+		if _, duplicate := byBlock[pane.Pane]; duplicate || pane.Hibernated || pane.Exited != nil ||
+			!filepath.IsAbs(pane.File) || filepath.Clean(pane.File) != pane.File {
+			byBlock[pane.Pane] = ternJournalPane{}
+			continue
 		}
-		report.Path, report.Working = pane.File, pane.Working
+		byBlock[pane.Pane] = pane
 	}
-	if report.Path == "" {
-		return TernJournalReport{}, false
+	type windowSnapshot struct {
+		t ternMux
+		s *ternSnapshot
 	}
-	raw, err = t.output(ctx, "process", ternID(block.ID))
+	snapshots := make(map[string]windowSnapshot)
+	for _, p := range panes {
+		if ctx.Err() != nil {
+			return nil
+		}
+		id := p.ID
+		started := birth[id]
+		if started.IsZero() {
+			continue
+		}
+		if wrapped {
+			owner, loc, ok := unwrapCompositeLocation(p.Location)
+			if !ok || owner != "tern" || !strings.HasPrefix(p.ID, "tern"+compositeSep) {
+				continue
+			}
+			p.Location, p.ID = loc, strings.TrimPrefix(p.ID, "tern"+compositeSep)
+		}
+		instance := p.Location.Instance
+		if !strings.HasPrefix(instance, "tern:") {
+			continue
+		}
+		w, found := snapshots[instance]
+		if !found {
+			if t, err := resolveTernWindow(windows, instance); err == nil {
+				w.t = t
+				w.s, _ = t.snapshotContext(ctx)
+			}
+			snapshots[instance] = w
+		}
+		if w.s == nil || w.s.instance != instance {
+			continue
+		}
+		loc, block, err := w.s.find(p.ID)
+		pane := byBlock[block.ID]
+		if err != nil || loc.Key() != p.Location.Key() || pane.File == "" {
+			continue
+		}
+		if !started.Equal(live.ProcessStartedAt(p.PID)) {
+			continue
+		}
+		reports[id] = TernJournalReport{
+			Path: pane.File, Working: pane.Working, ManagedDir: filepath.Join(filepath.Dir(w.t.socket), "omp"),
+			started: started, window: w.t, instance: instance, block: block.ID, pid: p.PID,
+		}
+	}
+	return reports
+}
+
+// Foreground never shares a process result between panes or across a read.
+func (r TernJournalReport) Foreground(ctx context.Context) bool {
+	if r.started.IsZero() || ctx.Err() != nil {
+		return false
+	}
+	raw, err := r.window.output(ctx, "process", ternID(r.block))
 	var proc struct {
 		Pane       uint64
 		Group      int
 		Foreground struct{ PID int }
 	}
-	if err != nil || json.Unmarshal(raw, &proc) != nil || proc.Pane != block.ID || proc.Group != p.PID || proc.Foreground.PID != p.PID {
-		return TernJournalReport{}, false
+	if err != nil || json.Unmarshal(raw, &proc) != nil || proc.Pane != r.block || proc.Group != r.pid || proc.Foreground.PID != r.pid {
+		return false
 	}
-	if inst, err := t.instance(); err != nil || inst != s.instance || !started.Equal(live.ProcessStartedAt(p.PID)) || ctx.Err() != nil {
-		return TernJournalReport{}, false
-	}
-	report.started = started
-	report.ManagedDir = filepath.Join(filepath.Dir(t.socket), "omp")
-	return report, true
+	inst, err := r.window.instance()
+	return err == nil && inst == r.instance && r.started.Equal(live.ProcessStartedAt(r.pid)) && ctx.Err() == nil
 }

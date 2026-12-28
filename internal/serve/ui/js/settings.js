@@ -1,7 +1,8 @@
-import { $, S, activeThemeProfile, api, axVersion, esc, flash, isMobile, isSafeAuthURL, isValidCSSColor, keyFor, profileForAppearance, randomEligibleProfiles, saveLayoutPref, sessionHost, systemAppearance, tildeTail } from "./state.js";
-import { render, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
+import { $, S, activeThemeProfile, ax, axVersion, esc, flash, isMobile, isSafeAuthURL, isStatelessGateway, isValidCSSColor, keyFor, profileForAppearance, randomEligibleProfiles, saveLayoutPref, systemAppearance, tildeTail } from "./state.js";
+import { sessionHost } from "./client-api.js";
+import { render, renderNavbar, renderSessions, rollRandomTheme, selectThemeProfile, setThemeAutoMode, setThemeRandomMode } from "./sessions.js";
 import { closeModal, openColumnsModal, openHelpModal, showModal } from "./modals.js";
-import { showAuthGate } from "./events.js";
+import { connectSSE, resetAuthClientState, showAuthGate, syncAuthHealth } from "./events.js";
 
 const sections = { general: "General", connections: "Connections", appearance: "Appearance", about: "About" };
 const paths = {
@@ -23,7 +24,7 @@ function icon(name) {
 // Use it for a quick first paint, never to guess a connection type or total.
 function snapshotConnections() {
   const snap = S.snap || {}, peers = snap.peer_status || {};
-  const list = [{ name: "local", kind: "local", status: snap.mux === "none" ? "gateway" : "online" }];
+  const list = [{ name: "local", kind: "local", status: isStatelessGateway() ? "gateway" : "online" }];
   for (const name of new Set([...(snap.hosts || []), ...Object.keys(peers)])) {
     if (!name || name === "local" || ["self", "duplicate"].includes(peers[name])) continue;
     list.push({ name, status: peers[name] || "checking" });
@@ -53,7 +54,7 @@ export async function refreshSettingsConnections(m, opening = false) {
   const completed = new Map([...m.checks].filter(([, check]) => !check.loading));
   if (opening || m.tab === "connections") renderSettingsModal();
   try {
-    const data = await api("/api/v1/hosts", { timeoutMs: 8000, signal: m.requests.signal });
+    const data = await ax.hosts({ signal: m.requests.signal });
     if (S.modal !== m) return;
     if (!Array.isArray(data?.connections)) throw new Error("Missing connection list");
     for (const [name, check] of m.checks) {
@@ -88,7 +89,7 @@ async function checkConnection(m, c) {
   m.checks.set(c.name, check);
   renderSettingsModal();
   try {
-    const res = await api(`/api/v1/hosts/${encodeURIComponent(c.name)}/check`, { timeoutMs: 6500, signal: m.requests.signal });
+    const res = await ax.checkHost(c.name, { signal: m.requests.signal });
     if (res?.online === true && res.host === c.name) {
       const current = m.connections.find(item => item.name === c.name);
       if (current?.node_id && res.node_id && current.node_id !== res.node_id) {
@@ -158,7 +159,7 @@ function computerRow(m, c) {
   const agents = { claude: "Claude Code", pi: "Pi", codex: "Codex", opencode: "OpenCode", grok: "Grok", agy: "Antigravity", antigravity: "Antigravity" };
   const info = facts([
     ["Connection", via], ["AgentSwitch", c.ax_version],
-    ["Total Sessions", showCounts ? c.sessions : null], ["Live Targets", showCounts ? c.locations : null],
+    ["Total Sessions", showCounts ? c.sessions : null], ["Live Locations", showCounts ? c.locations : null],
     ["Configured agents", c.harnesses?.map(h => Object.hasOwn(agents, h) ? agents[h] : h).join(", ")],
     ["Connected since", dateLabel(c.connected_at)], ["Last seen", online && dateLabel(c.last_seen)],
     ["Last check", dateLabel(check?.time)],
@@ -286,27 +287,31 @@ async function signOut(m) {
   m.signingOut = true;
   renderSettingsModal();
   try {
-    const res = await api("/api/v1/auth/logout", { method: "POST", progress: "Signing out…", timeoutMs: 12000 });
+    const res = await ax.logout({ progress: "Signing out…" });
     if (res?.logout_url && isSafeAuthURL(res.logout_url)) {
-      closeModal();
-      S.es?.close();
-      S.es = null;
+      resetAuthClientState();
+      S.authIdentity = null;
       location.assign(res.logout_url);
       return;
     }
-    const h = await api("/api/v1/health", { progress: "Checking sign-out…", timeoutMs: 8000 });
+    const h = await ax.health({ progress: "Checking sign-out…" });
     S.authMethods = h.auth_methods || S.authMethods;
-    S.authRequired = !!h.auth_required;
-    S.authIdentity = h.identity || null;
-    S.canLogout = !!h.can_logout;
-    if (h.authenticated) {
-      flash("You’re still signed in through your browser or server.", true);
+    if (!h.authenticated) {
+      S.authRequired = !!h.auth_required;
+      S.canLogout = !!h.can_logout;
+      showAuthGate(S.authMethods);
       return;
     }
-    closeModal();
-    S.es?.close();
-    S.es = null;
-    showAuthGate(S.authMethods);
+    const changed = syncAuthHealth(h);
+    if (changed) {
+      if (h.boot_id) S.bootId = h.boot_id;
+      renderNavbar();
+      renderSessions();
+      if (!document.hidden) connectSSE();
+      flash("Signed in under a different account.", true);
+      return;
+    }
+    flash("You’re still signed in through your browser or server.", true);
   } catch (err) {
     flash(err.message, true);
   } finally {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/caller"
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/shell"
@@ -109,34 +110,6 @@ func (s *Service) ListHosts(ctx context.Context) ([]string, error) {
 	return s.configuredHostNamesWithRelay(cfg), nil
 }
 
-func configuredHostNames(cfg config.Config) []string {
-	hosts := cfg.Hosts
-	out := make([]string, 0, len(hosts)+1)
-	out = append(out, "local")
-	for _, h := range hosts {
-		name := strings.TrimSpace(h.Name)
-		if name != "" && !strings.EqualFold(name, "local") && !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-func visibleHostNames(cfg config.Config, peerStatus map[string]string) []string {
-	all := configuredHostNames(cfg)
-	out := make([]string, 0, len(all))
-	for _, name := range all {
-		if name != "local" {
-			st := peerStatus[name]
-			if st == "self" || st == "duplicate" {
-				continue
-			}
-		}
-		out = append(out, name)
-	}
-	return out
-}
-
 func findConfiguredHost(cfg config.Config, name string) (config.Host, bool) {
 	name = strings.TrimSpace(name)
 	for _, h := range cfg.Hosts {
@@ -145,6 +118,38 @@ func findConfiguredHost(cfg config.Config, name string) (config.Host, bool) {
 		}
 	}
 	return config.Host{}, false
+}
+
+func collectRecentHostHistory(details func(func(harness, dir, model string))) (dirs []string, byHarness, modelsByHarness map[string][]string) {
+	seen := map[string]bool{}
+	byHarness = map[string][]string{}
+	modelsByHarness = map[string][]string{}
+	details(func(harness, dir, model string) {
+		hn := normalizeHostHarnessName(harness)
+		if d := strings.TrimSpace(dir); d != "" {
+			if !seen[d] {
+				seen[d] = true
+				dirs = append(dirs, d)
+			}
+			if hn != "" && !slices.Contains(byHarness[hn], d) {
+				byHarness[hn] = append(byHarness[hn], d)
+			}
+		}
+		if m := sanitizeForkModel(model); hn != "" && m != "" && !slices.Contains(modelsByHarness[hn], m) {
+			modelsByHarness[hn] = append(modelsByHarness[hn], m)
+		}
+	})
+	return dirs, byHarness, modelsByHarness
+}
+
+func configuredHarnessNames(cfg config.Config) []string {
+	harnesses := make([]string, 0, len(cfg.Harnesses))
+	for _, h := range cfg.Harnesses {
+		if h.Name != "" {
+			harnesses = append(harnesses, h.Name)
+		}
+	}
+	return harnesses
 }
 
 // CheckHost verifies connectivity to hostName ("local" or a configured [[host]])
@@ -160,34 +165,14 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 	hostName = strings.TrimSpace(hostName)
 	if hostName == "" || strings.EqualFold(hostName, "local") {
 		home, _ := os.UserHomeDir()
-		harnesses := make([]string, 0, len(cfg.Harnesses))
-		for _, h := range cfg.Harnesses {
-			if h.Name != "" {
-				harnesses = append(harnesses, h.Name)
-			}
-		}
-		var recent []string
-		seen := map[string]bool{}
-		byHarness := map[string][]string{}
-		modelsByHarness := map[string][]string{}
-		for _, sess := range s.indexFn(cfg) {
-			if sess.Host != "" {
-				continue
-			}
-			hn := normalizeHostHarnessName(sess.Harness)
-			if d := strings.TrimSpace(sess.Dir); d != "" {
-				if !seen[d] {
-					seen[d] = true
-					recent = append(recent, d)
-				}
-				if hn != "" && !slices.Contains(byHarness[hn], d) {
-					byHarness[hn] = append(byHarness[hn], d)
+		harnesses := configuredHarnessNames(cfg)
+		recent, byHarness, modelsByHarness := collectRecentHostHistory(func(yield func(string, string, string)) {
+			for _, sess := range s.indexFn(cfg) {
+				if sess.Host == "" {
+					yield(sess.Harness, sess.Dir, sess.Model)
 				}
 			}
-			if m := sanitizeForkModel(sess.Model); hn != "" && m != "" && !slices.Contains(modelsByHarness[hn], m) {
-				modelsByHarness[hn] = append(modelsByHarness[hn], m)
-			}
-		}
+		})
 		return HostCheckResult{
 			Host:                  "local",
 			NodeID:                axdir.LoadOrCreateNodeID(cfg.NodeID),
@@ -228,28 +213,14 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 		} else if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 			msg = "connection timed out"
 		}
-		return HostCheckResult{
-			Host:      h.Name,
-			Online:    false,
-			LatencyMS: latency,
-			Error:     msg,
-		}, nil
+		return HostCheckResult{Host: h.Name, Online: false, LatencyMS: latency, Error: msg}, nil
 	}
 	var rep wire.Report
 	if err := json.Unmarshal(out, &rep); err != nil {
-		return HostCheckResult{
-			Host:      h.Name,
-			Online:    false,
-			LatencyMS: latency,
-			Error:     "remote ax returned invalid JSON",
-		}, nil
+		return HostCheckResult{Host: h.Name, Online: false, LatencyMS: latency, Error: "remote ax returned invalid JSON"}, nil
 	}
-	res := HostCheckResult{
-		Host:      h.Name,
-		NodeID:    strings.TrimSpace(rep.NodeID),
-		Online:    true,
-		LatencyMS: latency,
-	}
+	_ = RecordHostReport(cfg, h, rep, time.Now())
+	res := HostCheckResult{Host: h.Name, NodeID: strings.TrimSpace(rep.NodeID), Online: true, LatencyMS: latency}
 	if rep.Capability != nil {
 		res.OS = rep.Capability.OS
 		res.Shell = rep.Capability.Shell
@@ -262,24 +233,12 @@ func (s *Service) CheckHost(ctx context.Context, hostName string) (HostCheckResu
 			}
 		}
 	}
-	seenDir := map[string]bool{}
-	byHarness := map[string][]string{}
-	modelsByHarness := map[string][]string{}
-	for _, sess := range rep.Sessions {
-		hn := normalizeHostHarnessName(sess.Harness)
-		if d := strings.TrimSpace(sess.Dir); d != "" {
-			if !seenDir[d] {
-				seenDir[d] = true
-				res.RecentDirs = append(res.RecentDirs, d)
-			}
-			if hn != "" && !slices.Contains(byHarness[hn], d) {
-				byHarness[hn] = append(byHarness[hn], d)
-			}
+	recent, byHarness, modelsByHarness := collectRecentHostHistory(func(yield func(string, string, string)) {
+		for _, sess := range rep.Sessions {
+			yield(sess.Harness, sess.Dir, sess.Model)
 		}
-		if m := sanitizeForkModel(sess.Model); hn != "" && m != "" && !slices.Contains(modelsByHarness[hn], m) {
-			modelsByHarness[hn] = append(modelsByHarness[hn], m)
-		}
-	}
+	})
+	res.RecentDirs = recent
 	if len(byHarness) > 0 {
 		res.RecentDirsByHarness = byHarness
 	}
@@ -431,24 +390,56 @@ func browseLocalHostDirs(cfg config.Config, sessions []session.Session, query st
 	}
 }
 
-func remoteTransport(h config.Host, interactive bool) (string, []string, bool, error) {
+// RemoteTransportFields resolves the transport argv prefix for h while letting
+// callers preserve their own interactive vs non-interactive, streaming, timeout,
+// and SSH remote-command escaping semantics.
+func RemoteTransportFields(h config.Host, interactive, stream bool, connectTimeoutSeconds int) ([]string, bool, error) {
 	fields, isSSH, err := h.TransportFields(interactive)
+	if err != nil {
+		return nil, false, err
+	}
+	if isSSH && !interactive {
+		if !stream && connectTimeoutSeconds > 0 {
+			fields = config.SSHReadOptions(fields, connectTimeoutSeconds)
+		} else {
+			fields = slices.DeleteFunc(fields, func(f string) bool { return f == "-t" || f == "-tt" })
+		}
+	}
+	return slices.Clone(fields), isSSH, nil
+}
+
+func remoteTransport(h config.Host, interactive bool) (string, []string, bool, error) {
+	fields, isSSH, err := RemoteTransportFields(h, interactive, false, 4)
 	if err != nil {
 		return "", nil, false, err
 	}
-	if isSSH && !interactive {
-		fields = config.SSHReadOptions(fields, 4)
-	}
-	return fields[0], slices.Clone(fields[1:]), isSSH, nil
+	return fields[0], fields[1:], isSSH, nil
 }
 
 func remoteAXCommand(h config.Host, interactive bool, args ...string) (remoteCmd, error) {
+	return buildRemoteAXCmd(context.Background(), h, interactive, false, args...)
+}
+
+func remoteAXAction(ctx context.Context, h config.Host, interactive bool, args ...string) (remoteCmd, error) {
+	return buildRemoteAXCmd(ctx, h, interactive, true, args...)
+}
+
+func buildRemoteAXCmd(ctx context.Context, h config.Host, interactive, attachCaller bool, args ...string) (remoteCmd, error) {
 	bin, baseArgs, isSSH, err := remoteTransport(h, interactive)
 	if err != nil {
 		return remoteCmd{}, err
 	}
 	words := h.AXWords(args...)
 	if isSSH {
+		if attachCaller {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if caller.Ref(ctx) == "" {
+				ctx = caller.CLI(ctx)
+			}
+			words[0] = caller.SSH(ctx, words[0], h.Shell)
+		}
 		return remoteCmd{bin: bin, args: append(baseArgs, strings.Join(words, " "))}, nil
 	}
 	return remoteCmd{bin: bin, args: append(baseArgs, words...)}, nil

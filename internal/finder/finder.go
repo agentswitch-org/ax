@@ -1,6 +1,7 @@
 package finder
 
 import (
+	"context"
 	"errors"
 	"slices"
 
@@ -27,6 +28,7 @@ type Finder interface {
 type RemoteLocation struct {
 	mux.LocationRecord
 	Host      string
+	Mux       string
 	ShellOnly bool
 }
 
@@ -55,6 +57,7 @@ type RestoreSummary struct {
 }
 
 type View struct {
+	Targets          *service.CatalogTargets
 	OMPViews         service.OMPViews
 	Inventory        *mux.Inventory
 	InventoryErr     error
@@ -78,7 +81,9 @@ type View struct {
 	RemoteRename     func(host config.Host, id, name string) error
 	RemotePreview    func(session.Session) []string
 	RemoteSearch     func(query string) map[string]bool
+	AXQL             func(ctx context.Context, req service.AXQLRequest, allowWrite bool) (service.AXQLResponse, error)
 	Reindex          func() HostUpdate
+	ReindexLocal     func() HostUpdate // reindex local changes without polling peers
 	Load             func() View
 	HostUpdates      <-chan HostUpdate
 }
@@ -89,6 +94,7 @@ type ArchiveChange struct {
 }
 
 type HostUpdate struct {
+	Targets                *service.CatalogTargets
 	OMPViews               service.OMPViews
 	Inventory              *mux.Inventory
 	InventoryErr           error
@@ -111,21 +117,20 @@ type HostUpdate struct {
 // reindexes update or clear the restore prompt without clobbering it on host-only ticks.
 func (u HostUpdate) WithRestorePlan(plan RestoreSummary) HostUpdate {
 	// Observed writers veto a duplicate resume, never attest a placement.
-	if len(u.OMPViews) != 0 {
-		plan.Items = slices.DeleteFunc(plan.Items, func(item RestoreItem) bool {
-			return u.OMPViews[item.SessionID].NativeID != ""
-		})
-	}
+	plan.Items = slices.DeleteFunc(plan.Items, func(item RestoreItem) bool {
+		return u.OMPViews[item.SessionID].NativeID != "" || u.Meta[item.SessionID].ManagedRunID != ""
+	})
 	u.RestorePlan = plan
 	u.hasRestorePlan = true
 	return u
 }
 
-const NewTargetLabel = "New Target"
+const NewTargetLabel = "New Location"
 
 type Choice struct {
 	OMPViews        service.OMPViews
 	NewLocation     mux.Location
+	ClosedLaunch    *mux.ClosedLaunch
 	NewTarget       bool // run the same two-field form as the harness menu
 	TargetOwners    []mux.Location
 	ResumeLocations map[string]mux.Location

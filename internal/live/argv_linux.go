@@ -15,10 +15,27 @@ func processArgv(pid int) []string {
 	return nulArgs(b, -1)
 }
 
-func processExePath(pid int) string {
+func processExePathErr(pid int) (string, error) {
 	p, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return strings.TrimSuffix(p, " (deleted)")
+	return strings.TrimSuffix(p, " (deleted)"), nil
+}
+
+func processExePath(pid int) string {
+	p, _ := processExePathErr(pid)
+	return p
+}
+
+func processImage(pid int) (string, []string, error) {
+	exe, err := processExePathErr(pid)
+	if err != nil {
+		return "", nil, err
+	}
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return "", nil, err
+	}
+	return exe, nulArgs(b, -1), nil
 }

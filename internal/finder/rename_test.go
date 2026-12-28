@@ -10,6 +10,8 @@ import (
 
 	"github.com/agentswitch-org/ax/internal/config"
 	"github.com/agentswitch-org/ax/internal/meta"
+	"github.com/agentswitch-org/ax/internal/mux"
+	"github.com/agentswitch-org/ax/internal/retention"
 	"github.com/agentswitch-org/ax/internal/session"
 	"github.com/agentswitch-org/ax/internal/view"
 )
@@ -23,7 +25,7 @@ func TestApplyRenamePersistsAndUpdatesInMemory(t *testing.T) {
 		{Details: session.Details{ID: "b", Name: "untouched"}},
 	}, map[string]view.RowMeta{})
 
-	p.applyRename("a", "new-name")
+	p.applyRename(p.Sessions[0], "new-name")
 
 	if p.Sessions[0].Name != "new-name" {
 		t.Fatalf("in-memory row a should be renamed, got %q", p.Sessions[0].Name)
@@ -160,7 +162,7 @@ func TestMetadataEditsReportWriteFailure(t *testing.T) {
 			s := session.Session{Details: session.Details{ID: "a", Name: "original", Labels: []string{"original"}}}
 			p := newTestPicker([]session.Session{s}, nil)
 			if edit == "rename" {
-				p.applyRename("a", "changed")
+				p.applyRename(s, "changed")
 			} else {
 				p.applyLabelEdit([]session.Session{s}, "changed")
 			}
@@ -180,7 +182,7 @@ func TestMetadataEditsSurviveQueuedSnapshots(t *testing.T) {
 	remote := local
 	remote.Host = "remote"
 	p := newTestPicker([]session.Session{local, remote}, nil)
-	p.applyRename(local.ID, "renamed")
+	p.applyRename(local, "renamed")
 	p.applyLabelEdit([]session.Session{local}, "-old", "new")
 	stale := []session.Session{local, remote}
 	p.applyReindex(HostUpdate{Sessions: stale, Config: p.Config})
@@ -206,6 +208,40 @@ func TestMetadataEditsSurviveQueuedSnapshots(t *testing.T) {
 	}
 }
 
+func TestPickerEditsInvalidateOnlyStaleIndexes(t *testing.T) {
+	for _, withMux := range []bool{false, true} {
+		p := mousePicker(t, "stacked")
+		row := session.Session{Details: session.Details{ID: "archived", Name: "old", Archived: true}}
+		seed := meta.Meta{Name: row.Name}
+		seed.SetArchive(true, "")
+		if err := meta.Save(row.ID, seed); err != nil {
+			t.Fatal(err)
+		}
+		p.Config.DefaultLocation = "all" // keep the stopped row visible when the mux first appears
+		p.Sessions, p.archive = []session.Session{row}, retention.ArchivedOnly
+		p.recompute()
+		stale := HostUpdate{Config: p.Config, Sessions: []session.Session{row}, metadataApplied: true, locationRevision: p.locations.revision}
+		if withMux {
+			stale.Inventory = &mux.Inventory{Scope: "tmux:fixture"}
+		}
+		runPopupEvs(t, p, ev{t: evRune, r: 'R'}, ev{t: evRune, r: '!'}, ev{t: evEnter})
+		runPopupEvs(t, p, ev{t: evRune, r: 'T'}, ev{t: evRune, r: 'a'}, ev{t: evRune, r: 'a'}, ev{t: evEnter}, ev{t: evEsc})
+		p.applyReindex(stale)
+		got, ok := p.cur()
+		saved := meta.Load(row.ID)
+		if !ok || got.Name != "old!" || strings.Join(got.Labels, ",") != "a" || !got.Archived ||
+			saved.Name != got.Name || strings.Join(saved.Labels, ",") != "a" || !saved.Archived || !saved.ArchiveEdit.Equal(seed.ArchiveEdit) {
+			t.Fatalf("mux=%v: stale snapshot overwrote edits: %+v, saved=%+v", withMux, got, saved)
+		}
+		stale.locationRevision = p.locations.revision
+		stale.Sessions[0].Name = "later"
+		p.applyReindex(stale)
+		if s, ok := p.cur(); !ok || s.Name != "later" {
+			t.Fatalf("later index ignored: %+v", s)
+		}
+	}
+}
+
 func TestMetadataEditsPreserveMalformedFile(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	if err := meta.Save("session", meta.Meta{Name: "original"}); err != nil {
@@ -218,7 +254,7 @@ func TestMetadataEditsPreserveMalformedFile(t *testing.T) {
 	}
 	s := session.Session{Details: session.Details{ID: "session", Name: "original"}}
 	p := newTestPicker([]session.Session{s}, nil)
-	p.applyRename(s.ID, "changed")
+	p.applyRename(s, "changed")
 	if p.Sessions[0].Name != "original" || !strings.Contains(p.notice, "save") {
 		t.Fatalf("failed metadata read was hidden: row=%q notice=%q", p.Sessions[0].Name, p.notice)
 	}
@@ -237,7 +273,7 @@ func TestMetadataEditUsesSavedResult(t *testing.T) {
 				t.Fatal(err)
 			}
 			if action == "rename" {
-				p.applyRename(s.ID, "renamed")
+				p.applyRename(s, "renamed")
 			} else {
 				p.applyLabelEdit([]session.Session{s}, "added")
 			}

@@ -34,12 +34,18 @@ func findBind(binds []config.Bind, key string) (config.Bind, bool) {
 
 func (p *picker) runBind(b config.Bind) bool {
 	s, _ := p.cur()
+	if p.viewOnly([]session.Session{s}) {
+		return false
+	}
 	cmd := expandBind(b.Run, s, b.File)
 	if strings.TrimSpace(cmd) == "" {
 		return false
 	}
 	p.stopHold()
-	p.sc.suspend()
+	if !p.sc.suspend() {
+		fmt.Fprintln(os.Stderr, "ax:", errInputReaderBusy)
+		return true
+	}
 	c := shell.Command(cmd)
 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 	runErr := c.Run()

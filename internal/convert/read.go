@@ -289,12 +289,11 @@ func (c *Conversation) readMessage(format string, r nativeMessage, at time.Time)
 			if p.Source.Type != "" {
 				part.MIME, part.Data, part.URL = p.Source.MIME, p.Source.Data, p.Source.URL
 			}
-			if strings.HasPrefix(part.URL, "data:") {
-				header, data, ok := strings.Cut(strings.TrimPrefix(part.URL, "data:"), ";base64,")
+			if mime, data, isData, ok := parseDataURL(part.URL); isData {
 				if !ok {
 					return fmt.Errorf("unsupported image data URL")
 				}
-				part.MIME, part.Data, part.URL = header, data, ""
+				part.MIME, part.Data, part.URL = mime, data, ""
 			}
 			if part.URL == "" && (part.MIME == "" || part.Data == "") {
 				return fmt.Errorf("image has no URL or base64 content")
