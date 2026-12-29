@@ -1585,13 +1585,25 @@ func TestSplitPaintRealTmuxAndRexUnequalSideBySide(t *testing.T) {
 	if rt, tm := rexText(), tmuxOut("capture-pane", "-p", "-t", "sp:0.0"); !strings.Contains(rt, "114x65") || strings.Contains(tm, "WINCH-117x61") {
 		t.Fatalf("focus alternation resized PTY between unequal clients:\nREX=%q\nTMUX=%q", rt[:min(len(rt), 300)], tm[:min(len(tm), 300)])
 	}
+	// Typing promotes the viewer, but the harness selects independently
+	// between stdin and SIGWINCH. Wait for its resize redraw before Enter
+	// so a late WINCH cannot overwrite TICK drawn at the previous size.
+	typeTick := func(tty *os.File, screen func() string, size string) {
+		t.Helper()
+		if _, err := tty.WriteString("TICK"); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, func() bool { return strings.Contains(screen(), "prompt> WINCH-"+size) })
+		if _, err := tty.WriteString("\n"); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, func() bool { return strings.Contains(screen(), "prompt> TICK-"+size) })
+	}
+	tmuxText := func() string { return tmuxOut("capture-pane", "-p", "-t", "sp:0.0") }
 	for round := range 2 {
 		_, _ = rexTTY.WriteString("\x1b[O")
 		_, _ = clientTTY.WriteString("\x1b[I")
-		_, _ = clientTTY.WriteString("TICK\n")
-		eventually(t, func() bool {
-			return strings.Contains(tmuxOut("capture-pane", "-p", "-t", "sp:0.0"), "prompt> TICK-117x61")
-		})
+		typeTick(clientTTY, tmuxText, "117x61")
 		// Park visible cursor on far right col 117 before switching back to 114-col Rex.
 		if err := Send(t.Context(), inst.ID, inst.RunID, "PARKR", true, false); err != nil {
 			t.Fatal(err)
@@ -1610,10 +1622,7 @@ func TestSplitPaintRealTmuxAndRexUnequalSideBySide(t *testing.T) {
 
 		_, _ = clientTTY.WriteString("\x1b[O")
 		_, _ = rexTTY.WriteString("\x1b[I")
-		_, _ = rexTTY.WriteString("TICK\n")
-		eventually(t, func() bool {
-			return strings.Contains(rexText(), "prompt> TICK-114x65")
-		})
+		typeTick(rexTTY, rexText, "114x65")
 		if got := rexLine(1); !strings.HasPrefix(got, "LEFT-ANCHOR-LINE ") {
 			t.Fatalf("round %d: Rex shifted horizontally after handoff from 117x61: %q", round, got)
 		}
