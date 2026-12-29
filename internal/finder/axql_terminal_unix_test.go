@@ -74,6 +74,26 @@ func TestAXQLAutoNeovimPrivatePTY(t *testing.T) {
 	}
 }
 
+func TestAXQLNvimCompletionPrivatePTY(t *testing.T) {
+	p := newNvimTestPicker(t, nil)
+	p.Config.AXQL.Editor = "nvim"
+	h := startAXQLPrivatePTY(t, p, 40, 12)
+	p.sc.tty = h.slave
+	h.runInline(func(start int) {
+		out := h.waitForOutput(start, "Neovim  [INSERT]")
+		h.write("SELECT upd")
+		out = h.waitForOutput(len(out), "updated_timestamp")
+		h.write("\t\x19")
+		out = h.waitForOutput(len(out), "SELECT updated_timestamp")
+		h.write("\x1b:wq")
+		h.waitForOutput(len(out), ":wq")
+		h.write("\r")
+	})
+	if p.axqlLastQuery != "SELECT updated_timestamp" {
+		t.Fatalf("narrow completion saved %q", p.axqlLastQuery)
+	}
+}
+
 func TestAXQLNativePrivatePTY(t *testing.T) {
 	for _, name := range []string{"vim", "vi", "nano"} {
 		t.Run(name, func(t *testing.T) {

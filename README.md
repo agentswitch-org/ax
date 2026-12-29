@@ -459,7 +459,7 @@ Press `;` from Sessions or Locations, or click **AXQL** in the header. Check the
 
 **Inline editors.** In `config.toml`, `[axql] editor = "auto"` (default) looks for `nvim`, `vim`, `vi`, then `nano`. Set any one of those names to request it explicitly, or choose `"builtin"`. AX checks `PATH`, mise shims and standard install directories for each name before moving on. If startup fails, the worksheet shows why and opens `builtin`. Check the picker's `PATH` and the editor's startup config.
 
-**Neovim.** AX starts `nvim` (0.10+) only when you open the worksheet. Your normal config, plugins and keymaps load above the AX grid and preview. Type `SELECT upd` and press `Tab` for AXQL completions. Neovim and `builtin` highlight AXQL and accept multiline paste without running it.
+**Neovim.** AX starts `nvim` (0.10+) only when you open the worksheet. Your normal config, plugins and keymaps load above the AX grid and preview. Type `SELECT upd` to see `updated_timestamp`, its type and description in Neovim's completion menu. Nothing is selected until you press `Tab` or `Ctrl-N` for the next suggestion or `Ctrl-P` for the previous one. `Ctrl-Y` accepts and `Ctrl-E` dismisses. Neovim and `builtin` highlight AXQL and accept multiline paste without running it.
 
 **Vim, vi and nano.** On Unix these run inline and keep their own keys. In Vim or vi, press `i` to type, then `Esc` and `:wq` to return. In nano (including macOS Pico), press `Ctrl-O`, `Enter`, `Ctrl-X`. AX reads only the saved file. Review it in `builtin`, move to the statement you want, then press `Ctrl-R` to run or `i` in Normal mode to reopen the editor. [Workflow and limits](AXQL.md#editing-and-navigation).
 

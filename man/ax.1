@@ -606,13 +606,21 @@ AX reads only the saved file after successful exit.
 Review in builtin, then press Ctrl-R at the desired statement or i to reopen.
 Opening a PTY editor cancels pending approvals. Saving never runs SQL.
 .PP
-In Neovim or builtin INSERT, press
+In Neovim INSERT, type SELECT upd to see updated_timestamp with its type
+and description. Suggestions appear automatically without a selection.
+Narrow windows may clip descriptions.
 .B Tab
-for AXQL completion,
+opens the menu or advances to the next suggestion.
+.B Ctrl-Y
+accepts and
+.B Ctrl-E
+dismisses. In builtin INSERT, Tab accepts a suggestion.
+.PP
+In either editor, press
 .B Ctrl-N
 /
 .B Ctrl-P
-to cycle the bounded suggestions list,
+to cycle suggestions,
 .B Enter
 or
 .B Ctrl-J

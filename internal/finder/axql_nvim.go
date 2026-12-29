@@ -111,7 +111,8 @@ func nvimCompletions(text string, cursor int) ([]any, error) {
 	res := axql.Complete(text, cursor)
 	items := make([]map[string]string, 0, len(res.Candidates))
 	for _, c := range res.Candidates {
-		items = append(items, map[string]string{"word": c.InsertText, "abbr": c.Label, "menu": c.Detail, "info": c.Description})
+		label, meta := formatSuggestionParts(c)
+		items = append(items, map[string]string{"word": c.InsertText, "abbr": label, "menu": meta})
 	}
 	return []any{res.Replace.Start, items}, nil
 }
@@ -409,7 +410,7 @@ func (p *picker) nvimInput(e ev) {
 			}
 			if e.t == evCtrl && !mode.Blocking {
 				switch mode.Mode {
-				case "n", "i", "R", "v", "V", "\x16":
+				case "n", "i", "ic", "R", "v", "V", "\x16":
 					p.nvimControl(e.r)
 					return
 				}

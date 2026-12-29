@@ -1733,7 +1733,7 @@ func (p *picker) axqlHintControls(inner int) ([]menuControl, string) {
 		if p.axqlResultsActive() {
 			all = append(all, menuControl{text: view.ANSI(axqlMutedStyle, "Normal J/Tab results"), event: ev{t: evAction, r: 'q'}})
 		}
-		all = append(all, menuControl{text: view.ANSI(axqlMutedStyle, "Insert Tab complete")})
+		all = append(all, menuControl{text: view.ANSI(axqlMutedStyle, "Insert Tab next · ^Y accept")})
 	case p.axql.open && p.axql.focused && p.axql.ed.mode == axqlModeInsert:
 		all = append(all, menuControl{text: view.ANSI("1;36", "run (Shift-Enter/^R)"), event: ev{t: evAction, r: 'r'}}, editor)
 		if len(p.axql.ed.comp.Candidates) > 0 {

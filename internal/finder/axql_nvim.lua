@@ -21,9 +21,8 @@ local function position()
   local p = api.nvim_win_get_cursor(0)
   return offset(p[1], p[2])
 end
-local function paint()
+local function paint(s)
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  local s = text()
   if not s then return end
   local spans = vim.rpcrequest(1, 'ax_highlight', s)
   for _, h in ipairs(spans) do
@@ -40,7 +39,7 @@ local function load(s, pos)
     row = row + 1
   end
   api.nvim_win_set_cursor(0, {row, pos})
-  paint()
+  paint(s)
   vim.cmd(pos == #lines[row] and 'startinsert!' or 'startinsert')
 end
 local function snapshot()
@@ -69,19 +68,59 @@ end})
 api.nvim_create_autocmd('VimLeavePre', {callback=function()
   if vim.v.dying == 0 then vim.rpcrequest(1, 'ax_quit') end
 end})
-api.nvim_create_autocmd({'TextChanged','TextChangedI','TextChangedP'}, {buffer=buf, callback=paint})
-local function complete()
-  if vim.fn.pumvisible() == 1 then
-    api.nvim_feedkeys(api.nvim_replace_termcodes('<C-n>', true, false, true), 'n', false)
-    return
-  end
-  local s = text()
+-- noselect also prevents insertion. Adding noinsert would make Enter select.
+local opts = 'menuone,noselect'
+local local_opts = vim.fn.has('nvim-0.11') == 1
+if local_opts then bo.completeopt = opts end
+-- On versions with native autocompletion, don't also start keyword matches.
+if vim.fn.exists('+autocomplete') == 1 then bo.autocomplete = false end
+local typed, ax_menu = false, false
+local function complete(s)
   if not s then return end
   local pos = position()
-  local items = vim.rpcrequest(1, 'ax_complete', s, pos)
-  if #items[2] > 0 then vim.fn.complete(vim.fn.col('.') - (pos-items[1]), items[2]) end
+  local start, items = unpack(vim.rpcrequest(1, 'ax_complete', s, pos))
+  local col = vim.fn.col('.') - (pos - start)
+  if col < 1 or #items == 0 then return end
+  -- Neovim sizes the whole label column from the longest signature.
+  local width = math.max(10, math.min(28, math.floor(api.nvim_win_get_width(0) / 2)))
+  for _, item in ipairs(items) do
+    item.icase = 1
+    if #item.abbr > width and vim.fn.strdisplaywidth(item.abbr) > width then
+      item.abbr = vim.fn.strcharpart(item.abbr, 0, width - 1) .. '…'
+    end
+  end
+  if local_opts then
+    vim.fn.complete(col, items)
+  else
+    -- 0.10 has no local completeopt. Scope it to the synchronous call,
+    -- without firing OptionSet or leaving the user's option changed.
+    local saved = vim.o.completeopt
+    vim.cmd('noautocmd set completeopt=' .. opts)
+    local ok, err = pcall(vim.fn.complete, col, items)
+    vim.cmd('noautocmd set completeopt=' .. saved)
+    if not ok then error(err) end
+  end
+  ax_menu = vim.fn.pumvisible() == 1
 end
-vim.keymap.set('i', '<Tab>', complete, {buffer=buf, desc='AXQL completion'})
+-- Popup navigation, cancellation, paste and programmatic edits can all fire
+-- TextChangedI/P. Only fresh typing should start or refresh our completion.
+api.nvim_create_autocmd('InsertCharPre', {buffer=buf, callback=function() typed = true end})
+api.nvim_create_autocmd('InsertLeave', {buffer=buf, callback=function() typed = false end})
+api.nvim_create_autocmd('CompleteDone', {buffer=buf, callback=function() ax_menu = false end})
+api.nvim_create_autocmd({'TextChanged','TextChangedI','TextChangedP'}, {buffer=buf, callback=function(event)
+  local s = text()
+  paint(s)
+  local refresh = typed and event.event ~= 'TextChanged' and vim.fn.mode() == 'i'
+  typed = false
+  if refresh and (ax_menu or vim.fn.pumvisible() == 0) then complete(s) end
+end})
+vim.keymap.set('i', '<Tab>', function()
+  if vim.fn.pumvisible() == 1 then
+    api.nvim_feedkeys(api.nvim_replace_termcodes('<C-n>', true, false, true), 'in', false)
+  else
+    complete(text())
+  end
+end, {buffer=buf, desc='AXQL completion'})
 -- Let Neovim resolve pending commands, other buffers and non-Normal modes.
 vim.keymap.set('n', 'J', function()
   vim.rpcrequest(1, 'ax_results', position())

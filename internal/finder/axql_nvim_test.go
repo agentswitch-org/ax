@@ -88,6 +88,142 @@ func waitNvimFrame(t *testing.T, n *nvimWorksheet, match string) {
 	}
 }
 
+func TestAXQLNvimCompletion(t *testing.T) {
+	p := newNvimTestPicker(t, nil)
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "nvim", "init.lua")
+	if err := os.WriteFile(path, []byte(`vim.g.ax_test_mapping = 'zz'
+vim.o.completeopt = 'menu,preview,longest'
+if vim.fn.exists('+autocomplete') == 1 then vim.o.autocomplete = true end`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	n := openTestNvim(t, p, "")
+	check := func(want string, visible bool, selected int) {
+		t.Helper()
+		// nvim_input queues keys. A snapshot can land between Neovim
+		// deleting the previous match and inserting its replacement.
+		deadline := time.After(3 * time.Second)
+		for {
+			var menu struct {
+				Visible  int          `msgpack:"visible"`
+				Selected int          `msgpack:"selected"`
+				Global   string       `msgpack:"global"`
+				Draft    nvimSnapshot `msgpack:"draft"`
+			}
+			if err := n.client.ExecLua(`return {visible=vim.fn.pumvisible(), draft=ax_worksheet.snapshot(),
+				selected=vim.fn.complete_info({'selected'}).selected, global=vim.go.completeopt}`, &menu); err != nil {
+				t.Fatal(err)
+			}
+			if menu.Draft.Text == want && menu.Draft.Cursor == len(want) && (menu.Visible == 1) == visible &&
+				menu.Selected == selected && menu.Global == "menu,preview,longest" {
+				return
+			}
+			select {
+			case <-n.grid.wake:
+			case <-deadline:
+				t.Fatalf("want %q (visible=%t selected=%d), got %+v", want, visible, selected, menu)
+			}
+		}
+	}
+
+	if _, err := n.client.Input("SELECT u"); err != nil {
+		t.Fatal(err)
+	}
+	waitNvimFrame(t, n, "Last conversation or activity")
+	check("SELECT u", true, -1)
+	for _, r := range "pd" {
+		p.handle(ev{t: evRune, r: r})
+	}
+	waitNvimFrame(t, n, "SELECT upd")
+	check("SELECT upd", true, -1)
+	p.handle(ev{t: evCtrl, r: 'e'})
+	check("SELECT upd", false, -1)
+	p.handle(ev{t: evTab})
+	waitNvimFrame(t, n, "timestamp · Last conversation")
+	check("SELECT upd", true, -1)
+	p.handle(ev{t: evTab})
+	check("SELECT updated_timestamp", true, 0)
+	p.handle(ev{t: evCtrl, r: 'y'})
+	check("SELECT updated_timestamp", false, -1)
+
+	if _, err := n.client.Input(", cur"); err != nil {
+		t.Fatal(err)
+	}
+	waitNvimFrame(t, n, "CURRENT_DATE()")
+	waitNvimFrame(t, n, "Returns UTC midnight")
+	p.handle(ev{t: evCtrl, r: 'n'})
+	check("SELECT updated_timestamp, CURRENT_DATE()", true, 0)
+	p.handle(ev{t: evCtrl, r: 'n'})
+	check("SELECT updated_timestamp, CURRENT_DATETIME()", true, 1)
+	p.handle(ev{t: evCtrl, r: 'p'})
+	check("SELECT updated_timestamp, CURRENT_DATE()", true, 0)
+	p.handle(ev{t: evCtrl, r: 'e'})
+	check("SELECT updated_timestamp, cur", false, -1)
+
+	p.handle(ev{t: evRune, r: 'r'})
+	waitNvimFrame(t, n, "CURRENT_DATE()")
+	p.handle(ev{t: evEnter})
+	check("SELECT updated_timestamp, curr\n", false, -1)
+	if p.axqlResultsActive() {
+		t.Fatal("Enter ran the query")
+	}
+}
+
+func TestAXQLNvimCompletionMidLine(t *testing.T) {
+	p := newNvimTestPicker(t, nil)
+	const first = "SELECT '界';\n"
+	const suffix = " FROM sessions"
+	n := openTestNvim(t, p, first+"SELECT"+suffix)
+	if _, err := n.client.Input("<Esc>0ea upd"); err != nil {
+		t.Fatal(err)
+	}
+	waitNvimFrame(t, n, "Last conversation or activity")
+	for _, field := range []string{"upd", "updated_timestamp"} {
+		prefix := first + "SELECT " + field
+		if field != "upd" {
+			p.handle(ev{t: evTab})
+			p.handle(ev{t: evCtrl, r: 'y'})
+			waitNvimFrame(t, n, "SELECT "+field+suffix)
+		}
+		if s, ok := p.nvimSnapshot(); !ok || s.Text != prefix+suffix || s.Cursor != len(prefix) {
+			t.Fatalf("completion moved the cursor or changed the suffix: %+v", s)
+		}
+	}
+	p.handle(ev{t: evShiftEnter})
+	if !p.axqlResultsActive() || p.axql.focused {
+		t.Fatalf("Shift-Enter after completion: %s", p.axql.errText)
+	}
+}
+
+func TestAXQLNvimCompletionRunAndPaste(t *testing.T) {
+	p := newNvimTestPicker(t, nil)
+	n := openTestNvim(t, p, "")
+	if _, err := n.client.Input("SELECT name FROM ses"); err != nil {
+		t.Fatal(err)
+	}
+	waitNvimFrame(t, n, "AgentSwitch sessions")
+	p.handle(ev{t: evPasteStart})
+	for _, r := range "sions\nWHERE live" {
+		if r == '\n' {
+			p.handle(ev{t: evEnter})
+		} else {
+			p.handle(ev{t: evRune, r: r})
+		}
+	}
+	p.handle(ev{t: evPasteEnd})
+	const query = "SELECT name FROM sessions\nWHERE live"
+	if s, ok := p.nvimSnapshot(); !ok || s.Text != query || s.Cursor != len(query) || p.axqlResultsActive() {
+		t.Fatalf("paste while completing: %+v %s", s, p.axql.errText)
+	}
+	if _, err := n.client.Input(" ORDER BY name"); err != nil {
+		t.Fatal(err)
+	}
+	waitNvimFrame(t, n, "User-assigned session name")
+	p.handle(ev{t: evCtrl, r: 'r'})
+	if !p.axqlResultsActive() || p.axql.focused {
+		t.Fatalf("Ctrl-R while completing: %s", p.axql.errText)
+	}
+}
+
 func TestAXQLNvimControlPunctuation(t *testing.T) {
 	p := newNvimTestPicker(t, nil)
 	n := openTestNvim(t, p, "")

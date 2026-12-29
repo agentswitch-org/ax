@@ -847,11 +847,11 @@ After a successful exit AX imports the last write to the private temporary file,
 
 If AX rejects a write (for example, more than 8 KiB), it keeps the previous draft. For a recoverable file, the notice names a private folder under the picker's temporary directory (`$TMPDIR` or the system default). Open `worksheet.axql` there to recover the edit, then remove the folder. A final newline added by the editor at the size limit does not prevent saving.
 
-**Neovim** starts only when you open the worksheet. Your usual configuration, plugins and mappings run with your permissions. The `axql` buffer opens in Insert mode. AX supplies syntax highlighting and reserves these worksheet controls:
+**Neovim** starts only when you open the worksheet. Your usual configuration, plugins and mappings run with your permissions. The `axql` buffer opens in Insert mode with syntax highlighting. Type `SELECT upd` to see `updated_timestamp` with its type and description in the native completion menu. AX uses the same suggestions as `builtin`, without an extra plugin or language server. Narrow windows may clip descriptions. Suggestions do not select or insert anything as you type.
 
 | Control | Action |
 |---|---|
-| `Tab` in Insert | Request AXQL completions. In Neovim cycle with `Ctrl-N`/`Ctrl-P` and accept with `Ctrl-Y`. |
+| `Tab` in Insert | Show suggestions if hidden or move to the next one. `Ctrl-N` / `Ctrl-P` cycle, `Ctrl-Y` accepts and `Ctrl-E` dismisses. `Enter` starts a new line. |
 | `Shift+Enter` or `Ctrl-R` | Run the complete statement at the cursor. In Visual mode run only the exact selection, up to 32 statements in document order. `Ctrl-R` replaces native redo or register insertion here. |
 | `Ctrl-S` / `Ctrl-O` | Save the selection or current statement as a named `.axql` query / load a named query. Overwriting needs confirmation. Save or discard a modified draft before loading. |
 | `Tab` in Normal | Focus existing results. From results, `i`, `/` or `Tab` returns to the worksheet. |
