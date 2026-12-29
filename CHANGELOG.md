@@ -1,4 +1,9 @@
-# Changelog
+ # Changelog
+
+## 0.11.1 - 2026-12-29
+
+- **AXQL in Neovim:** Press `;` in the picker and type `SELECT upd` in Insert mode. The [worksheet](AXQL.md#editing-and-navigation) shows `updated_timestamp`, its type and a description without inserting it. `Tab` advances, `Ctrl-Y` accepts and `Ctrl-E` dismisses. No plugin or language server is required.
+- **Rex:** `Enter` and `E` can again focus an existing tab in another [Rex session](README.md#use-superlogical-rex) on the same server. Enable Remote Control in the invoking app. If another app shares the destination, select the tab manually. AX won't switch the other app or open a duplicate.
 
 ## 0.11.0 - 2026-12-28
 
