@@ -953,11 +953,14 @@ func TestTTYCapsFocusHandoffAndPromotion(t *testing.T) {
 		cmd2, tty2 := launchViewer(t, info, "TERM_PROGRAM=tern", "OSC7577_TOKEN=")
 		until(t, tty2, "READY")
 
-		// Focus tty1 -> FOCUS_IN, blur tty1 -> FOCUS_OUT (no viewer focused).
+		// Both viewers receive the harness output. Observe each tty1 event on
+		// both before sending the next: until consumes the entire matching read.
 		_, _ = tty1.WriteString("\x1b[I")
 		until(t, tty1, "FOCUS_IN")
+		until(t, tty2, "FOCUS_IN")
 		_, _ = tty1.WriteString("\x1b[O")
 		until(t, tty1, "FOCUS_OUT")
+		until(t, tty2, "FOCUS_OUT")
 
 		// Focusing passive tty2 delivers session FOCUS_IN without emitting a
 		// promotion repaint on tty2; blurring tty2 delivers FOCUS_OUT.

@@ -283,6 +283,7 @@ func TestAXQLTerminalControlPunctuation(t *testing.T) {
 
 func TestAXQLTerminalResizeAndDiscard(t *testing.T) {
 	p := privateWorksheetPicker(t, "vim")
+	t.Setenv("VIMINIT", "set nocompatible showmode")
 	p.sc.tty = p.sc.out
 	openInlineAXQL(p, "SELECT 1;")
 	tm := p.axql.terminal
@@ -295,56 +296,65 @@ func TestAXQLTerminalResizeAndDiscard(t *testing.T) {
 		}
 		p.closeAXQLEditor()
 	}()
-	wait := func(want string) {
+	wait := func(want string, insert bool) {
 		t.Helper()
 		timer := time.NewTimer(3 * time.Second)
 		defer timer.Stop()
 		for {
 			frame := view.StripANSI(strings.Join(p.renderAXQLEditorPane(40, 6), "\n"))
-			if strings.Contains(frame, want) && strings.Contains(frame, "vim") {
+			if strings.Contains(frame, want) && strings.Contains(frame, "vim") &&
+				strings.Contains(frame, "-- INSERT --") == insert && !tm.vt.CursorHidden() {
 				return
 			}
 			select {
 			case data := <-tm.output:
 				tm.vt.Write(data)
 			case <-timer.C:
-				t.Fatalf("missing %q in %s", want, frame)
+				t.Fatalf("waiting for %q (insert=%t, cursor hidden=%t) in %s", want, insert, tm.vt.CursorHidden(), frame)
 			}
 		}
 	}
-	wait("SELECT 1;")
+	wait("SELECT 1;", false)
 	size, err := pty.GetsizeFull(tm.master)
 	if err != nil || size.Cols != 38 || size.Rows != 5 {
 		t.Fatalf("resize: %+v %v", size, err)
 	}
 	p.handle(ev{t: evMouse, m: mouseEvent{x: 0, y: 0, action: mouseDown}})
-	for _, r := range "Axyz" {
+	// Vim can defer the mode display while it has typeahead. Observe Insert
+	// before typing so a missing banner cannot masquerade as an interrupt.
+	p.handle(ev{t: evRune, r: 'A'})
+	wait("SELECT 1;", true)
+	for _, r := range "xyz" {
 		p.handle(ev{t: evRune, r: r})
 	}
-	wait("xyz")
+	wait("SELECT 1;xyz", true)
 	p.handle(ev{t: evCtrlC})
 	if p.axql.terminal != tm || !p.axql.focused {
 		t.Fatal("Ctrl-C escaped the native editor")
 	}
-	// Wait for the editor to process the interrupt before sending more input.
-	for strings.Contains(tm.vt.String(), "-- INSERT --") {
-		select {
-		case data := <-tm.output:
-			tm.vt.Write(data)
-		case <-time.After(3 * time.Second):
-			t.Fatal("Ctrl-C did not exit Insert")
-		}
-	}
-	p.handle(ev{t: evEsc})
+	// Vim flushes typeahead on Ctrl-C. Wait for its redraw, then require
+	// the command to appear without an extra Esc masking a missed Ctrl-C.
+	wait("SELECT 1;xyz", false)
 	for _, r := range ":q!" {
 		p.handle(ev{t: evRune, r: r})
 	}
+	wait(":q!", false)
 	p.handle(ev{t: evEnter})
-	select {
-	case <-tm.done:
-		p.finishWorksheetTerminal()
-	case <-time.After(3 * time.Second):
-		t.Fatal("Vim did not discard")
+	deadline := time.After(3 * time.Second)
+discard:
+	for {
+		select {
+		case data := <-tm.output:
+			tm.vt.Write(data)
+		case <-tm.done:
+			if !tm.cmd.ProcessState.Success() {
+				t.Fatalf("Vim did not discard: %v", tm.cmd.ProcessState)
+			}
+			p.finishWorksheetTerminal()
+			break discard
+		case <-deadline:
+			t.Fatalf("Vim did not discard: %s", tm.vt.String())
+		}
 	}
 	if _, err := os.Stat(tm.dir); !os.IsNotExist(err) || p.axql.ed.text != "SELECT 1;" || !p.axql.focused {
 		t.Fatalf("discard: %q, cleanup: %v", p.axql.ed.text, err)
