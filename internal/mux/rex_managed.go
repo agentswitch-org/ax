@@ -119,7 +119,32 @@ func visitRexManagedResume(m Multiplexer, start func() (broker.Info, error)) (bo
 	return true, info, r.openManagedTabWithVisit(args, visit, true)
 }
 
+// Resolve a direct selector once, before discovery or a split-only check.
+// Keep the native ID for every fresh connection, even if the label moves.
+func (r rexMux) pinDirectClient(args map[string]any) error {
+	if args["direct"] != true || args["client"] == "" {
+		return nil
+	}
+	selector := args["client"].(string)
+	if rexNativeID(selector, "client") {
+		return nil
+	}
+	var reply struct{ Clients []rexPlaceClient }
+	if err := r.call("client.list", nil, &reply); err != nil {
+		return err
+	}
+	id, err := rexSelectClient(reply.Clients, args["session"].(string), "", selector)
+	if err != nil {
+		return fmt.Errorf("Rex picker source not confirmed: %w", err)
+	}
+	args["client"] = id
+	return nil
+}
+
 func (r rexMux) directSplitCount(args map[string]any) (int, error) {
+	if err := r.pinDirectClient(args); err != nil {
+		return 0, err
+	}
 	var snap struct {
 		Revision uint64
 		Tiled    int
@@ -285,6 +310,9 @@ func (r rexMux) focusManagedTarget(args map[string]any, dst rexManagedTarget) er
 func (r rexMux) reuseManaged(args map[string]any, visit *popupVisit) (bool, error) {
 	if visit.host.Name == "" && len(visit.owner.Clients) == 0 {
 		return false, nil
+	}
+	if err := r.pinDirectClient(args); err != nil {
+		return false, err
 	}
 	var view struct {
 		Revision uint64
@@ -484,7 +512,7 @@ func (r rexMux) createManagedTab(args map[string]any, visit *popupVisit) error {
 }
 
 // Validate the launcher on the same connection as each mutation. Never
-// resolve an app by label, size owner or recency.
+// re-resolve a pinned app by label, size owner or recency.
 const rexManagedSource = `
 local a = rex.args
 local function fail(code, err)

@@ -59,8 +59,13 @@ vim.fn.setreg('a', 'ex_register')`), 0600); err != nil {
 
 func openTestNvim(t *testing.T, p *picker, initial string) *nvimWorksheet {
 	t.Helper()
+	return openTestNvimAt(t, p, initial, len(initial))
+}
+
+func openTestNvimAt(t *testing.T, p *picker, initial string, cursor int) *nvimWorksheet {
+	t.Helper()
 	openInlineAXQL(p, initial)
-	n, err := newNvimWorksheet("nvim", axqlDraftState{Query: initial, Cursor: len(initial), Revision: p.axqlDraftBaseRev}, 98, 8, 5*time.Second)
+	n, err := newNvimWorksheet("nvim", axqlDraftState{Query: initial, Cursor: cursor, Revision: p.axqlDraftBaseRev}, 98, 8, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +93,34 @@ func waitNvimFrame(t *testing.T, n *nvimWorksheet, match string) {
 	}
 }
 
+func waitNvimCompletion(t *testing.T, n *nvimWorksheet, prefix, suffix string, visible bool, selected int) string {
+	t.Helper()
+	// nvim_input queues keys. A snapshot can land between Neovim
+	// deleting the previous match and inserting its replacement.
+	want := prefix + suffix
+	deadline := time.After(3 * time.Second)
+	for {
+		var menu struct {
+			Visible  int          `msgpack:"visible"`
+			Selected int          `msgpack:"selected"`
+			Global   string       `msgpack:"global"`
+			Draft    nvimSnapshot `msgpack:"draft"`
+		}
+		if err := n.client.ExecLua(`return {visible=vim.fn.pumvisible(), draft=ax_worksheet.snapshot(),
+			selected=vim.fn.complete_info({'selected'}).selected, global=vim.go.completeopt}`, &menu); err != nil {
+			t.Fatal(err)
+		}
+		if menu.Draft.Text == want && menu.Draft.Cursor == len(prefix) && (menu.Visible == 1) == visible && menu.Selected == selected {
+			return menu.Global
+		}
+		select {
+		case <-n.grid.wake:
+		case <-deadline:
+			t.Fatalf("want %q at byte %d (visible=%t selected=%d), got %+v", want, len(prefix), visible, selected, menu)
+		}
+	}
+}
+
 func TestAXQLNvimCompletion(t *testing.T) {
 	p := newNvimTestPicker(t, nil)
 	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "nvim", "init.lua")
@@ -99,29 +132,8 @@ if vim.fn.exists('+autocomplete') == 1 then vim.o.autocomplete = true end`), 060
 	n := openTestNvim(t, p, "")
 	check := func(want string, visible bool, selected int) {
 		t.Helper()
-		// nvim_input queues keys. A snapshot can land between Neovim
-		// deleting the previous match and inserting its replacement.
-		deadline := time.After(3 * time.Second)
-		for {
-			var menu struct {
-				Visible  int          `msgpack:"visible"`
-				Selected int          `msgpack:"selected"`
-				Global   string       `msgpack:"global"`
-				Draft    nvimSnapshot `msgpack:"draft"`
-			}
-			if err := n.client.ExecLua(`return {visible=vim.fn.pumvisible(), draft=ax_worksheet.snapshot(),
-				selected=vim.fn.complete_info({'selected'}).selected, global=vim.go.completeopt}`, &menu); err != nil {
-				t.Fatal(err)
-			}
-			if menu.Draft.Text == want && menu.Draft.Cursor == len(want) && (menu.Visible == 1) == visible &&
-				menu.Selected == selected && menu.Global == "menu,preview,longest" {
-				return
-			}
-			select {
-			case <-n.grid.wake:
-			case <-deadline:
-				t.Fatalf("want %q (visible=%t selected=%d), got %+v", want, visible, selected, menu)
-			}
+		if global := waitNvimCompletion(t, n, want, "", visible, selected); global != "menu,preview,longest" {
+			t.Fatalf("completion changed global completeopt to %q", global)
 		}
 	}
 
@@ -166,6 +178,94 @@ if vim.fn.exists('+autocomplete') == 1 then vim.o.autocomplete = true end`), 060
 	if p.axqlResultsActive() {
 		t.Fatal("Enter ran the query")
 	}
+}
+
+func TestAXQLNvimCompletionReplaceSpan(t *testing.T) {
+	const update = "UPDATE sessions SET status = "
+	const where = " WHERE id = '1'"
+	const partial = update + "'cl"
+	const closed = update + "'closed'"
+	const tail = "'" + where
+
+	t.Run("accept only after selection", func(t *testing.T) {
+		p := newNvimTestPicker(t, nil)
+		n := openTestNvimAt(t, p, partial+tail, len(partial))
+		waitNvimFrame(t, n, "-- INSERT --")
+		p.handle(ev{t: evTab})
+		waitNvimCompletion(t, n, partial, tail, true, -1)
+		p.handle(ev{t: evCtrl, r: 'y'})
+		waitNvimCompletion(t, n, partial, tail, false, -1)
+		preview := func() {
+			t.Helper()
+			p.handle(ev{t: evTab})
+			waitNvimCompletion(t, n, partial, tail, true, -1)
+			p.handle(ev{t: evTab})
+			waitNvimCompletion(t, n, closed, tail, true, 0)
+		}
+		preview()
+		p.handle(ev{t: evCtrl, r: 'e'})
+		waitNvimCompletion(t, n, partial, tail, false, -1)
+		preview()
+		p.handle(ev{t: evCtrl, r: 'y'})
+		waitNvimCompletion(t, n, closed, where, false, -1)
+	})
+
+	t.Run("identifier before clause", func(t *testing.T) {
+		p := newNvimTestPicker(t, nil)
+		const before = "SELECT '界', upd"
+		const from = " FROM sessions"
+		n := openTestNvimAt(t, p, before+"old"+from, len(before))
+		waitNvimFrame(t, n, "-- INSERT --")
+		p.handle(ev{t: evTab})
+		waitNvimCompletion(t, n, before, "old"+from, true, -1)
+		p.handle(ev{t: evCtrl, r: 'n'})
+		p.handle(ev{t: evCtrl, r: 'y'})
+		waitNvimCompletion(t, n, "SELECT '界', updated_timestamp", from, false, -1)
+	})
+
+	t.Run("typed prefix and Unicode suffix", func(t *testing.T) {
+		p := newNvimTestPicker(t, nil)
+		const first = "SELECT '界';\n"
+		const before = first + update + "'c"
+		const after = "界''é'" + where
+		n := openTestNvimAt(t, p, before+after, len(before))
+		waitNvimFrame(t, n, "-- INSERT --")
+		p.handle(ev{t: evRune, r: 'l'})
+		waitNvimCompletion(t, n, first+partial, after, true, -1)
+		p.handle(ev{t: evCtrl, r: 'n'})
+		p.handle(ev{t: evCtrl, r: 'y'})
+		waitNvimCompletion(t, n, first+closed, where, false, -1)
+	})
+
+	t.Run("typing and Enter without selection", func(t *testing.T) {
+		p := newNvimTestPicker(t, nil)
+		n := openTestNvimAt(t, p, partial+tail, len(partial))
+		waitNvimFrame(t, n, "-- INSERT --")
+		p.handle(ev{t: evTab})
+		waitNvimCompletion(t, n, partial, tail, true, -1)
+		p.handle(ev{t: evRune, r: 'o'})
+		waitNvimCompletion(t, n, partial+"o", tail, true, -1)
+		p.handle(ev{t: evEnter})
+		waitNvimCompletion(t, n, partial+"o\n", tail, false, -1)
+		if p.axqlResultsActive() {
+			t.Fatal("Enter ran the query")
+		}
+	})
+
+	t.Run("plugin takes over menu", func(t *testing.T) {
+		p := newNvimTestPicker(t, nil)
+		n := openTestNvimAt(t, p, partial+tail, len(partial))
+		waitNvimFrame(t, n, "-- INSERT --")
+		p.handle(ev{t: evTab})
+		waitNvimCompletion(t, n, partial, tail, true, -1)
+		if err := n.client.ExecLua(`vim.o.completeopt = 'menuone,noselect'
+			vim.fn.complete(..., {{word="'client'", user_data={source="plugin"}}})`, nil, len(update)+1); err != nil {
+			t.Fatal(err)
+		}
+		p.handle(ev{t: evCtrl, r: 'n'})
+		p.handle(ev{t: evCtrl, r: 'y'})
+		waitNvimCompletion(t, n, update+"'client'", tail, false, -1)
+	})
 }
 
 func TestAXQLNvimCompletionMidLine(t *testing.T) {

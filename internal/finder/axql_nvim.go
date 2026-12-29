@@ -114,7 +114,7 @@ func nvimCompletions(text string, cursor int) ([]any, error) {
 		label, meta := formatSuggestionParts(c)
 		items = append(items, map[string]string{"word": c.InsertText, "abbr": label, "menu": meta})
 	}
-	return []any{res.Replace.Start, items}, nil
+	return []any{res.Replace.Start, items, res.Replace.End}, nil
 }
 
 func newNvimWorksheet(path string, initial axqlDraftState, w, h int, timeout time.Duration) (*nvimWorksheet, error) {

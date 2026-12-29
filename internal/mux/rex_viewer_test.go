@@ -367,8 +367,33 @@ func TestRexPopupManagedViewer(t *testing.T) {
 	}
 }
 
+// Run the direct visit inside a private tiled terminal so the real picker
+// process, foreground, and viewer checks apply without a separate AX build.
+func TestRexManagedDirectClient(t *testing.T) {
+	if run := os.Getenv("AX_TEST_REX_DIRECT_RUN"); run != "" {
+		handled, err := VisitManagedDirect(currentRex(), "fixture", run, "", config.Host{}, nil)
+		if !handled {
+			t.Fatal("direct visit fell through")
+		}
+		if err != nil {
+			fmt.Println(err)
+			// Keep the rejected caller visible for native focus checks.
+			_, _ = io.Copy(io.Discard, os.Stdin)
+		}
+		return
+	}
+	if os.Getenv("AX_TEST_REX_VIEWERS") != "1" {
+		t.Skip("AX_TEST_REX_VIEWERS=1 enables isolated Rex servers")
+	}
+	for _, name := range []string{"unique", "ambiguous", "missing", "stale-id", "native-id", "replaced", "shared"} {
+		t.Run(name, func(t *testing.T) { testRexManagedVisit(t, os.Args[0], "switch-direct-label-"+name) })
+	}
+}
+
+const rexStaleClient = "client:01234567-89ab-cdef-0123-456789abcde1"
+
 // Stock rex do clients can receive client.perform and send client.reply, but
-// advertise kind=cli. Project just their kind in the private picker's Lua VM;
+// advertise kind=cli. Project app kinds and labels in the private picker's Lua VM;
 // Rex itself enforces attachment, routes actions and maintains native focus.
 func rexSelectionClients(t *testing.T, r rexMux, root, source, dst, name string) (string, string) {
 	t.Helper()
@@ -418,13 +443,25 @@ end`
 	app := start(source, "invoker")
 	peer := ""
 	switch name {
-	case "switch-ambiguous", "switch-replaced", "switch-popup":
+	case "switch-ambiguous", "switch-replaced", "switch-popup", "switch-direct-label-unique",
+		"switch-direct-label-ambiguous", "switch-direct-label-native-id", "switch-direct-label-replaced":
 		peer = start(source, "peer-app")
-	case "switch-shared":
+	case "switch-shared", "switch-direct-label-shared":
 		peer = start(dst, "peer-app")
 	}
+	label, peerLabel := "desk", "desk"
+	if name == "switch-direct-label-unique" {
+		peerLabel = "other"
+	}
+	if name == "switch-direct-label-stale-id" {
+		label = rexStaleClient
+	}
+	replace := name == "switch-replaced" || name == "switch-direct-label-replaced"
 	shim := fmt.Sprintf(`#!/bin/bash
 args=("$@")
+if [[ ${args[*]: -4} == "api call client.list -" ]]; then
+  args=(--server %q --autostart=false do -s %q -e 'return assert(rex.call("client.list"))' --args '{}')
+fi
 for ((i=0; i<$#; i++)); do
   if [[ ${args[i]} == -e ]]; then
     args[i+1]='
@@ -437,10 +474,11 @@ if %t and rex.args.reuse then
 end
 rex.call = function(method, params)
   local out, err = native(method, params)
-  if out and method == "session.list_clients" then
+  if out and (method == "session.list_clients" or method == "client.list") then
     for _, c in ipairs(out.clients or {}) do
       if (c.client_id == %q and not replace) or (c.client_id == %q and (%t or replace)) then
         c.info.kind = "app"
+        c.info.label = c.client_id == %q and %q or %q
       end
     end
   end
@@ -451,7 +489,7 @@ end
   fi
 done
 exec %q "${args[@]}"
-`, name == "switch-replaced", name == "switch-stale", r.exe, r.endpoint, app, peer, name != "switch-replaced", r.exe)
+`, r.endpoint, source, replace, name == "switch-stale", r.exe, r.endpoint, app, peer, !replace, app, label, peerLabel, r.exe)
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "rex"), []byte(shim), 0700); err != nil {
 		t.Fatal(err)
@@ -551,6 +589,20 @@ func testRexManagedVisit(t *testing.T, ax, name string) {
 		client, path := rexSelectionClients(t, r, root, source.ID, dst, name)
 		// Rex prepends its CLI directory to the terminal environment.
 		command := []string{"/usr/bin/env", "PATH=" + path, ax, "pick"}
+		labelCase, testDirect := strings.CutPrefix(name, "switch-direct-label-")
+		if testDirect {
+			selector := "desk"
+			switch labelCase {
+			case "missing":
+				selector = "unknown"
+			case "stale-id":
+				selector = rexStaleClient
+			case "native-id":
+				selector = client
+			}
+			command = []string{"/usr/bin/env", "PATH=" + path, "REX_CLIENT=" + selector,
+				"AX_TEST_REX_DIRECT_RUN=" + info.RunID, ax, "-test.run=^TestRexManagedDirectClient$"}
+		}
 		var picker rexCreatedWindow
 		if direct {
 			args := []string{"window", "new", "-s", source.ID, "--json", "--shell=none", "--"}
@@ -566,15 +618,23 @@ func testRexManagedVisit(t *testing.T, ax, name string) {
 			}, &picker))
 		}
 		pick := picker.Blocks[0]
-		screen(pick, "fixture")
-		key(pick, "enter")
+		if !testDirect {
+			screen(pick, "fixture")
+			key(pick, "enter")
+		}
 		wantAction := client + " session.select " + dst + " " + viewer.ID + "\n"
 		rejected := true
 		switch name {
-		case "switch-ambiguous", "switch-replaced", "switch-stale":
+		case "switch-direct-label-ambiguous":
+			wantAction = ""
+			screen(pick, "multiple matching Rex apps")
+		case "switch-direct-label-missing":
+			wantAction = ""
+			screen(pick, "no connected Rex app")
+		case "switch-ambiguous", "switch-replaced", "switch-stale", "switch-direct-label-stale-id", "switch-direct-label-replaced":
 			wantAction = ""
 			screen(pick, "not confirmed")
-		case "switch-shared":
+		case "switch-shared", "switch-direct-label-shared":
 			wantAction = ""
 			screen(pick, "session shared")
 		case "switch-refused":
