@@ -384,6 +384,18 @@ func TestHeadlessReconnectOrderingResizeAndExit(t *testing.T) {
 	_, _ = c.Write([]byte("quit\r"))
 	until(t, c, "finished")
 	eventually(t, func() bool { return len(List()) == 0 })
+	// The supervisor closes its socket before releasing the Session claim.
+	eventually(t, func() bool {
+		release, err := live.Claim(i.ID)
+		if errors.Is(err, axdir.ErrLocked) {
+			return false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		return true
+	})
 	next := start(t, spec)
 	if next.RunID == i.RunID || Stop(t.Context(), i.ID, i.RunID) == nil || Send(t.Context(), i.ID, "", "wrong", true, false) == nil {
 		t.Fatal("accepted stale or unpinned action")
