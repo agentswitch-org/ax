@@ -73,13 +73,9 @@ func rexDirectArgs(m Multiplexer) (rexMux, map[string]any, bool) {
 		src.Root <= 1 || src.Foreground <= 1 || !verifySelfInRootProcess(src.Root) || !verifySelfInRootProcess(src.Foreground) {
 		return rexMux{}, nil, false
 	}
-	client := os.Getenv("REX_CLIENT")
-	if client != "" && !rexNativeID(client, "client") {
-		client = ""
-	}
 	args := map[string]any{"instance": r.generation, "session": src.Session, "window": src.Window, "origin": "",
 		"picker": r.caller, "pid": os.Getpid(), "direct_root": src.Root, "direct_fg": src.Foreground,
-		"uid": os.Getuid(), "client": client, "direct": true}
+		"uid": os.Getuid(), "client": os.Getenv("REX_CLIENT"), "direct": true}
 	return r, args, true
 }
 
@@ -241,6 +237,7 @@ type rexManagedTarget struct {
 	Session, Window, Block string
 	Revision               uint64
 	Root, Foreground       int
+	Shared                 bool
 }
 
 func rexManagedPreCreateError(code string) bool {
@@ -291,6 +288,7 @@ func (r rexMux) reuseManaged(args map[string]any, visit *popupVisit) (bool, erro
 	}
 	var view struct {
 		Revision uint64
+		App      string
 		Targets  []rexManagedTarget
 	}
 	if err := r.request(context.Background(), args, &view, "do", "-s", r.caller, "-b", r.caller, "-e", rexManagedTargets, "--args", "-"); err != nil {
@@ -299,7 +297,10 @@ func (r rexMux) reuseManaged(args map[string]any, visit *popupVisit) (bool, erro
 	if view.Revision == 0 {
 		return false, errViewerChanged
 	}
-	args["revision"] = view.Revision
+	// Direct pickers can infer a sole attached app. Never resolve a different
+	// sole app on the fresh connection used for focus or creation.
+	args["revision"], args["expected_app"] = view.Revision, view.App
+	shared := false
 	for _, dst := range view.Targets {
 		if dst.Session != "" && !rexNativeID(dst.Session, "session") {
 			return false, errViewerChanged
@@ -314,6 +315,10 @@ func (r rexMux) reuseManaged(args map[string]any, visit *popupVisit) (bool, erro
 		if pid < 0 || dst.Foreground <= 1 {
 			return false, errViewerChanged
 		}
+		if dst.Shared {
+			shared = true
+			continue
+		}
 		if err := visit.confirm(dst.Root, pid); err != nil {
 			return false, err
 		}
@@ -324,6 +329,9 @@ func (r rexMux) reuseManaged(args map[string]any, visit *popupVisit) (bool, erro
 			return true, err
 		}
 		return true, visit.confirm(dst.Root, pid)
+	}
+	if shared {
+		return true, errors.New("Rex viewer is open in a session shared with another app; switch tabs manually")
 	}
 	return false, nil
 }
@@ -475,8 +483,8 @@ func (r rexMux) createManagedTab(args map[string]any, visit *popupVisit) error {
 	return visit.confirm(pid, pid)
 }
 
-// Validate the launcher on the same connection as each mutation. Scope all
-// calls to its session; never resolve an app by label, size owner or recency.
+// Validate the launcher on the same connection as each mutation. Never
+// resolve an app by label, size owner or recency.
 const rexManagedSource = `
 local a = rex.args
 local function fail(code, err)
@@ -548,16 +556,18 @@ local function client()
       end
     end
   end
-  if a.client ~= "" and not matched then fail("client_missing") end
+  if a.client ~= "" and (not matched or (a.direct and not app)) then fail("client_missing") end
   return app
 end
-local function other_app_attached(sid, self_app)
+local function destination_apps(sid, self_app)
+  local attached = false
   for _, c in ipairs(call("list_clients", "session.list_clients", {session_id=sid}).clients or {}) do
-    if c.connection_state == "connected" and c.info and c.info.kind == "app" and c.client_id ~= self_app then
-      return true
+    if c.connection_state ~= "lost" and c.info and c.info.kind == "app" then
+      if c.client_id ~= self_app then return true, false end
+      attached = c.connection_state == "connected"
     end
   end
-  return false
+  return false, attached
 end
 local function launcher(view)
   local source = window(view, a.window, "window_missing")
@@ -595,6 +605,7 @@ local function launcher(view)
 end
 local app = client()
 local invoking_app = (app and (app == a.client or (a.direct and a.client == ""))) and app or nil
+if a.expected_app and a.expected_app ~= (invoking_app or "") then fail("client_missing") end
 local v, err = rex.session.view{}
 if not v then fail("session_view", err) end
 if a.revision and v.revision ~= a.revision then fail("stale_revision") end
@@ -654,7 +665,7 @@ collect_local(source)
 for _, w in ipairs(v.windows or {}) do if w.window_id ~= a.window then collect_local(w) end end
 if invoking_app then
   local list = call("session_view", "session.attach_all", {event_scope="session"})
-  local function collect_other(sid, rev, w)
+  local function collect_other(sid, rev, w, shared)
     local deferred = {}
     for _, layer in ipairs(w.layers) do
       if layer.kind == "tiled" then
@@ -662,7 +673,7 @@ if invoking_app then
           if terminal(layer, b) then
             local p = call("target_process", "com.superlogical.terminal.process", {session_id=sid, block_id=b.block_id})
             if p and not p.last_exit and owned_child(p) then
-              local t = {session=sid, revision=rev, window=w.window_id, block=b.block_id,
+              local t = {session=sid, revision=rev, window=w.window_id, block=b.block_id, shared=shared,
                 root=p.child.pid, foreground=p.foreground and p.foreground.pid}
               if b.block_id == w.focused_block_id then table.insert(targets, t)
               else table.insert(deferred, t) end
@@ -674,18 +685,20 @@ if invoking_app then
     for _, t in ipairs(deferred) do table.insert(targets, t) end
   end
   for _, s in ipairs(list.sessions or {}) do
-    if s.session_id ~= a.session and not other_app_attached(s.session_id, invoking_app) then
+    if s.session_id ~= a.session then
+      -- A shared viewer is not a focus candidate, but it isn't unopened either.
+      local shared = destination_apps(s.session_id, invoking_app)
       local sv = call("session_view", "session.view", {session_id=s.session_id})
       for _, w in ipairs(sv.windows or {}) do
-        if w.window_id == sv.active_window_id then collect_other(s.session_id, sv.revision, w) end
+        if w.window_id == sv.active_window_id then collect_other(s.session_id, sv.revision, w, shared) end
       end
       for _, w in ipairs(sv.windows or {}) do
-        if w.window_id ~= sv.active_window_id then collect_other(s.session_id, sv.revision, w) end
+        if w.window_id ~= sv.active_window_id then collect_other(s.session_id, sv.revision, w, shared) end
       end
     end
   end
 end
-return {revision=v.revision, targets=(#targets > 0) and targets or nil}`
+return {revision=v.revision, app=invoking_app, targets=(#targets > 0) and targets or nil}`
 
 const rexManagedCreate = rexManagedSource + `
 local result, err = rex.session.new_window{focus=false, layout={block={
@@ -723,22 +736,32 @@ local function check(view)
 end
 if cross_session then
   if not a.reuse or not invoking_app then fail("client_missing") end
-  if other_app_attached(dst_session, invoking_app) then fail("client_ambiguous") end
-  local dv = call("session_view", "session.view", {session_id=dst_session})
-  if a.target_revision and dv.revision ~= a.target_revision then fail("stale_revision") end
+  -- Discovery's attach_all was on a different rex do connection. Attach
+  -- this one to the exact destination before even listing its clients.
+  local dst = {session_id=dst_session}
+  local dv = call("session_view", "session.attach", dst).view
+  if dv.revision ~= a.target_revision then fail("stale_revision") end
   check(dv)
+  if destination_apps(dst_session, invoking_app) then fail("client_ambiguous") end
   local result, cerr = rex.call("client.perform", {client_id=invoking_app, action="session.select", origin="cli",
     timeout_ms=3000, session_id=dst_session, args={session_id=dst_session, window_id=a.target}})
   if not result or result.performed_by ~= invoking_app then fail("client_perform", cerr) end
-  local focused, ferr = rex.call("session.focus_block", {session_id=dst_session, block_id=a.block})
-  if not focused then fail("focus_block", ferr) end
+  -- session.select can detach the app from the source. Recheck the exact
+  -- client and viewer after its reply, before changing shared server focus.
+  local function confirm_destination()
+    local shared, attached = destination_apps(dst_session, invoking_app)
+    if shared then fail("client_ambiguous") end
+    if not attached and client() ~= invoking_app then fail("client_missing") end
+    local view = call("session_view", "session.view", dst)
+    return check(view).focused_block_id == a.block and view.active_window_id == a.target
+  end
   v, err = rex.session.view{}
   if not v then fail("session_view", err) end
   launcher(v)
-  if client() ~= invoking_app then fail("client_missing") end
-  if other_app_attached(dst_session, invoking_app) then fail("client_ambiguous") end
-  dv = call("session_view", "session.view", {session_id=dst_session})
-  if check(dv).focused_block_id ~= a.block or dv.active_window_id ~= a.target then fail("focus_confirm") end
+  if not confirm_destination() then
+    call("focus_block", "session.focus_block", {session_id=dst_session, block_id=a.block})
+    if not confirm_destination() then fail("focus_confirm") end
+  end
   return {focused=a.block}
 end
 check(v)

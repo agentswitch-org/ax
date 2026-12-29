@@ -358,9 +358,105 @@ func TestRexPopupManagedViewer(t *testing.T) {
 	if os.Getenv("AX_TEST_REX_VIEWERS") != "1" || !filepath.IsAbs(ax) {
 		t.Skip("requires AX_TEST_REX_VIEWERS=1 and AX_TEST_BINARY")
 	}
-	for _, name := range []string{"launcher", "unmarked", "isolated", "peer", "lost-focus", "stale-source", "stale-client", "ambiguous-layer", "not-floating", "replaced"} {
+	for _, name := range []string{
+		"launcher", "unmarked", "isolated", "peer", "lost-focus", "stale-source", "stale-client", "ambiguous-layer", "not-floating", "replaced",
+		"switch-popup", "switch-popup-reverse", "switch-same", "switch-direct", "switch-direct-reverse", "switch-direct-same",
+		"switch-ambiguous", "switch-replaced", "switch-shared", "switch-refused", "switch-stale",
+	} {
 		t.Run(name, func(t *testing.T) { testRexManagedVisit(t, ax, name) })
 	}
+}
+
+// Stock rex do clients can receive client.perform and send client.reply, but
+// advertise kind=cli. Project just their kind in the private picker's Lua VM;
+// Rex itself enforces attachment, routes actions and maintains native focus.
+func rexSelectionClients(t *testing.T, r rexMux, root, source, dst, name string) (string, string) {
+	t.Helper()
+	start := func(sid, label string) string {
+		t.Helper()
+		const listen = `
+local a = rex.args
+local id = assert(rex.call("session.attach", {session_id=rex.session_id})).client_id
+local f = assert(io.open(a.ready, "w"))
+f:write(id)
+f:close()
+while true do
+  local ev = assert(rex.wait("client_perform_requested", nil, 30))
+  local log = assert(io.open(a.log, "a"))
+  log:write(id, " ", ev.action, " ", ev.args.session_id, " ", ev.args.window_id, "\n")
+  log:close()
+  if a.refuse then
+    assert(rex.call("client.reply", {call_id=ev.call_id, error={code="refused", message="disabled"}}))
+  else
+    assert(rex.call("session.attach", {session_id=ev.args.session_id}))
+    if ev.args.session_id ~= rex.session_id then
+      assert(rex.call("session.detach", {session_id=rex.session_id}))
+    end
+    assert(rex.call("client.reply", {call_id=ev.call_id, result={}}))
+  end
+end`
+		ready := filepath.Join(root, label)
+		args, err := json.Marshal(map[string]any{"ready": ready, "log": filepath.Join(root, "actions"), "refuse": name == "switch-refused"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(r.exe, "--server", r.endpoint, "--autostart=false", "do", "-s", sid, "-e", listen, "--args", string(args))
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
+			if data, err := os.ReadFile(ready); err == nil && rexNativeID(string(data), "client") {
+				return string(data)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("fixture client did not attach")
+		return ""
+	}
+	app := start(source, "invoker")
+	peer := ""
+	switch name {
+	case "switch-ambiguous", "switch-replaced", "switch-popup":
+		peer = start(source, "peer-app")
+	case "switch-shared":
+		peer = start(dst, "peer-app")
+	}
+	shim := fmt.Sprintf(`#!/bin/bash
+args=("$@")
+for ((i=0; i<$#; i++)); do
+  if [[ ${args[i]} == -e ]]; then
+    args[i+1]='
+local native = rex.call
+local replace = %t and rex.args.reuse
+if %t and rex.args.reuse then
+  local args = rex.args
+  local changed = assert(rex.exec{%q, "--server", %q, "--autostart=false", "window", "rename", "-s", args.target_session, args.target, "changed"})
+  assert(changed.ok)
+end
+rex.call = function(method, params)
+  local out, err = native(method, params)
+  if out and method == "session.list_clients" then
+    for _, c in ipairs(out.clients or {}) do
+      if (c.client_id == %q and not replace) or (c.client_id == %q and (%t or replace)) then
+        c.info.kind = "app"
+      end
+    end
+  end
+  return out, err
+end
+'"${args[i+1]}"
+    break
+  fi
+done
+exec %q "${args[@]}"
+`, name == "switch-replaced", name == "switch-stale", r.exe, r.endpoint, app, peer, name != "switch-replaced", r.exe)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "rex"), []byte(shim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return app, bin + ":" + os.Getenv("PATH")
 }
 
 func testRexManagedVisit(t *testing.T, ax, name string) {
@@ -431,6 +527,108 @@ func testRexManagedVisit(t *testing.T, ax, name string) {
 			t.Fatalf("expected %d viewers of the original run: %+v", count, now)
 		}
 		return now
+	}
+	if strings.HasPrefix(name, "switch-") {
+		var other rexCreatedSession
+		must(r.run(t.Context(), nil, &other, "new", "other", "--json", "--shell=none", "--", "/bin/cat"))
+		direct := strings.HasPrefix(name, "switch-direct") || name == "switch-ambiguous" || name == "switch-replaced"
+		if strings.HasSuffix(name, "-reverse") {
+			source, other = other, source
+		}
+		src = source.Initial[0]
+		dst, initial := other.ID, other.Initial[0].ID
+		if strings.HasSuffix(name, "-same") {
+			dst, initial = source.ID, src.ID
+		}
+		var viewer, split rexCreatedWindow
+		must(r.run(t.Context(), nil, &viewer, "window", "new", "-s", dst, "--json", "--shell=none", "--", os.Args[0], "__ax_view", info.ID, info.RunID))
+		block := viewer.Blocks[0]
+		screen(block, "POPUP-READY")
+		pid := check(1).Clients[0]
+		// Neither the active tab nor the selected split is the viewer.
+		must(r.run(t.Context(), nil, &split, "split", "-s", dst, "-b", block, "--json", "--shell=none", "--", "/bin/cat"))
+		must(r.call("session.focus_window", map[string]string{"session_id": dst, "window_id": initial}, nil))
+		client, path := rexSelectionClients(t, r, root, source.ID, dst, name)
+		// Rex prepends its CLI directory to the terminal environment.
+		command := []string{"/usr/bin/env", "PATH=" + path, ax, "pick"}
+		var picker rexCreatedWindow
+		if direct {
+			args := []string{"window", "new", "-s", source.ID, "--json", "--shell=none", "--"}
+			must(r.run(t.Context(), nil, &picker, append(args, command...)...))
+		} else {
+			env := map[string]string{"AX_REX_ORIGIN": src.Blocks[0], "AX_REX_ORIGIN_SESSION": source.ID,
+				"AX_REX_ORIGIN_WINDOW": src.ID, "AX_REX_CLIENT": client}
+			opts := map[string]any{"shell": "none", "login": false, "command": command, "env": env, "cwd": root,
+				"exit": map[string]any{"on_completion": true, "quick_exit_threshold_ms": 0}}
+			must(r.call("session.new_layer", map[string]any{
+				"session_id": source.ID, "window_id": src.ID, "focus": true, "bounds": []float64{0.05, 0.075, 0.9, 0.85},
+				"layout": map[string]any{"block": map[string]any{"flavor": "com.superlogical.terminal.shell", "label": "AgentSwitch", "options": opts}},
+			}, &picker))
+		}
+		pick := picker.Blocks[0]
+		screen(pick, "fixture")
+		key(pick, "enter")
+		wantAction := client + " session.select " + dst + " " + viewer.ID + "\n"
+		rejected := true
+		switch name {
+		case "switch-ambiguous", "switch-replaced", "switch-stale":
+			wantAction = ""
+			screen(pick, "not confirmed")
+		case "switch-shared":
+			wantAction = ""
+			screen(pick, "session shared")
+		case "switch-refused":
+			screen(pick, "Rex focus not confirmed")
+		default:
+			rejected = false
+		}
+		if !rejected {
+			wait("picker closed", func() bool {
+				last = capture(pick)
+				v, _, err := r.placeView(Location{Instance: r.generation, SessionID: source.ID})
+				return err == nil && !slices.ContainsFunc(v.Windows, func(w rexPlaceWindow) bool { return w.contains(pick) })
+			})
+		}
+		log, _ := os.ReadFile(filepath.Join(root, "actions"))
+		if string(log) != wantAction {
+			t.Fatalf("app actions: %q, want %q", log, wantAction)
+		}
+		for _, s := range []rexCreatedSession{source, other} {
+			v, _, err := r.placeView(Location{Instance: r.generation, SessionID: s.ID})
+			must(err)
+			count, active := 1, s.Initial[0].ID
+			if rejected && s.ID == source.ID {
+				if direct {
+					count++
+					active = picker.ID
+				}
+				if !slices.ContainsFunc(v.Windows, func(w rexPlaceWindow) bool { return w.ID == active && w.Focused == pick }) {
+					t.Fatalf("rejected selection lost picker focus: %+v", v)
+				}
+			}
+			if s.ID == dst {
+				count++
+				if !rejected {
+					active = viewer.ID
+				}
+			}
+			if len(v.Windows) != count || v.Active != active {
+				t.Fatalf("expected %d windows, active %s: %+v", count, active, v)
+			}
+		}
+		_, w, err := r.placeView(Location{Instance: r.generation, SessionID: dst, WindowID: viewer.ID})
+		must(err)
+		want := block
+		if rejected {
+			want = split.Blocks[0]
+		}
+		if name == "switch-stale" && w.Label != "changed" {
+			t.Fatal("destination revision did not change")
+		}
+		if w.Focused != want || !w.contains(block) || check(1).Clients[0] != pid {
+			t.Fatalf("viewer replaced or wrong split: %+v", w)
+		}
+		return
 	}
 	if name == "launcher" {
 		lua, err := os.ReadFile("../muxkeys/rex.lua")
