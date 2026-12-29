@@ -1787,6 +1787,26 @@ func TestScanConcurrentAdvanceConflictNeverPrunesSource(t *testing.T) {
 	})
 }
 
+func TestScanRejectsNonRegularSHMSidecar(t *testing.T) {
+	isolateEnv(t)
+	cfg := config.Config{}
+	dbPath, err := resolveCacheDBPath(cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shm := dbPath + "-shm"
+	if err := os.Mkdir(shm, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even an empty inventory must reject an unsafe sidecar before treating
+	// an absent database as an empty cache.
+	err = Scan(t.Context(), cfg, nil, Options{}, func(Message) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "-shm") || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected unsafe SHM sidecar error, got %v", err)
+	}
+}
+
 func TestScanConcurrentAttributionResolutionFullFilteredLatestWarm(t *testing.T) {
 	root := isolateEnv(t)
 	ctx := t.Context()

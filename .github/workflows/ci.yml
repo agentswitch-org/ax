@@ -56,6 +56,9 @@ jobs:
         run: make check-web
 
       - name: test (race)
+        # Bound simultaneous PTY and supervisor fixtures on Intel macOS runners.
+        env:
+          GOFLAGS: ${{ runner.os == 'macOS' && '-p=2' || '' }}
         run: go test -race ./...
 
   test-windows:

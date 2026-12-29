@@ -113,6 +113,9 @@ func resolveCacheDBPath(cfg config.Config, createDirs bool) (string, error) {
 	}
 	name := fmt.Sprintf("index-v%d-%s.db", schemaVersion, InventoryKey(cfg))
 	dbPath := filepath.Join(idxDir, name)
+	mu := lifecycleMuStripes.forPath(dbPath)
+	mu.Lock()
+	defer mu.Unlock()
 	if err := checkSafeDBFiles(dbPath); err != nil {
 		return "", err
 	}

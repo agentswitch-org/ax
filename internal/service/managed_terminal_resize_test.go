@@ -175,18 +175,28 @@ func writeSSHDataFrame(t *testing.T, w io.Writer, data []byte) {
 	}
 }
 
+type sshResizeEOF chan struct{}
+
+func (eof sshResizeEOF) Read([]byte) (int, error) {
+	close(eof)
+	return 0, io.EOF
+}
+
 func TestReadManagedInputCoalescesSSHResizeBurstsAndPreservesOrder(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pr.Close()
 
+	// The pipe write only confirms byte delivery. The reader requests the
+	// next header (and reaches EOF) after queuing the final resize.
+	eof := make(sshResizeEOF)
+	input := io.MultiReader(pr, eof)
 	inFirst := make(chan struct{})
-	releaseFirst := make(chan struct{})
 	var once sync.Once
 	stream := &fakeManagedStream{
 		onResize: func(cols, rows uint16) error {
 			once.Do(func() {
 				close(inFirst)
-				<-releaseFirst
+				<-eof
 			})
 			return nil
 		},
@@ -194,7 +204,7 @@ func TestReadManagedInputCoalescesSSHResizeBurstsAndPreservesOrder(t *testing.T)
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- readManagedInput(t.Context(), pr, stream)
+		errCh <- readManagedInput(t.Context(), input, stream)
 	}()
 
 	// Send Resize #1 and wait until client.Resize is actively blocked.
@@ -216,7 +226,6 @@ func TestReadManagedInputCoalescesSSHResizeBurstsAndPreservesOrder(t *testing.T)
 		t.Fatal(err)
 	}
 
-	close(releaseFirst)
 	select {
 	case err := <-errCh:
 		if err != nil {

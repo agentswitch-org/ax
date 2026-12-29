@@ -33,15 +33,21 @@ const (
 var ErrConcurrentUpdate = errors.New("messageindex: concurrent cache update conflict; retry")
 
 var (
-	writeMuStripes       [64]sync.Mutex
+	// SQLite can delete WAL sidecars on last close. On Windows, even Lstat
+	// can fail with access denied during deletion. Keep validation and open
+	// mutually exclusive with close, independent of long-running writers.
+	lifecycleMuStripes   mutexStripes
+	writeMuStripes       mutexStripes
 	errRebuildDB         = errors.New("messageindex: cache schema rebuild required")
 	errConcurrentAdvance = ErrConcurrentUpdate
 )
 
-func stripeMutexForPath(path string) *sync.Mutex {
+type mutexStripes [64]sync.Mutex
+
+func (m *mutexStripes) forPath(path string) *sync.Mutex {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(filepath.Clean(path)))
-	return &writeMuStripes[h.Sum64()%uint64(len(writeMuStripes))]
+	return &m[h.Sum64()%uint64(len(m))]
 }
 
 type store struct {
@@ -151,6 +157,10 @@ func sqliteCacheURI(dbPath string) string {
 }
 
 func openStore(ctx context.Context, dbPath string, create bool) (*store, error) {
+	mu := lifecycleMuStripes.forPath(dbPath)
+	mu.Lock()
+	defer mu.Unlock()
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -205,7 +215,10 @@ func openExistingStore(ctx context.Context, dbPath string) (*store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	_ = hardenDBFilePermissions(dbPath)
+	if err := hardenDBFilePermissions(dbPath); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -308,7 +321,7 @@ func (s *store) verifySchema(ctx context.Context) error {
 }
 
 func initOrRebuildStore(ctx context.Context, dbPath string) (*store, error) {
-	mu := stripeMutexForPath(dbPath)
+	mu := writeMuStripes.forPath(dbPath)
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -527,7 +540,7 @@ func (s *store) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) error) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	mu := stripeMutexForPath(s.dbPath)
+	mu := writeMuStripes.forPath(s.dbPath)
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -555,6 +568,10 @@ func (s *store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	mu := lifecycleMuStripes.forPath(s.dbPath)
+	mu.Lock()
+	defer mu.Unlock()
+
 	err := s.db.Close()
 	s.db = nil
 	_ = hardenDBFilePermissions(s.dbPath)
@@ -729,7 +746,7 @@ func (s *store) scrubIfDeleted(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	mu := stripeMutexForPath(s.dbPath)
+	mu := writeMuStripes.forPath(s.dbPath)
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -865,7 +882,7 @@ func (w *boundedSourceWriter) ensureTx() error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
-	mu := stripeMutexForPath(w.st.dbPath)
+	mu := writeMuStripes.forPath(w.st.dbPath)
 	mu.Lock()
 	conn, err := w.st.db.Conn(w.ctx)
 	if err != nil {
