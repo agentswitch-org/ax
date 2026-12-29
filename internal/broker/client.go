@@ -509,7 +509,9 @@ func (c *Client) request(req request, recover bool) error {
 	deadline := time.Now().Add(viewerTimeout)
 	_ = c.conn.SetWriteDeadline(deadline)
 	if err := writeMessage(c.conn, req); err != nil {
-		c.Close()
+		// Prefer an error already reported by the reader, but don't let
+		// our own Close turn a write timeout into a closed-pipe error.
+		defer c.Close()
 		select {
 		case _, ok := <-c.ack:
 			if !ok && c.ackErr != nil {

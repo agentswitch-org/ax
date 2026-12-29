@@ -176,10 +176,26 @@ func TestViewerStalledSockets(t *testing.T) {
 		if err := c.Resize(100, 30); !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) > 15*time.Second {
 			t.Fatalf("stalled request: %v after %v", err, time.Since(start))
 		}
+		if _, err := readFrame(supervisor); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected disconnect without replay after stalled write: %v", err)
+		}
 		select {
 		case <-v.done:
 		case <-time.After(time.Second):
 			t.Fatal("stalled output still attached")
+		}
+	})
+}
+
+func TestViewerPeerClosedBeforeRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := net.Pipe()
+		c := newViewerClient(t.Context(), local)
+		defer c.Close()
+		peer.Close()
+		synctest.Wait() // Let the reader report EOF before the write fails.
+		if err := c.Resize(100, 30); !errors.Is(err, io.EOF) {
+			t.Fatalf("lost peer EOF on resize: %v", err)
 		}
 	})
 }
