@@ -162,11 +162,11 @@ func TestCLISendVerifiedAncestryAndFailClosedCases(t *testing.T) {
 
 func withFakeAncestry(t *testing.T, ancestors []int, runs []broker.Info, startFn func(int) time.Time) {
 	t.Helper()
-	origAnc, origCen, origStart := callerAncestorsFn, brokerCensusFn, processStartedAtFn
+	origAnc, origRuns, origStart := callerAncestorsFn, ancestorRunsFn, processStartedAtFn
 	callerAncestorsFn = func() []int { return ancestors }
-	brokerCensusFn = func() []broker.Info { return runs }
+	ancestorRunsFn = func([]int) []broker.Info { return runs }
 	processStartedAtFn = startFn
 	t.Cleanup(func() {
-		callerAncestorsFn, brokerCensusFn, processStartedAtFn = origAnc, origCen, origStart
+		callerAncestorsFn, ancestorRunsFn, processStartedAtFn = origAnc, origRuns, origStart
 	})
 }

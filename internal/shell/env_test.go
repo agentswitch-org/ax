@@ -110,6 +110,23 @@ func TestEnvReconciledFailClosedPolicies(t *testing.T) {
 			t.Fatalf("missing env on PATH with -S must fail closed: %+v", res)
 		}
 
+		for _, tc := range []struct {
+			path   string
+			opaque bool
+		}{
+			{QuotePosix(gnuDir) + `:"$PATH"`, runtime.GOOS != "linux"},
+			{`"` + gnuDir + `:$PATH"`, runtime.GOOS != "linux"},
+			{QuotePosix(emptyDir) + `:$PATH`, true},
+			{`$PATH:` + QuotePosix(gnuDir), true},
+			{QuotePosix(gnuDir) + `$suffix`, true},
+			{`relbin:` + QuotePosix(gnuDir) + `:$PATH`, true},
+		} {
+			line := "PATH=" + tc.path + " env -P /usr/bin codex resume id1"
+			if cmds, _, opaque, err := ScrollbackResumeCommands(line); err != nil || opaque != tc.opaque || len(cmds) != 0 {
+				t.Fatalf("%q: cmds=%v opaque=%v (want %v) err=%v", line, cmds, opaque, tc.opaque, err)
+			}
+		}
+
 		// Indeterminate PATH (relative PATH without known cwd) with -P:
 		// scrollback must report opaque=true (cannot prove failure or success).
 		if cmds, _, opaque, err := ScrollbackResumeCommands("PATH=relbin env -P /usr/bin codex resume id1"); err != nil || !opaque || len(cmds) != 0 {

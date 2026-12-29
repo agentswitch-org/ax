@@ -271,6 +271,7 @@ func supervise(ctx context.Context, spec Spec, ready *os.File, readExe exeReader
 	if err := os.Chmod(path, 0600); err != nil {
 		return err
 	}
+	defer registerSender(dir, run)()
 	cols, rows := dimensions(spec.Cols, spec.Rows)
 	s.cmd = exec.Command(spec.Argv[0], spec.Argv[1:]...)
 	s.cmd.Dir, s.cmd.Env = spec.Dir, s.feed.prepare(spec, run, path)

@@ -100,7 +100,17 @@ func TestAttachAndServiceResume(t *testing.T) {
 			if mode == "direct" {
 				await("admitted")
 			} else {
-				await("running:" + id)
+				// A viewer can replay the first line as a positioned screen
+				// repaint with no newline, even if the harness used echo.
+				var frame strings.Builder
+				var buf [4096]byte
+				for !strings.Contains(frame.String(), "running:"+id) {
+					n, err := r.Read(buf[:])
+					frame.Write(buf[:n])
+					if err != nil {
+						t.Fatalf("waiting for running:%s: %q, %v", id, frame.String(), err)
+					}
+				}
 				if info, ok := broker.Lookup(id); !ok || len(info.Clients) != 1 || info.Clients[0] != cmd.Process.Pid {
 					t.Fatalf("missing interactive viewer: %+v", info)
 				}

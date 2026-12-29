@@ -27,6 +27,7 @@ type EnvState struct {
 	AltPath     string
 	CurWD       string
 	UnknownPath bool
+	pathPrefix  string // complete literal directories before a dynamic PATH suffix
 	UnknownWD   bool
 	AllowOSWD   bool
 }
@@ -220,6 +221,13 @@ func ClassifyEnvBinary(envToken string, st *EnvState) EnvBinaryFlavor {
 	case cur.AltPath != "":
 		resolved, indeterminate = searchEnvPathList(tok, cur.AltPath, effectiveWD, cur.UnknownWD)
 	case cur.UnknownPath:
+		// On Linux a resolved env is GNU, even if later PATH entries
+		// are dynamic. A miss in the known prefix proves nothing.
+		if runtime.GOOS == "linux" && cur.pathPrefix != "" {
+			if found, _ := searchEnvPathList(tok, cur.pathPrefix, effectiveWD, cur.UnknownWD); found != "" {
+				return EnvFlavorGNU
+			}
+		}
 		return EnvFlavorIndeterminate
 	case cur.EnvMap != nil:
 		if pathVal, ok := cur.EnvMap["PATH"]; ok {

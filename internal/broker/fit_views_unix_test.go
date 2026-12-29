@@ -655,6 +655,26 @@ func TestFitViewsNeverReflowsTUIOrGridsOrAltScreenOrSplitsGraphemes(t *testing.T
 	})
 }
 
+func runFitViewsHarness() int {
+	return runResizeHarness("READY\r\n", func(cols, rows int) {
+		fmt.Printf("WINCH:%d %d\r\n", rows, cols)
+	}, func(cmd string, cols, rows int) {
+		switch {
+		case strings.HasPrefix(cmd, "size:"):
+			fmt.Printf("SZ-%s:%d %d\r\n", cmd[len("size:"):], rows, cols)
+		case cmd == "stream1":
+			for i := 1; i <= 18; i++ {
+				fmt.Printf("\x1b[32mLINE%02d-PREFIX-01234567890123456789012345678901234567890123456789-界-e\u0301-END%02d\x1b[0m\r\n", i, i)
+			}
+			fmt.Print("123456789012345678901234567890123456789012345678\r\nHARD-AFTER-48\r\nSTREAM1-DONE\r\n")
+		case cmd == "stream2":
+			fmt.Print("AFTER-FOCUS-abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz-TAIL2\r\n")
+		case cmd == "tui":
+			fmt.Print("\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[1;1HTUI-HEADER-============================================================-RIGHT\x1b[14;1HTUI-FOOTER\x1b[?25h\x1b[?2026l")
+		}
+	})
+}
+
 func TestFitViewsRealTmuxAndNativeSimultaneousSizesAndFocus(t *testing.T) {
 	tmuxPath, err := exec.LookPath("tmux")
 	if err != nil {
@@ -670,51 +690,13 @@ func TestFitViewsRealTmuxAndNativeSimultaneousSizesAndFocus(t *testing.T) {
 		_ = exec.Command(tmuxPath, "-S", sock, "kill-server").Run()
 	})
 
-	script := `
-stty -echo -opost
-trap 'printf "WINCH:%s\r\n" "$(stty size)"' WINCH
-printf 'READY\r\n'
-while IFS= read -r cmd; do
-  case "$cmd" in
-    size:*)
-      printf 'SZ-%s:%s\r\n' "${cmd#size:}" "$(stty size)"
-      ;;
-    stream1)
-      i=1
-      while [ "$i" -le 18 ]; do
-        printf '\033[32mLINE%02d-PREFIX-%s-界-e\314\201-END%02d\033[0m\r\n' "$i" "01234567890123456789012345678901234567890123456789" "$i"
-        i=$((i + 1))
-      done
-      printf '123456789012345678901234567890123456789012345678\r\n'
-      printf 'HARD-AFTER-48\r\n'
-      printf 'STREAM1-DONE\r\n'
-      ;;
-    stream2)
-      printf 'AFTER-FOCUS-%s-TAIL2\r\n' "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
-      ;;
-    tui)
-      printf '\033[?2026h\033[?25l\033[2J\033[H\033[1;1HTUI-HEADER-%s-RIGHT\033[14;1HTUI-FOOTER\033[?25h\033[?2026l' "============================================================"
-      ;;
-    quit)
-      exit 0
-      ;;
-  esac
-done
-`
 	spec := isolate(t)
 	spec.Cols, spec.Rows = 120, 28
-	spec.Argv = []string{"/bin/sh", "-c", script}
+	spec.Argv = []string{os.Args[0], "fit-views-harness"}
 	inst := start(t, spec)
 	t.Cleanup(func() { _ = Stop(context.Background(), inst.ID, inst.RunID) })
 
-	cleanEnv := make([]string, 0, len(os.Environ())+5)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") {
-			continue
-		}
-		cleanEnv = append(cleanEnv, kv)
-	}
-	cleanEnv = append(cleanEnv, "AX_TEST_HELPER=1", "TERM=xterm-256color", "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
+	cleanEnv := fixtureTerminalEnv("AX_TEST_HELPER=1", "TERM=xterm-256color", "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
 
 	// 1. Focused wide viewer (120x28).
 	wideCmd := exec.CommandContext(t.Context(), os.Args[0], "viewer", inst.ID, inst.RunID)

@@ -33,6 +33,13 @@ func TestProgramResumePublishedVector(t *testing.T) {
 	}
 }
 
+// A native test PTY must not inherit the invoking terminal's Client identity.
+// A private tmux server will supply its own TMUX and TMUX_PANE to its viewer.
+func fixtureTerminalEnv(extra ...string) []string {
+	return shell.MergeEnv(os.Environ(), extra, "TMUX", "TMUX_PANE", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
+		"HERDR_SOCKET_PATH", "HC_TERMINAL_ID", "TERN_PANE", "REX_BLOCK", "SSH_TTY", "OSC7577_TOKEN")
+}
+
 func launchViewer(t *testing.T, i Info, env ...string) (*exec.Cmd, *os.File) {
 	t.Helper()
 	return launchViewerArgs(t, []string{"__ax_view", i.ID, i.RunID}, env...)
@@ -41,7 +48,7 @@ func launchViewer(t *testing.T, i Info, env ...string) (*exec.Cmd, *os.File) {
 func launchViewerArgs(t *testing.T, args []string, env ...string) (*exec.Cmd, *os.File) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
-	cmd.Env = shell.MergeEnv(os.Environ(), append([]string{"TERM=xterm-256color", "TERM_PROGRAM=rex", "OSC7577_TOKEN=" + testToken}, env...), "TMUX", "TMUX_PANE", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME", "SSH_TTY")
+	cmd.Env = fixtureTerminalEnv(append([]string{"TERM=xterm-256color", "TERM_PROGRAM=rex", "OSC7577_TOKEN=" + testToken}, env...)...)
 	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +65,7 @@ func launchViewerArgs(t *testing.T, args []string, env ...string) (*exec.Cmd, *o
 
 func drainViewer(t *testing.T, cmd *exec.Cmd, master *os.File, success bool) string {
 	t.Helper()
-	timer := time.AfterFunc(3*time.Second, func() { master.Close(); cmd.Process.Kill() })
+	timer := time.AfterFunc(3*time.Second, func() { cmd.Process.Kill(); master.Close() })
 	defer timer.Stop()
 	data, _ := io.ReadAll(master)
 	if err := cmd.Wait(); (err == nil) != success {

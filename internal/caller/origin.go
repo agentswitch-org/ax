@@ -42,7 +42,7 @@ func MessageOrigin(ctx context.Context) VerifiedOrigin {
 // Hooks overridden only in unit tests inside this package.
 var (
 	callerAncestorsFn  = live.CallerAncestors
-	brokerCensusFn     = broker.Census
+	ancestorRunsFn     = broker.AncestorRuns
 	processStartedAtFn = live.ProcessStartedAt
 )
 
@@ -71,7 +71,7 @@ func resolveVerifiedAgentSender() string {
 	if len(ancestors) == 0 {
 		return ""
 	}
-	runs := brokerCensusFn()
+	runs := ancestorRunsFn(ancestors)
 	if len(runs) == 0 {
 		return ""
 	}

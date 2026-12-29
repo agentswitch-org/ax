@@ -746,16 +746,80 @@ func TestFitSplitBracketedPasteEndAndSubsequentFocus(t *testing.T) {
 	})
 }
 
+// A trapped SIGWINCH interrupts dash's read builtin and ends a while-read
+// loop. Keep resize delivery independent of input, including partial lines.
+func runResizeHarness(ready string, resize func(cols, rows int), command func(string, int, int)) int {
+	old, err := term.MakeRaw(0)
+	if err != nil {
+		return 1
+	}
+	defer term.Restore(0, old)
+	winch := make(chan os.Signal, 1)
+	signal.Notify(winch, syscall.SIGWINCH)
+	defer signal.Stop(winch)
+	fmt.Print(ready)
+
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		var line strings.Builder
+		var buf [4096]byte
+		for {
+			n, err := os.Stdin.Read(buf[:])
+			for _, b := range buf[:n] {
+				if b == '\r' || b == '\n' {
+					lines <- line.String()
+					line.Reset()
+				} else {
+					line.WriteByte(b)
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-winch:
+			cols, rows, err := term.GetSize(0)
+			if err != nil {
+				return 1
+			}
+			resize(cols, rows)
+		case line, ok := <-lines:
+			if !ok || line == "quit" {
+				return 0
+			}
+			if command != nil {
+				cols, rows, err := term.GetSize(0)
+				if err != nil {
+					return 1
+				}
+				command(line, cols, rows)
+			}
+		}
+	}
+}
+
+func runFitFocusHarness() int {
+	return runResizeHarness("\x1b[?2004hREADY", func(cols, rows int) {
+		fmt.Printf("\r\nSIZE:%d %d\r\n", rows, cols)
+	}, func(line string, _, _ int) {
+		fmt.Printf("\r\nLEAK:<%s>\r\n", line)
+	})
+}
+
 func TestFitFocusHandoffDoesNotCountAsTypingOrVisit(t *testing.T) {
 	spec := isolate(t)
 	spec.Cols, spec.Rows = 225, 63
-	spec.Argv = []string{"/bin/sh", "-c", `stty raw -echo; report() { printf '\r\nSIZE:'; stty size; printf '\r\n'; }; trap report WINCH; printf '\033[?2004hREADY'; while IFS= read -r line; do case "$line" in quit) exit 0;; *) printf '\r\nLEAK:<%s>\r\n' "$line";; esac; done`}
+	spec.Argv = []string{os.Args[0], "fit-focus-harness"}
 	inst := start(t, spec)
 
 	startSized := func(cols, rows uint16, env ...string) (*exec.Cmd, *os.File) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "viewer", inst.ID, inst.RunID)
-		cmd.Env = append(os.Environ(), append([]string{"TERM=xterm-256color", "OSC7577_TOKEN="}, env...)...)
+		cmd.Env = fixtureTerminalEnv(append([]string{"TERM=xterm-256color"}, env...)...)
 		f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 		if err != nil {
 			t.Fatal(err)

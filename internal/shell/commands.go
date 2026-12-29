@@ -987,6 +987,35 @@ func argvCommandsMode(argv []string, raw bool, depth int, result [][]string, env
 	return append(result, argv), nil
 }
 
+// Only complete PATH components before the first expansion are known.
+// Preserve quoting while decoding them; never substitute the viewer's PATH.
+func literalPathPrefix(word *syntax.Word) string {
+	prefix := *word
+parts:
+	for i, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit, *syntax.SglQuoted:
+		case *syntax.DblQuoted:
+			for j, sub := range p.Parts {
+				if _, ok := sub.(*syntax.Lit); !ok {
+					q := *p
+					q.Parts = p.Parts[:j]
+					prefix.Parts = append(word.Parts[:i:i], &q)
+					break parts
+				}
+			}
+		default:
+			prefix.Parts = word.Parts[:i]
+			break parts
+		}
+	}
+	value, ok := staticWord(&prefix)
+	if end := strings.LastIndexByte(value, ':'); ok && end >= 0 {
+		return value[:end]
+	}
+	return ""
+}
+
 func mergeEnvAssigns(base EnvState, assigns []*syntax.Assign) EnvState {
 	st := cloneEnvState(base)
 	for _, as := range assigns {
@@ -999,6 +1028,10 @@ func mergeEnvAssigns(base EnvState, assigns []*syntax.Assign) EnvState {
 			if !ok {
 				if as.Name.Value == "PATH" {
 					st.UnknownPath = true
+					st.pathPrefix = ""
+					if runtime.GOOS == "linux" && !as.Append {
+						st.pathPrefix = literalPathPrefix(as.Value)
+					}
 				}
 				continue
 			}

@@ -22,6 +22,7 @@ func LookupRouted(string) (Info, bool)                                      { re
 func LookupClients(context.Context, string, string, string) *ClientRegistry { return nil }
 func List() []Info                                                          { return nil }
 func Census() []Info                                                        { return nil }
+func AncestorRuns([]int) []Info                                             { return nil }
 func Attach(context.Context, string, string, ViewerPicker) error            { return errUnavailable }
 func Stop(context.Context, string, string) error                            { return errUnavailable }
 func StopOMPReady(context.Context, Info, uint64) error                      { return errUnavailable }

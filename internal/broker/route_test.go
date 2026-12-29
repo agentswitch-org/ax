@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/agentswitch-org/ax/internal/axdir"
+	"github.com/agentswitch-org/ax/internal/live"
 	"github.com/google/uuid"
 )
 
@@ -105,6 +106,73 @@ func TestLookupRoutesOnlyToVerifiedOwner(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stop retained route: %v", err)
+	}
+}
+
+func TestAncestorRoutesFollowNativeSwitchWithoutCensus(t *testing.T) {
+	var path string
+	// Stop acknowledges before Serve returns. Check retirement after
+	// isolate's owner has waited for the process to exit.
+	t.Cleanup(func() {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("exit retained sender hint: %v", err)
+		}
+	})
+	spec := isolate(t)
+	spec.Harness = "omp"
+	i := start(t, spec)
+	if err := live.StartOMP(i.ID, i.PID); err != nil {
+		t.Fatal(err)
+	}
+	other := Info{ID: uuid.NewString(), RunID: strings.Repeat("c", 32), Harness: "other", PID: os.Getpid()}
+	calls := legacySocket(t, other.RunID, other)
+	dir, _ := runtimeDir(false)
+	path = senderPath(dir, i.SupervisorPID)
+	if runs := AncestorRuns([]int{other.PID}); len(runs) != 0 || calls.Load() != 0 {
+		t.Fatalf("missing sender hint triggered discovery: %+v, calls=%d", runs, calls.Load())
+	}
+	next := uuid.NewString()
+	for _, id := range []string{i.ID, "", next} {
+		if err := axdir.WriteFileAtomic(routePath(i.PID), []byte(i.ID+"\t"+id), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runs := AncestorRuns([]int{other.PID, i.PID, i.SupervisorPID})
+		if len(runs) != 1 || runs[0].RunID != i.RunID || runs[0].PID != i.PID || runs[0].ID != id || runs[0].NativeVerified != (id != "") || calls.Load() != 0 {
+			t.Fatalf("sender for %q: %+v, unrelated calls=%d", id, runs, calls.Load())
+		}
+	}
+	if runs := AncestorRuns([]int{i.SupervisorPID}); len(runs) != 0 {
+		t.Fatalf("supervisor alone established sender ancestry: %+v", runs)
+	}
+	if err := Stop(t.Context(), next, i.RunID); err != nil {
+		t.Fatal(err)
+	}
+	forged := senderPath(dir, other.PID)
+	if err := axdir.WriteFileAtomic(forged, []byte(other.RunID), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(forged)
+	if runs := AncestorRuns([]int{other.PID}); len(runs) != 0 {
+		t.Fatalf("accepted a socket that does not supervise the claimed PID: %+v", runs)
+	}
+}
+
+func TestSenderRouteRetirement(t *testing.T) {
+	spec := isolate(t)
+	dir, _ := runtimeDir(false)
+	spec.Argv = []string{filepath.Join(spec.Dir, "missing")}
+	if _, err := Start(t.Context(), spec); err == nil {
+		t.Fatal("started missing executable")
+	}
+	if hints, err := filepath.Glob(filepath.Join(dir, "*.sender")); err != nil || len(hints) != 0 {
+		t.Fatalf("failed launch retained sender routes: %v, %v", hints, err)
+	}
+	first := registerSender(dir, strings.Repeat("a", 32))
+	next := strings.Repeat("b", 32)
+	defer registerSender(dir, next)()
+	first()
+	if got, _ := readHint(senderPath(dir, os.Getpid())); got != next {
+		t.Fatal("retiring old sender removed another generation")
 	}
 }
 

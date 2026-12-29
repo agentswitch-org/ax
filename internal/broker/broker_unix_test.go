@@ -86,6 +86,14 @@ func TestMain(m *testing.M) {
 			os.Exit(runBurstHarness())
 		case "fit-harness":
 			os.Exit(runFitHarness())
+		case "fit-focus-harness":
+			os.Exit(runFitFocusHarness())
+		case "fit-views-harness":
+			os.Exit(runFitViewsHarness())
+		case "render-grow-harness":
+			os.Exit(runRenderGrowHarness())
+		case "ttycaps-harness":
+			os.Exit(runTTYCapsHarness(os.Args[2]))
 		case "zoom-harness":
 			os.Exit(runZoomHarness())
 		case "mouse-harness":
@@ -155,14 +163,94 @@ func open(t *testing.T, info Info) *Client {
 	return c
 }
 
+// Closing a PTY does not necessarily interrupt a blocked read. Poll the
+// nonblocking descriptor directly, without Fd undoing O_NONBLOCK on Linux.
+func readPTYBefore(f *os.File, buf []byte, deadline time.Time) (int, error) {
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	var readErr error
+	err = raw.Control(func(fd uintptr) {
+		flags, err := unix.FcntlInt(fd, unix.F_GETFL, 0)
+		if err != nil {
+			readErr = err
+			return
+		}
+		if flags&unix.O_NONBLOCK == 0 {
+			if readErr = unix.SetNonblock(int(fd), true); readErr != nil {
+				return
+			}
+			defer unix.SetNonblock(int(fd), false)
+		}
+		poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		for {
+			left := time.Until(deadline)
+			if left <= 0 {
+				readErr = os.ErrDeadlineExceeded
+				return
+			}
+			ready, err := unix.Poll(poll, int((left+time.Millisecond-1)/time.Millisecond))
+			if err == unix.EINTR || err == nil && ready == 0 {
+				continue
+			}
+			if err != nil {
+				readErr = err
+				return
+			}
+			n, readErr = unix.Read(int(fd), buf)
+			if readErr != unix.EINTR && readErr != unix.EAGAIN {
+				if n == 0 && readErr == nil {
+					readErr = io.EOF
+				}
+				return
+			}
+		}
+	})
+	return max(n, 0), errors.Join(err, readErr)
+}
+
+func TestPTYReadDeadlineAfterResize(t *testing.T) {
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	if err := pty.Setsize(master, &pty.Winsize{Cols: 80, Rows: 24}); err != nil {
+		t.Fatal(err)
+	}
+	// Even a regression to blocking reads must fail this test, not hang it.
+	guard := time.AfterFunc(time.Second, func() { slave.Close() })
+	defer guard.Stop()
+	var b [1]byte
+	if _, err := readPTYBefore(master, b[:], time.Now().Add(20*time.Millisecond)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("silent PTY: %v", err)
+	}
+	if _, err := slave.WriteString("x"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := readPTYBefore(master, b[:], time.Now().Add(time.Second)); err != nil || n != 1 || b[0] != 'x' {
+		t.Fatalf("after deadline: n=%d data=%q err=%v", n, b, err)
+	}
+}
+
 func until(t *testing.T, r io.ReadCloser, want string) string {
 	t.Helper()
-	timer := time.AfterFunc(4*time.Second, func() { r.Close() })
-	defer timer.Stop()
+	const timeout = 4 * time.Second
+	read := r.Read
+	if f, ok := r.(*os.File); ok {
+		deadline := time.Now().Add(timeout)
+		read = func(buf []byte) (int, error) { return readPTYBefore(f, buf, deadline) }
+	} else {
+		timer := time.AfterFunc(timeout, func() { r.Close() })
+		defer timer.Stop()
+	}
 	var out bytes.Buffer
 	var buf [8192]byte
-	for !strings.Contains(out.String(), want) {
-		n, err := r.Read(buf[:])
+	for !bytes.Contains(out.Bytes(), []byte(want)) {
+		n, err := read(buf[:])
 		out.Write(buf[:n])
 		if err != nil {
 			t.Fatalf("wanted %q, got %q: %v", want, out.String(), err)

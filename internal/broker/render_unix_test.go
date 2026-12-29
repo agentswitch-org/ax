@@ -463,6 +463,32 @@ func TestRenderScrollNoOpAndSingleActivateRefresh(t *testing.T) {
 	}
 }
 
+func runRenderGrowHarness() int {
+	pad := strings.Repeat("=", 180)
+	drawBottom := func(cols, rows int) {
+		fmt.Print("\x1b[?2026h\x1b[?25l")
+		for i := 1; i < rows; i++ {
+			fmt.Printf("\x1b[%d;1H\x1b[K", i)
+		}
+		fmt.Printf("\x1b[%d;1H\x1b[Kprompt> sized-%dx%d\x1b[?25h\x1b[?2026l", rows, cols, rows)
+	}
+	return runResizeHarness("READY\r\n", drawBottom, func(cmd string, cols, rows int) {
+		if cmd == "size" {
+			drawBottom(cols, rows)
+		} else if step, ok := strings.CutPrefix(cmd, "step:"); ok {
+			p, err := strconv.Atoi(step)
+			if err != nil {
+				return
+			}
+			fmt.Print("\x1b[?2026h\x1b[?25l\x1b[H")
+			for r := 1; r < p; r++ {
+				fmt.Printf("\x1b[%d;1H\x1b[Krow-%02d %s", r, r, pad)
+			}
+			fmt.Printf("\x1b[%d;1H\x1b[Kprompt> draft-%02d\x1b[?25h\x1b[?2026l", p, p)
+		}
+	})
+}
+
 func TestRenderRealTmuxPassiveGrowthAndPrimaryGrow(t *testing.T) {
 	tmuxPath, err := exec.LookPath("tmux")
 	if err != nil {
@@ -479,54 +505,12 @@ func TestRenderRealTmuxPassiveGrowthAndPrimaryGrow(t *testing.T) {
 	})
 
 	// Grow synchronized output, then pin the prompt to the bottom on resize.
-	script := `
-stty -echo
-pad=$(printf '%*s' 180 '' | tr ' ' '=')
-draw_grow() {
-  local p=$1
-  printf '\033[?2026h\033[?25l\033[H'
-  local r=1
-  while [ "$r" -lt "$p" ]; do
-    printf '\033[%d;1H\033[Krow-%02d %s' "$r" "$r" "$pad"
-    r=$((r + 1))
-  done
-  printf '\033[%d;1H\033[Kprompt> draft-%02d\033[?25h\033[?2026l' "$p" "$p"
-}
-draw_bottom() {
-  local sz=$(stty size)
-  local r=$(printf '%s' "$sz" | awk '{print $1}')
-  local c=$(printf '%s' "$sz" | awk '{print $2}')
-  printf '\033[?2026h\033[?25l'
-  local i=1
-  while [ "$i" -lt "$r" ]; do
-    printf '\033[%d;1H\033[K' "$i"
-    i=$((i + 1))
-  done
-  printf '\033[%d;1H\033[Kprompt> sized-%dx%d\033[?25h\033[?2026l' "$r" "$c" "$r"
-}
-trap 'draw_bottom' WINCH
-printf 'READY\r\n'
-while IFS= read -r cmd; do
-  case "$cmd" in
-    step:*) draw_grow "${cmd#step:}" ;;
-    size) draw_bottom ;;
-    quit) exit 0 ;;
-  esac
-done
-`
 	spec := isolate(t)
 	spec.Cols, spec.Rows = 269, 78
-	spec.Argv = []string{"sh", "-c", script}
+	spec.Argv = []string{os.Args[0], "render-grow-harness"}
 	inst := start(t, spec)
 
-	cleanEnv := make([]string, 0, len(os.Environ())+5)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") {
-			continue
-		}
-		cleanEnv = append(cleanEnv, kv)
-	}
-	cleanEnv = append(cleanEnv, "AX_TEST_HELPER=1", "TERM=xterm-256color")
+	cleanEnv := fixtureTerminalEnv("AX_TEST_HELPER=1", "TERM=xterm-256color")
 
 	// Primary 269x78 Rex-sized native viewer started directly at 269x78 to avoid
 	// an asynchronous 80x24 -> 269x78 startup SIGWINCH racing with tmux attach.

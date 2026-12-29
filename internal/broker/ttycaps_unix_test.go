@@ -211,6 +211,57 @@ func TestTTYCapsExtendedKeyboardKeypadCursorStyle(t *testing.T) {
 	}
 }
 
+func runTTYCapsHarness(mode string) int {
+	if mode == "graphics" {
+		const image = "\x1b_Ga=T,f=100,i=1;QUFB\x1b\\\r\n"
+		count := 0
+		return runResizeHarness("\x1b[?2004hREADY"+image, func(_, _ int) {
+			count++
+			fmt.Printf("REDRAW:%d%s", count, image)
+		}, nil)
+	}
+
+	// These protocols have no newline terminator. Read bytes directly rather
+	// than relying on the non-POSIX read -n builtin.
+	old, err := term.MakeRaw(0)
+	if err != nil {
+		return 1
+	}
+	defer term.Restore(0, old)
+	switch mode {
+	case "startup":
+		fmt.Print("\x1b[?2004h\x1b[?u\x1b]11;?\x1b\\\x1b[c")
+	case "focus":
+		fmt.Print("\x1b[?2004h\x1b[?1004hREADY")
+	default:
+		return 1
+	}
+	var reply strings.Builder
+	var buf [4096]byte
+	for {
+		n, err := os.Stdin.Read(buf[:])
+		for _, b := range buf[:n] {
+			switch mode {
+			case "startup":
+				reply.WriteByte(b)
+				if b == 'c' {
+					fmt.Printf("GOT_REPLIES:%s:END\r\n", reply.String())
+					mode = "done"
+				}
+			case "focus":
+				if b == 'I' {
+					fmt.Print("FOCUS_IN\r\n")
+				} else if b == 'O' {
+					fmt.Print("FOCUS_OUT\r\n")
+				}
+			}
+		}
+		if err != nil {
+			return 0
+		}
+	}
+}
+
 func TestTTYCapsStartupQueryHandlingNoDuplicateOrStaleReplies(t *testing.T) {
 	t.Run("dedup allowlist single responder and no unsafe replay", func(t *testing.T) {
 		now := time.Unix(1_700_000_000, 0)
@@ -317,20 +368,8 @@ func TestTTYCapsStartupQueryHandlingNoDuplicateOrStaleReplies(t *testing.T) {
 
 	t.Run("real PTY startup query round-trip without bogus capability replies", func(t *testing.T) {
 		spec := isolate(t)
-		// Harness emits startup queries immediately before any viewer attaches,
-		// then echoes hex of whatever replies arrive until DA1 ('c').
-		spec.Argv = []string{"/bin/sh", "-c", `
-stty raw -echo
-printf '\033[?2004h\033[?u\033]11;?\033\\\033[c'
-buf=""
-while IFS= read -r -n 1 ch; do
-  buf="$buf$ch"
-  case "$ch" in
-    c) printf 'GOT_REPLIES:%s:END\r\n' "$buf"; break ;;
-  esac
-done
-while IFS= read -r line; do :; done
-`}
+		// Echo the actual reply bytes through DA1 ('c').
+		spec.Argv = []string{os.Args[0], "ttycaps-harness", "startup"}
 		info := start(t, spec)
 		// Give the harness a moment to emit its startup queries while headless.
 		eventually(t, func() bool {
@@ -907,14 +946,7 @@ func TestTTYCapsFocusHandoffAndPromotion(t *testing.T) {
 
 	t.Run("real PTY promotion delivers focus-in without dirtying readiness", func(t *testing.T) {
 		spec := isolate(t)
-		spec.Argv = []string{"/bin/sh", "-c", `
-stty raw -echo
-printf '\033[?2004h\033[?1004hREADY'
-while IFS= read -r -n 1 ch; do
-  if [ "$ch" = "I" ]; then printf 'FOCUS_IN\r\n'; fi
-  if [ "$ch" = "O" ]; then printf 'FOCUS_OUT\r\n'; fi
-done
-`}
+		spec.Argv = []string{os.Args[0], "ttycaps-harness", "focus"}
 		info := start(t, spec)
 		cmd1, tty1 := launchViewer(t, info, "TERM_PROGRAM=rex", "OSC7577_TOKEN=")
 		until(t, tty1, "READY")
@@ -1042,39 +1074,11 @@ func TestTTYCapsGraphicsFidelityAndSafeNativeRedraw(t *testing.T) {
 	t.Run("real PTY same-size promotion triggers SIGWINCH native redraw without changing size", func(t *testing.T) {
 		spec := isolate(t)
 		spec.Cols, spec.Rows = 80, 24
-		spec.Argv = []string{"/bin/sh", "-c", `
-stty raw -echo
-count=0
-on_winch() {
-  count=$((count+1))
-  printf 'REDRAW:%d\033_Ga=T,f=100,i=1;QUFB\033\\\r\n' "$count"
-}
-trap on_winch WINCH
-printf '\033[?2004hREADY\033_Ga=T,f=100,i=1;QUFB\033\\\r\n'
-while IFS= read -r line; do :; done
-`}
+		spec.Argv = []string{os.Args[0], "ttycaps-harness", "graphics"}
 		info := start(t, spec)
-		startSized := func() (*exec.Cmd, *os.File) {
-			t.Helper()
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "viewer", info.ID, info.RunID)
-			cmd.Env = append(os.Environ(), "TERM=xterm-256color", "OSC7577_TOKEN=")
-			f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_ = f.Close()
-				if cmd.ProcessState == nil && cmd.Process != nil {
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-				}
-			})
-			return cmd, f
-		}
-
-		cmd1, tty1 := startSized()
+		cmd1, tty1 := launchViewer(t, info, "OSC7577_TOKEN=")
 		until(t, tty1, "READY")
-		cmd2, tty2 := startSized()
+		cmd2, tty2 := launchViewer(t, info, "OSC7577_TOKEN=")
 		until(t, tty2, "READY")
 
 		// Same-size (80x24 -> 80x24) focus-in on tty2 must NOT steal ownership or

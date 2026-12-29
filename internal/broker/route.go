@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -53,6 +54,49 @@ func changeHint(dir string, change func()) {
 	if axdir.Lock(d, true) == nil {
 		change()
 	}
+}
+
+// A sender's process tree survives /new and temporary gaps in native
+// identity. Its hint selects a socket, never the Session to attribute.
+func senderPath(dir string, pid int) string {
+	return filepath.Join(dir, fmt.Sprintf("%d.sender", pid))
+}
+
+// Publish before starting the harness: its first command can itself be
+// ax send. The listening socket can queue that probe until startup finishes.
+func registerSender(dir, run string) func() {
+	path := senderPath(dir, os.Getpid())
+	changeHint(dir, func() {
+		_ = axdir.WriteFileAtomic(path, []byte(run), 0600)
+	})
+	return func() {
+		changeHint(dir, func() {
+			if current, _ := readHint(path); current == run {
+				_ = os.Remove(path)
+			}
+		})
+	}
+}
+
+// AncestorRuns probes only generations hinted by the caller's ancestors.
+// A missing route cannot establish provenance; never fall back to a census.
+func AncestorRuns(ancestors []int) []Info {
+	dir, err := runtimeDir(false)
+	if err != nil {
+		return nil
+	}
+	var runs []string
+	for _, pid := range ancestors {
+		if run, _ := readHint(senderPath(dir, pid)); run != "" {
+			runs = append(runs, run)
+		}
+	}
+	// A stale or replaced hint must not turn an unrelated socket into
+	// sender evidence. connect verifies SupervisorPID against the peer.
+	return slices.DeleteFunc(listRuns(dir, runs, true), func(info Info) bool {
+		return !slices.Contains(ancestors, info.SupervisorPID) || !slices.Contains(ancestors, info.PID) ||
+			parentOf(info.PID) != info.SupervisorPID
+	})
 }
 
 // Only a supervisor holding the Session claim may replace an existing hint.
