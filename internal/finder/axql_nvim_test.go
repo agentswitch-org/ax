@@ -190,7 +190,7 @@ func TestAXQLNvimCompletionReplaceSpan(t *testing.T) {
 	t.Run("accept only after selection", func(t *testing.T) {
 		p := newNvimTestPicker(t, nil)
 		n := openTestNvimAt(t, p, partial+tail, len(partial))
-		waitNvimFrame(t, n, "-- INSERT --")
+		waitNvimCompletion(t, n, partial, tail, false, -1)
 		p.handle(ev{t: evTab})
 		waitNvimCompletion(t, n, partial, tail, true, -1)
 		p.handle(ev{t: evCtrl, r: 'y'})
@@ -215,7 +215,7 @@ func TestAXQLNvimCompletionReplaceSpan(t *testing.T) {
 		const before = "SELECT '界', upd"
 		const from = " FROM sessions"
 		n := openTestNvimAt(t, p, before+"old"+from, len(before))
-		waitNvimFrame(t, n, "-- INSERT --")
+		waitNvimCompletion(t, n, before, "old"+from, false, -1)
 		p.handle(ev{t: evTab})
 		waitNvimCompletion(t, n, before, "old"+from, true, -1)
 		p.handle(ev{t: evCtrl, r: 'n'})
@@ -229,7 +229,7 @@ func TestAXQLNvimCompletionReplaceSpan(t *testing.T) {
 		const before = first + update + "'c"
 		const after = "界''é'" + where
 		n := openTestNvimAt(t, p, before+after, len(before))
-		waitNvimFrame(t, n, "-- INSERT --")
+		waitNvimCompletion(t, n, before, after, false, -1)
 		p.handle(ev{t: evRune, r: 'l'})
 		waitNvimCompletion(t, n, first+partial, after, true, -1)
 		p.handle(ev{t: evCtrl, r: 'n'})
@@ -240,7 +240,7 @@ func TestAXQLNvimCompletionReplaceSpan(t *testing.T) {
 	t.Run("typing and Enter without selection", func(t *testing.T) {
 		p := newNvimTestPicker(t, nil)
 		n := openTestNvimAt(t, p, partial+tail, len(partial))
-		waitNvimFrame(t, n, "-- INSERT --")
+		waitNvimCompletion(t, n, partial, tail, false, -1)
 		p.handle(ev{t: evTab})
 		waitNvimCompletion(t, n, partial, tail, true, -1)
 		p.handle(ev{t: evRune, r: 'o'})
@@ -255,7 +255,7 @@ func TestAXQLNvimCompletionReplaceSpan(t *testing.T) {
 	t.Run("plugin takes over menu", func(t *testing.T) {
 		p := newNvimTestPicker(t, nil)
 		n := openTestNvimAt(t, p, partial+tail, len(partial))
-		waitNvimFrame(t, n, "-- INSERT --")
+		waitNvimCompletion(t, n, partial, tail, false, -1)
 		p.handle(ev{t: evTab})
 		waitNvimCompletion(t, n, partial, tail, true, -1)
 		if err := n.client.ExecLua(`vim.o.completeopt = 'menuone,noselect'
